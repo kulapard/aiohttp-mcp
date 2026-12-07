@@ -16,7 +16,7 @@ from anthropic.types import (
 )
 from dotenv import load_dotenv
 from mcp import ClientSession
-from mcp.client.sse import sse_client
+from mcp.client.streamable_http import streamable_http_client
 
 load_dotenv()  # load environment variables from .env
 
@@ -34,7 +34,7 @@ class MCPClient:
 
     @asynccontextmanager
     async def connect_sse(self, url: str) -> AsyncGenerator[None, None]:
-        async with sse_client(url) as (read_stream, write_stream):
+        async with streamable_http_client(url) as (read_stream, write_stream):
             async with ClientSession(read_stream, write_stream) as session:
                 self.session = session
 

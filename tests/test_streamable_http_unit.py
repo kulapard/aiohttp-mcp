@@ -48,14 +48,18 @@ import pytest
 from aiohttp import HttpVersion
 
 from aiohttp_mcp.protocol.messages import EventMessage
-from aiohttp_mcp.protocol.models import JSONRPCMessage, JSONRPCNotification, JSONRPCResponse
+from aiohttp_mcp.protocol.models import (
+    MCP_PROTOCOL_VERSION_HEADER,
+    JSONRPCMessage,
+    JSONRPCNotification,
+    JSONRPCResponse,
+)
 from aiohttp_mcp.protocol.streams import create_memory_stream
 from aiohttp_mcp.streamable_http import (
     CONTENT_TYPE_JSON,
     CONTENT_TYPE_SSE,
     LAST_EVENT_ID_HEADER,
     MAXIMUM_MESSAGE_SIZE,
-    MCP_PROTOCOL_VERSION_HEADER,
     MCP_SESSION_ID_HEADER,
     EventType,
     StreamableHTTPServerTransport,
@@ -270,7 +274,7 @@ class TestConnectLifecycle:
             assert not transport_stateful._terminated
 
             # Terminate the session
-            await transport_stateful._terminate_session()
+            await transport_stateful.terminate()
 
             # Should be marked as terminated
             assert transport_stateful._terminated
@@ -528,7 +532,7 @@ class TestTerminateSession:
             body_text='{"jsonrpc": "2.0", "method": "ping", "id": "1"}',
         )
         async with transport_stateful.connect():
-            await transport_stateful._terminate_session()
+            await transport_stateful.terminate()
             response = await transport_stateful.handle_request(request)
             assert response.status == HTTPStatus.NOT_FOUND
 
@@ -540,7 +544,7 @@ class TestTerminateSession:
             transport_stateful._request_streams["req-2"] = create_memory_stream(0)
             assert len(transport_stateful._request_streams) == 2
 
-            await transport_stateful._terminate_session()
+            await transport_stateful.terminate()
             assert len(transport_stateful._request_streams) == 0
 
 

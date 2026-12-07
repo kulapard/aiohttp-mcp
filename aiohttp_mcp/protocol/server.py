@@ -11,8 +11,10 @@ from typing import Any
 from .context import Context, RequestContext, set_current_context
 from .messages import ServerMessageMetadata, SessionMessage
 from .models import (
+    DEFAULT_NEGOTIATED_VERSION,
     INTERNAL_ERROR,
     LATEST_PROTOCOL_VERSION,
+    MCP_PROTOCOL_VERSION_HEADER,
     METHOD_NOT_FOUND,
     SUPPORTED_PROTOCOL_VERSIONS,
     ErrorData,
@@ -61,7 +63,7 @@ class MCPServer:
         raise_exceptions: bool = False,
     ) -> None:
         """Main dispatch loop - reads messages and dispatches to handlers."""
-        negotiated_version = LATEST_PROTOCOL_VERSION
+        negotiated_version: str | None = None
 
         async def send_response(
             msg: JSONRPCResponse | JSONRPCError,
@@ -162,7 +164,13 @@ class MCPServer:
                 set_current_context(ctx)
 
                 try:
-                    result = await self._dispatch(method, params, negotiated_version)
+                    header_version = http_request.headers.get(MCP_PROTOCOL_VERSION_HEADER) if http_request else None
+                    if header_version in SUPPORTED_PROTOCOL_VERSIONS:
+                        version = header_version
+                    else:
+                        version = negotiated_version or DEFAULT_NEGOTIATED_VERSION
+
+                    result = await self._dispatch(method, params, version)
                     await send_response(
                         JSONRPCResponse(id=request_id, result=result),
                         metadata=response_metadata,
@@ -245,11 +253,14 @@ class MCPServer:
             arguments = params.get("arguments", {})
 
             try:
-                content = await self.registry.call_tool(name, arguments)
-                return {
+                content, structured_content = await self.registry.call_tool_structured(name, arguments)
+                call_result: dict[str, Any] = {
                     "content": [dump_for_version(c, version) for c in content],
                     "isError": False,
                 }
+                if structured_content is not None and version != "2025-03-26":
+                    call_result["structuredContent"] = structured_content
+                return call_result
             except ToolError as e:
                 logger.warning("Tool '%s' execution error: %s", name, e)
                 return {

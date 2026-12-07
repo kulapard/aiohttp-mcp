@@ -25,6 +25,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - MCPServer dispatch loop tests (18 tests, 87% server.py coverage)
 
 ### Fixed
+- SSE responses to POST requests failed with `405 Method Not Allowed` under `aiohttp-sse` 3.0
+- `tools/list` was rejected by the official `mcp` client when a tool had a non-object return annotation (`str`, `int`, `list`, ...): `outputSchema` is now generated only for object-shaped return types
+- Tools with an `outputSchema` now return `structuredContent` (protocol 2025-06-18+), which clients require
+- Stateless mode leaked one server task per request; stateful mode leaked the session created by a rejected first request and kept terminated sessions
+- Stateless mode ignored the `MCP-Protocol-Version` header and always answered in the 2025-11-25 shape; the header now selects the response shape, and a request without it is treated as `2025-03-26`
+- `resources/read` on a templated resource returned the template URI instead of the requested URI
+- Requests with an unknown `Mcp-Session-Id` now get `404 Not Found` instead of `400`
+- Unsupported `MCP-Protocol-Version` now returns JSON-RPC error `-32022` with `data.supported` / `data.requested`, so clients probing for `2026-07-28` fall back to the `initialize` handshake
 - `build_mcp_app()` and `setup_mcp_subapp()` now default to `stateless=True`, matching `AppBuilder` and documented behavior
 - Tools returning Pydantic models or dataclasses no longer produce ugly `str()` repr — they are serialized as proper JSON
 
@@ -38,7 +46,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `mcp` moved from runtime dependency to dev-only dependency (used for E2E test client)
 - `add_resource()` now accepts `(fn, uri, **kwargs)` instead of a `FastMCPResource` object
 - `add_prompt()` now accepts `(fn, **kwargs)` instead of a `FastMCPPrompt` object
-- `aiohttp-sse` upper bound raised to `<4.0.0` (allows 3.x); dev-only `mcp` bound raised to `<3.0.0`
+- `aiohttp-sse` requirement is now `>=3.0,<4.0.0`; dev-only `mcp` requirement is now `>=2.3.0,<3.0.0` (interoperability tests drive the server with the official client)
 
 ### Removed
 - `mcp` and `anyio` as runtime dependencies

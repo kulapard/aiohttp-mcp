@@ -77,13 +77,13 @@ class StreamableHTTPSessionManager:
     def _on_task_done(self, task: asyncio.Task[None], session_id: str | None) -> None:
         """Handle completed server tasks — log errors, clean up zombie sessions."""
         self._tasks.discard(task)
+        if session_id:
+            self._server_instances.pop(session_id, None)
         if task.cancelled():
             return
         exc = task.exception()
         if exc is not None:
             logger.error("Server task for session %s failed: %s", session_id, exc, exc_info=exc)
-            if session_id and session_id in self._server_instances:
-                del self._server_instances[session_id]
 
     async def handle_request(self, request: web.Request) -> web.StreamResponse:
         if not self._running:
@@ -115,7 +115,10 @@ class StreamableHTTPSessionManager:
         task.add_done_callback(lambda t: self._on_task_done(t, None))
 
         await ready_event.wait()
-        return await http_transport.handle_request(request)
+        try:
+            return await http_transport.handle_request(request)
+        finally:
+            await http_transport.terminate()
 
     async def _handle_stateful_request(self, request: web.Request) -> web.StreamResponse:
         request_mcp_session_id = request.headers.get(MCP_SESSION_ID_HEADER)
@@ -154,9 +157,13 @@ class StreamableHTTPSessionManager:
                 task.add_done_callback(lambda t: self._on_task_done(t, new_session_id))
 
                 await ready_event.wait()
-                return await http_transport.handle_request(request)
+
+            response = await http_transport.handle_request(request)
+            if response.status >= HTTPStatus.BAD_REQUEST:
+                await http_transport.terminate()
+            return response
         else:
             return web.Response(
-                text="Bad Request: No valid session ID provided",
-                status=HTTPStatus.BAD_REQUEST,
+                text="Not Found: Invalid or expired session ID",
+                status=HTTPStatus.NOT_FOUND,
             )

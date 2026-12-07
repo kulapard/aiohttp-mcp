@@ -259,7 +259,7 @@ async def create_user(data: UserData) -> UserResult:
     return UserResult(id="123", name=data.name, email=data.email)
 ```
 
-Plain types (`str`, `dict`, `list`) continue to serialize as before. `outputSchema` is generated for any return type annotation — `BaseModel` and `dataclass` return values additionally get proper JSON serialization via Pydantic's `TypeAdapter` instead of `str()`.
+Plain types (`str`, `dict`, `list`) continue to serialize as before. `outputSchema` is generated only for return annotations that map to a JSON object (`BaseModel`, `dataclass`, `TypedDict`, `dict[str, ...]`), as MCP up to 2025-11-25 requires `type: "object"` at the root. Such tools also return the value as `structuredContent` (protocol 2025-06-18+).
 
 ### Client Example
 
@@ -268,28 +268,19 @@ Here's how to create a client that interacts with the MCP server using the `mcp`
 ```python
 import asyncio
 
-from mcp import ClientSession
-from mcp.client.streamable_http import streamablehttp_client
+from mcp import Client
 
 
 async def main():
-    # Connect to the MCP server
-    async with streamablehttp_client("http://localhost:8080/mcp") as (
-        read_stream,
-        write_stream,
-        _,
-    ):
-        async with ClientSession(read_stream, write_stream) as session:
-            # Initialize the session
-            await session.initialize()
+    # Connect to the MCP server (requires mcp >= 2.0)
+    async with Client("http://localhost:8080/mcp") as client:
+        # List available tools
+        tools = await client.list_tools()
+        print("Available tools:", [tool.name for tool in tools.tools])
 
-            # List available tools
-            tools = await session.list_tools()
-            print("Available tools:", [tool.name for tool in tools.tools])
-
-            # Call a tool
-            result = await session.call_tool("get_time", {"timezone": "UTC"})
-            print("Current time in UTC:", result.content)
+        # Call a tool
+        result = await client.call_tool("get_time", {"timezone": "UTC"})
+        print("Current time in UTC:", result.content)
 
 
 if __name__ == "__main__":
@@ -334,7 +325,7 @@ uv run pytest
 
 - Python 3.11 or higher
 - aiohttp >= 3.9.0, < 4.0.0
-- aiohttp-sse >= 2.2.0, < 3.0.0
+- aiohttp-sse >= 3.0, < 4.0.0
 - pydantic >= 2.0.0, < 3.0.0
 
 ## License
