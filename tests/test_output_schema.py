@@ -7,11 +7,11 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter
 
 from aiohttp_mcp import AiohttpMCP
 from aiohttp_mcp.protocol.models import TextContent
-from aiohttp_mcp.protocol.registry import ToolError, _build_output_adapter
+from aiohttp_mcp.protocol.registry import ToolError, _build_output_adapter, _build_structured_content
 
 # -- Test models --
 
@@ -466,3 +466,8 @@ class TestBackwardCompatibility:
         content = result[0]
         assert isinstance(content, TextContent)
         assert content.text == "custom"
+
+
+def test_structured_content_must_be_an_object() -> None:
+    with pytest.raises(ToolError, match="not an object"):
+        _build_structured_content(TypeAdapter(list[int]), [1])

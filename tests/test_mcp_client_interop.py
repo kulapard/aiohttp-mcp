@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 
 from aiohttp_mcp import AiohttpMCP, AppBuilder, InMemoryEventStore, get_current_context
 from aiohttp_mcp.protocol.models import MCP_PROTOCOL_VERSION_HEADER
+from aiohttp_mcp.streamable_http import StreamableHTTPServerTransport
 
 PATH = "/mcp"
 USER_SCHEMA = {
@@ -393,10 +394,22 @@ async def test_delete_removes_session_while_a_tool_is_running() -> None:
 
 @pytest.mark.parametrize("stateless", [True, False])
 @pytest.mark.parametrize("cancel_during", ["startup", "handler"])
-async def test_cancelled_request_leaves_no_server_task_or_session(stateless: bool, cancel_during: str) -> None:
+async def test_cancelled_request_leaves_no_server_task_or_session(
+    stateless: bool, cancel_during: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     app_builder = build_app_builder(stateless=stateless, json_response=True)
     manager = app_builder._session_manager
     body_requested = asyncio.Event()
+    server_starting = asyncio.Event()
+
+    @asynccontextmanager
+    async def blocked_connect(self: StreamableHTTPServerTransport) -> AsyncIterator[None]:
+        server_starting.set()
+        await asyncio.Event().wait()
+        yield
+
+    if cancel_during == "startup":
+        monkeypatch.setattr(StreamableHTTPServerTransport, "connect", blocked_connect)
 
     async def blocked_body() -> str:
         body_requested.set()
@@ -411,7 +424,7 @@ async def test_cancelled_request_leaves_no_server_task_or_session(stateless: boo
     async with manager.run():
         handler = asyncio.create_task(manager.handle_request(request))
         if cancel_during == "startup":
-            await asyncio.sleep(0)
+            await asyncio.wait_for(server_starting.wait(), 5)
         else:
             await asyncio.wait_for(body_requested.wait(), 5)
         handler.cancel()

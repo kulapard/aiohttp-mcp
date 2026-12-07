@@ -386,7 +386,7 @@ class StreamableHTTPServerTransport:
                 await self._clean_up_memory_streams(GET_STREAM_KEY)
 
         try:
-            async with sse_response(request, headers=headers, allow_all_methods=True) as sse_resp:
+            async with sse_response(request, headers=headers) as sse_resp:
                 async with asyncio.TaskGroup() as tg:
 
                     async def _process_response_inner() -> None:
@@ -530,7 +530,7 @@ class StreamableHTTPServerTransport:
                     await sse_stream_writer.aclose()
 
             try:
-                async with sse_response(request, headers=headers, allow_all_methods=True) as sse_resp:
+                async with sse_response(request, headers=headers) as sse_resp:
                     async with asyncio.TaskGroup() as tg:
 
                         async def _process_response_inner() -> None:
