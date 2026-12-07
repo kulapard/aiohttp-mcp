@@ -9,6 +9,7 @@ import inspect
 import json as _json_module
 import logging
 import re
+import warnings
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -211,8 +212,8 @@ class Registry:
         return tools
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> Sequence[Content]:
-        _, content = await self._call_tool(name, arguments)
-        return content
+        td, result = await self._call_tool(name, arguments)
+        return _build_content(td, result)
 
     async def call_tool_structured(
         self, name: str, arguments: dict[str, Any]
@@ -223,10 +224,15 @@ class Registry:
         Clients reject a result without it for such tools, so a return value that does
         not match the schema is a tool error.
         """
-        (td, result), content = await self._call_tool(name, arguments)
-        return content, _build_structured_content(td, result)
+        td, result = await self._call_tool(name, arguments)
+        if td.structured_adapter is None:
+            return _build_content(td, result), None
 
-    async def _call_tool(self, name: str, arguments: dict[str, Any]) -> tuple[tuple[ToolDef, Any], Sequence[Content]]:
+        structured = _build_structured_content(td.structured_adapter, result)
+        text = _json_module.dumps(structured, ensure_ascii=False, separators=(",", ":"))
+        return [TextContent(text=text)], structured
+
+    async def _call_tool(self, name: str, arguments: dict[str, Any]) -> tuple[ToolDef, Any]:
         td = self._tools.get(name)
         if td is None:
             raise ToolError(f"Unknown tool: {name}")
@@ -251,14 +257,7 @@ class Registry:
         except Exception as e:
             raise ToolError(str(e)) from e
 
-        if td.output_adapter is not None and not isinstance(result, (str, dict, list, *_CONTENT_TYPES)):
-            try:
-                json_bytes = td.output_adapter.dump_json(result)
-            except Exception as e:
-                raise ToolError(f"Failed to serialize tool output: {e}") from e
-            return (td, result), [TextContent(text=json_bytes.decode())]
-
-        return (td, result), _convert_to_content(result)
+        return td, result
 
     # -- Resource registration ----------------------------------------------
 
@@ -494,7 +493,7 @@ def _build_output_adapter(
 
     try:
         adapter = TypeAdapter(annotation)
-        schema = adapter.json_schema()
+        schema = adapter.json_schema(mode="serialization")
     except Exception:
         logger.warning(
             "Could not generate outputSchema for '%s' with return annotation %r",
@@ -516,13 +515,24 @@ def _build_output_adapter(
     return schema, serialization_adapter, adapter
 
 
-def _build_structured_content(td: ToolDef, result: Any) -> dict[str, Any] | None:
-    if td.structured_adapter is None:
-        return None
+def _build_content(td: ToolDef, result: Any) -> list[Content]:
+    if td.output_adapter is not None and not isinstance(result, (str, dict, list, *_CONTENT_TYPES)):
+        try:
+            json_bytes = td.output_adapter.dump_json(result)
+        except Exception as e:
+            raise ToolError(f"Failed to serialize tool output: {e}") from e
+        return [TextContent(text=json_bytes.decode())]
 
+    return _convert_to_content(result)
+
+
+def _build_structured_content(adapter: TypeAdapter[Any], result: Any) -> dict[str, Any]:
     try:
-        validated = td.structured_adapter.validate_python(result)
-        structured = td.structured_adapter.dump_python(validated, mode="json", by_alias=True)
+        validated = adapter.validate_python(result)
+        # Pydantic only warns when a model was mutated into a value its schema forbids
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            structured = adapter.dump_python(validated, mode="json", by_alias=True)
     except Exception as e:
         raise ToolError(f"Tool output does not match its output schema: {e}") from e
 

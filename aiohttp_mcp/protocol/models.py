@@ -32,7 +32,6 @@ SUPPORTED_PROTOCOL_VERSIONS: list[str] = [
 # Assumed when a request carries no MCP-Protocol-Version header and no handshake preceded it
 DEFAULT_NEGOTIATED_VERSION: str = "2025-03-26"
 MCP_PROTOCOL_VERSION_HEADER: str = "mcp-protocol-version"
-UNSUPPORTED_PROTOCOL_VERSION: int = -32022
 
 # ---------------------------------------------------------------------------
 # JSON-RPC 2.0 message types

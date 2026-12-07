@@ -41,11 +41,12 @@ Related Test Files:
 - test_mcp_client_interop.py: Official mcp SDK client against the server over HTTP
 """
 
+import asyncio
 from http import HTTPStatus
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from aiohttp import HttpVersion
+from aiohttp import HttpVersion, web
 
 from aiohttp_mcp.protocol.messages import EventMessage
 from aiohttp_mcp.protocol.models import (
@@ -590,6 +591,33 @@ class TestReplayEvents:
 
 class TestProtocolVersionValidation:
     """Test protocol version validation edge cases."""
+
+    async def test_falsy_error_response_is_still_returned(
+        self, transport_stateless: StreamableHTTPServerTransport, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """aiohttp < 3.10 responses are empty mappings, so an error response is falsy."""
+
+        class FalsyResponse(web.Response):
+            def __bool__(self) -> bool:
+                return False
+
+        monkeypatch.setattr(
+            transport_stateless,
+            "_create_error_response",
+            lambda message, status, *args, **kwargs: FalsyResponse(status=status),
+        )
+        request = create_mock_request(
+            method="POST",
+            headers={
+                "accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}",
+                "content-type": CONTENT_TYPE_JSON,
+                MCP_PROTOCOL_VERSION_HEADER: "1999-01-01",
+            },
+            body_text='{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}',
+        )
+        async with transport_stateless.connect():
+            response = await asyncio.wait_for(transport_stateless.handle_request(request), 2)
+            assert response.status == HTTPStatus.BAD_REQUEST
 
     async def test_unsupported_protocol_version(self, transport_stateless: StreamableHTTPServerTransport) -> None:
         """Unsupported protocol version returns 400."""

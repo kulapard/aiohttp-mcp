@@ -54,7 +54,7 @@ The library uses **Streamable HTTP** transport (MCP spec 2025-11-25):
 - JSON response mode for request-response patterns
 
 **Stateless vs Stateful:**
-- **Stateless (default):** Each request creates a fresh transport. Safe for load-balanced and multi-instance deployments. Tool notifications (`ctx.info()`) work inline via SSE POST responses. No server-initiated push or event replay. `event_store` is ignored.
+- **Stateless (default):** Each request creates a fresh transport. Safe for load-balanced and multi-instance deployments. Tool notifications (`ctx.info()`) work inline via SSE POST responses. No server-initiated push or event replay: a standalone SSE `GET` returns 405. `event_store` is ignored. The response shape follows the `MCP-Protocol-Version` header of each request.
 - **Stateful (`stateless=False`):** Sessions persist in memory on a single process. Enables server-initiated notifications via GET SSE stream and event replay/resumability via `event_store`. **Not suitable for multi-instance deployments** — session state and event store are in-process only. Requires sticky sessions behind a load balancer.
 
 **Event Store and Resumability:**
@@ -264,7 +264,7 @@ See `examples/server_context.py` for a complete example showing shared state via
 - Test utilities are in `tests/utils.py`
 - Run individual test files: `uv run pytest tests/test_<module>.py`
 - `mcp` package (>= 2.3) is a dev dependency used only as a client: `tests/test_mcp_client_interop.py` drives the server with `mcp.Client` over real HTTP, and `examples/client.py` uses it
-- The server speaks the handshake-era revisions only (2025-11-25, 2025-06-18, 2025-03-26); a request for 2026-07-28 gets JSON-RPC error `-32022` and the official client falls back to `initialize`
+- The server speaks the handshake-era revisions only (2025-11-25, 2025-06-18, 2025-03-26); a request with `MCP-Protocol-Version: 2026-07-28` gets HTTP 400 and the official client falls back to `initialize`
 
 ## Documentation Policy
 

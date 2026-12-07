@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **Structured return types**: Tools can now return Pydantic `BaseModel` or `dataclass` instances — they are automatically serialized to JSON via Pydantic's `TypeAdapter` instead of `str()`
-- **`outputSchema` generation**: Tools whose return annotation maps to a JSON object (`BaseModel`, `dataclass`, `TypedDict`, `dict[str, ...]`) populate `outputSchema` in `tools/list` and return `structuredContent` from `tools/call` (MCP protocol 2025-06-18+). A return value that does not match the schema is reported as a tool error
+- **`outputSchema` generation**: Tools whose return annotation has a JSON Schema with an object root (`BaseModel`, `dataclass`, `TypedDict`, `dict[str, ...]`) populate `outputSchema` in `tools/list` and return `structuredContent` from `tools/call` (MCP protocol 2025-06-18+). The schema describes the serialized output, the text content is the same JSON, and a return value that does not match the schema is reported as a tool error. Recursive models (root `$ref`) and non-object types get no schema
 - Native MCP protocol implementation (`aiohttp_mcp/protocol/`) replacing the `mcp` SDK dependency
   - JSON-RPC 2.0 dispatch engine with full MCP method support
   - Tool, Resource, and Prompt registries with decorator-based registration
@@ -24,12 +24,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - MCPServer dispatch loop tests (18 tests, 87% server.py coverage)
 
 ### Fixed
-- SSE responses to POST requests failed with `405 Method Not Allowed` under `aiohttp-sse` 3.0
+- SSE responses to POST requests failed with `500 Internal Server Error` under `aiohttp-sse` 3.0
 - Stateless mode leaked one server task per request; stateful mode leaked the session created by a rejected first request and kept terminated sessions
-- Stateless mode ignored the `MCP-Protocol-Version` header and always answered in the 2025-11-25 shape; the header now selects the response shape, and a request without it is treated as `2025-03-26`
+- Stateless mode ignored the `MCP-Protocol-Version` header and always answered in the 2025-11-25 shape; without a handshake the header now selects the response shape, and a request without it is treated as `2025-03-26`. A session keeps the version negotiated by `initialize`
 - `resources/read` on a templated resource returned the template URI instead of the requested URI
 - Requests with an unknown `Mcp-Session-Id` now get `404 Not Found` instead of `400`
-- Unsupported `MCP-Protocol-Version` now returns JSON-RPC error `-32022` with `data.supported` / `data.requested`, so clients probing for `2026-07-28` fall back to the `initialize` handshake
+- An unsupported `MCP-Protocol-Version` header is now rejected on `initialize` too, and the 400 error echoes the request id
+- Header validation fell through on `aiohttp` < 3.10, where an error response is falsy: unsupported protocol versions and wrong session ids reached the handler
+- A standalone SSE `GET` in stateless mode returns `405 Method Not Allowed`: no session exists to deliver events to it, and the stream leaked a server task
+- A request cancelled during startup or handling no longer leaves a server task or session behind; `DELETE` removes the session at once, even while a tool is running
 - `build_mcp_app()` and `setup_mcp_subapp()` now default to `stateless=True`, matching `AppBuilder` and documented behavior
 - Tools returning Pydantic models or dataclasses no longer produce ugly `str()` repr — they are serialized as proper JSON
 

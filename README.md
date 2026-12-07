@@ -259,7 +259,7 @@ async def create_user(data: UserData) -> UserResult:
     return UserResult(id="123", name=data.name, email=data.email)
 ```
 
-Plain types (`str`, `dict`, `list`) continue to serialize as before. `outputSchema` is generated only for return annotations that map to a JSON object (`BaseModel`, `dataclass`, `TypedDict`, `dict[str, ...]`), as MCP up to 2025-11-25 requires `type: "object"` at the root. Such tools also return the value as `structuredContent` (protocol 2025-06-18+).
+Plain types (`str`, `dict`, `list`) continue to serialize as before. `outputSchema` is generated only when the JSON Schema of the return annotation has `type: "object"` at the root, as MCP up to 2025-11-25 requires: `BaseModel`, `dataclass`, `TypedDict`, `dict[str, ...]`. Scalars, lists, `Optional[...]` and recursive models (their schema root is a `$ref`) get no schema. A tool with a schema also returns the value as `structuredContent` (protocol 2025-06-18+), and a return value that does not match the schema is reported as a tool error.
 
 ### Client Example
 

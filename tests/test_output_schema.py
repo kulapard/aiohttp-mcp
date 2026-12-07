@@ -1,6 +1,7 @@
 """Tests for structured return types (BaseModel, dataclass) and outputSchema generation."""
 
 import dataclasses
+import inspect
 import json
 from collections.abc import Callable
 from typing import Any
@@ -180,9 +181,12 @@ def _no_annotation_tool(msg: str):  # type: ignore[no-untyped-def]
 class TestErrorPaths:
     """Test error/failure paths in _build_output_adapter and call_tool serialization."""
 
-    async def test_uninspectable_function_returns_no_schema(self) -> None:
-        """Functions whose signature can't be inspected should return no schema and no adapters."""
-        # Built-in functions raise ValueError from inspect.signature
+    async def test_uninspectable_function_returns_no_schema(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def uninspectable(*args: Any, **kwargs: Any) -> Any:
+            raise ValueError("no signature found")
+
+        monkeypatch.setattr(inspect, "signature", uninspectable)
+
         assert _build_output_adapter(len) == (None, None, None)
 
     async def test_unsupported_annotation_returns_no_schema(self) -> None:

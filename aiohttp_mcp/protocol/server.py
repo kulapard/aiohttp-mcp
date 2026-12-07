@@ -168,10 +168,12 @@ class MCPServer:
 
                 try:
                     header_version = http_request.headers.get(MCP_PROTOCOL_VERSION_HEADER) if http_request else None
-                    if header_version in SUPPORTED_PROTOCOL_VERSIONS:
+                    if negotiated_version is not None:
+                        version = negotiated_version
+                    elif header_version in SUPPORTED_PROTOCOL_VERSIONS:
                         version = header_version
                     else:
-                        version = negotiated_version or DEFAULT_NEGOTIATED_VERSION
+                        version = DEFAULT_NEGOTIATED_VERSION
 
                     result = await self._dispatch(method, params, version)
                     await send_response(
@@ -252,24 +254,7 @@ class MCPServer:
             return {"tools": [dump_for_version(t, version) for t in tools]}
 
         elif method == "tools/call":
-            name = params.get("name", "")
-            arguments = params.get("arguments", {})
-
-            try:
-                content, structured_content = await self.registry.call_tool_structured(name, arguments)
-                call_result: dict[str, Any] = {
-                    "content": [dump_for_version(c, version) for c in content],
-                    "isError": False,
-                }
-                if structured_content is not None and version != "2025-03-26":
-                    call_result["structuredContent"] = structured_content
-                return call_result
-            except ToolError as e:
-                logger.warning("Tool '%s' execution error: %s", name, e)
-                return {
-                    "content": [{"type": "text", "text": str(e)}],
-                    "isError": True,
-                }
+            return await self._call_tool(params, version)
 
         elif method == "resources/list":
             resources = await self.registry.list_resources()
@@ -298,6 +283,31 @@ class MCPServer:
 
         else:
             raise _MethodNotFoundError(f"Method not found: {method}")
+
+    async def _call_tool(self, params: dict[str, Any], version: str) -> dict[str, Any]:
+        name = params.get("name", "")
+        arguments = params.get("arguments", {})
+
+        try:
+            structured_content: dict[str, Any] | None = None
+            if version == "2025-03-26":
+                content = await self.registry.call_tool(name, arguments)
+            else:
+                content, structured_content = await self.registry.call_tool_structured(name, arguments)
+
+            call_result: dict[str, Any] = {
+                "content": [dump_for_version(c, version) for c in content],
+                "isError": False,
+            }
+            if structured_content is not None:
+                call_result["structuredContent"] = structured_content
+            return call_result
+        except ToolError as e:
+            logger.warning("Tool '%s' execution error: %s", name, e)
+            return {
+                "content": [{"type": "text", "text": str(e)}],
+                "isError": True,
+            }
 
 
 class _MethodNotFoundError(Exception):

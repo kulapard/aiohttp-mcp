@@ -12,7 +12,6 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from enum import StrEnum
 from http import HTTPStatus
-from typing import Any
 
 from aiohttp import web
 from aiohttp_sse import sse_response
@@ -27,7 +26,6 @@ from .protocol.models import (
     MCP_PROTOCOL_VERSION_HEADER,
     PARSE_ERROR,
     SUPPORTED_PROTOCOL_VERSIONS,
-    UNSUPPORTED_PROTOCOL_VERSION,
     ErrorData,
     JSONRPCError,
     JSONRPCMessage,
@@ -100,13 +98,17 @@ class StreamableHTTPServerTransport:
         ] = {}
         self._terminated = False
 
+    @property
+    def is_terminated(self) -> bool:
+        return self._terminated
+
     def _create_error_response(
         self,
         error_message: str,
         status_code: HTTPStatus,
         error_code: int = INVALID_REQUEST,
         headers: dict[str, str] | None = None,
-        error_data: dict[str, Any] | None = None,
+        request_id: RequestId = "server-error",
     ) -> web.Response:
         response_headers = {"Content-Type": CONTENT_TYPE_JSON}
         if headers:
@@ -116,8 +118,8 @@ class StreamableHTTPServerTransport:
 
         error_response = JSONRPCError(
             jsonrpc="2.0",
-            id="server-error",
-            error=ErrorData(code=error_code, message=error_message, data=error_data),
+            id=request_id,
+            error=ErrorData(code=error_code, message=error_message),
         )
         return web.Response(
             body=error_response.model_dump_json(by_alias=True, exclude_none=True),
@@ -229,7 +231,13 @@ class StreamableHTTPServerTransport:
                         return self._create_error_response(
                             "Not Found: Invalid or expired session ID", HTTPStatus.NOT_FOUND
                         )
-            elif error_response := await self._validate_request_headers(request):
+
+            rpc_id = getattr(message.root, "id", None)
+            if is_initialization_request:
+                error_response = await self._validate_protocol_version(request, rpc_id)
+            else:
+                error_response = await self._validate_request_headers(request, rpc_id)
+            if error_response is not None:
                 return error_response
 
             # For notifications and responses only, return 202 Accepted
@@ -340,7 +348,8 @@ class StreamableHTTPServerTransport:
                 "Not Acceptable: Client must accept text/event-stream", HTTPStatus.NOT_ACCEPTABLE
             )
 
-        if error_response := await self._validate_request_headers(request):
+        error_response = await self._validate_request_headers(request)
+        if error_response is not None:
             return error_response
 
         if last_event_id := request.headers.get(LAST_EVENT_ID_HEADER):
@@ -404,7 +413,8 @@ class StreamableHTTPServerTransport:
                 "Method Not Allowed: Session termination not supported", HTTPStatus.METHOD_NOT_ALLOWED
             )
 
-        if error_response := await self._validate_request_headers(request):
+        error_response = await self._validate_request_headers(request)
+        if error_response is not None:
             return error_response
 
         await self.terminate()
@@ -443,12 +453,13 @@ class StreamableHTTPServerTransport:
             headers[MCP_SESSION_ID_HEADER] = self.mcp_session_id
         return self._create_error_response("Method Not Allowed", HTTPStatus.METHOD_NOT_ALLOWED, headers=headers)
 
-    async def _validate_request_headers(self, request: web.Request) -> web.Response | None:
-        if error_response := await self._validate_protocol_version(request):
+    async def _validate_request_headers(
+        self, request: web.Request, request_id: RequestId | None = None
+    ) -> web.Response | None:
+        error_response = await self._validate_protocol_version(request, request_id)
+        if error_response is not None:
             return error_response
-        if error_response := await self._validate_session(request):
-            return error_response
-        return None
+        return await self._validate_session(request)
 
     async def _validate_session(self, request: web.Request) -> web.Response | None:
         if not self.mcp_session_id:
@@ -461,7 +472,9 @@ class StreamableHTTPServerTransport:
             return self._create_error_response("Not Found: Invalid or expired session ID", HTTPStatus.NOT_FOUND)
         return None
 
-    async def _validate_protocol_version(self, request: web.Request) -> web.Response | None:
+    async def _validate_protocol_version(
+        self, request: web.Request, request_id: RequestId | None = None
+    ) -> web.Response | None:
         protocol_version = request.headers.get(MCP_PROTOCOL_VERSION_HEADER)
         if protocol_version is None:
             protocol_version = DEFAULT_NEGOTIATED_VERSION
@@ -472,8 +485,7 @@ class StreamableHTTPServerTransport:
                 f"Bad Request: Unsupported protocol version: {protocol_version}. "
                 + f"Supported versions: {supported_versions}",
                 HTTPStatus.BAD_REQUEST,
-                UNSUPPORTED_PROTOCOL_VERSION,
-                error_data={"supported": SUPPORTED_PROTOCOL_VERSIONS, "requested": protocol_version},
+                request_id="server-error" if request_id is None else request_id,
             )
         return None
 
