@@ -19,7 +19,7 @@ This is a Python library (requires Python 3.11+) that provides Model Context Pro
 
 ### Runtime Dependencies
 
-Only 3 runtime dependencies: `aiohttp`, `aiohttp-sse`, `pydantic`
+Only 3 runtime dependencies: `aiohttp`, `aiohttp-sse` (>= 3.0), `pydantic`
 
 ### Key Components
 
@@ -263,7 +263,8 @@ See `examples/server_context.py` for a complete example showing shared state via
 - Coverage reporting configured for branch coverage
 - Test utilities are in `tests/utils.py`
 - Run individual test files: `uv run pytest tests/test_<module>.py`
-- `mcp` package is a dev dependency used only for E2E test client (`mcp.ClientSession`)
+- `mcp` package (>= 2.3) is a dev dependency used only as a client: `tests/test_mcp_client_interop.py` drives the server with `mcp.Client` over real HTTP, and `examples/client.py` uses it
+- The server speaks the handshake-era revisions only (2025-11-25, 2025-06-18, 2025-03-26); a request for 2026-07-28 gets JSON-RPC error `-32022` and the official client falls back to `initialize`
 
 ## Documentation Policy
 

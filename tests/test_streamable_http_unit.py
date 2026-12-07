@@ -38,7 +38,7 @@ When to Add Tests Here:
 
 Related Test Files:
 - test_streamable_http_integration.py: Integration tests with real MCP servers
-- test_sse_transport.py: Tests for SSE transport mode
+- test_mcp_client_interop.py: Official mcp SDK client against the server over HTTP
 """
 
 from http import HTTPStatus
