@@ -46,6 +46,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `mcp` moved from runtime dependency to dev-only dependency (used for E2E test client)
 - `add_resource()` now accepts `(fn, uri, **kwargs)` instead of a `FastMCPResource` object
 - `add_prompt()` now accepts `(fn, **kwargs)` instead of a `FastMCPPrompt` object
+- Tools returning a scalar or a list (`-> int`, `-> list[str]`) return text content only. 0.7.0 delegated to FastMCP, which also returned `structuredContent` wrapped as `{"result": ...}`; clients reading that field must parse the text instead
+- `aiohttp-sse` 2.x is no longer supported: applications pinning `aiohttp-sse<3` must lift the pin to upgrade
 - `aiohttp-sse` requirement is now `>=3.0,<4.0.0`; dev-only `mcp` requirement is now `>=2.3.0,<3.0.0` (interoperability tests drive the server with the official client)
 
 ### Removed
