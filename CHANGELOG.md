@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **Structured return types**: Tools can now return Pydantic `BaseModel` or `dataclass` instances — they are automatically serialized to JSON via Pydantic's `TypeAdapter` instead of `str()`
-- **`outputSchema` generation**: Tools with return type annotations automatically populate `outputSchema` in `tools/list` responses (supported in MCP protocol 2025-06-18+)
+- **`outputSchema` generation**: Tools whose return annotation maps to a JSON object (`BaseModel`, `dataclass`, `TypedDict`, `dict[str, ...]`) populate `outputSchema` in `tools/list` and return `structuredContent` from `tools/call` (MCP protocol 2025-06-18+). A return value that does not match the schema is reported as a tool error
 - Native MCP protocol implementation (`aiohttp_mcp/protocol/`) replacing the `mcp` SDK dependency
   - JSON-RPC 2.0 dispatch engine with full MCP method support
   - Tool, Resource, and Prompt registries with decorator-based registration
@@ -25,8 +25,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - SSE responses to POST requests failed with `405 Method Not Allowed` under `aiohttp-sse` 3.0
-- `tools/list` was rejected by the official `mcp` client when a tool had a non-object return annotation (`str`, `int`, `list`, ...): `outputSchema` is now generated only for object-shaped return types
-- Tools with an `outputSchema` now return `structuredContent` (protocol 2025-06-18+), which clients require
 - Stateless mode leaked one server task per request; stateful mode leaked the session created by a rejected first request and kept terminated sessions
 - Stateless mode ignored the `MCP-Protocol-Version` header and always answered in the 2025-11-25 shape; the header now selects the response shape, and a request without it is treated as `2025-03-26`
 - `resources/read` on a templated resource returned the template URI instead of the requested URI

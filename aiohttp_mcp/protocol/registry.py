@@ -211,7 +211,7 @@ class Registry:
         return tools
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> Sequence[Content]:
-        content, _ = await self.call_tool_structured(name, arguments)
+        _, content = await self._call_tool(name, arguments)
         return content
 
     async def call_tool_structured(
@@ -219,9 +219,14 @@ class Registry:
     ) -> tuple[Sequence[Content], dict[str, Any] | None]:
         """Call a tool and return its content together with ``structuredContent``.
 
-        The structured part is set only for tools that advertise an ``outputSchema``:
-        clients reject a result without it for such tools.
+        The structured part is set only for tools that advertise an ``outputSchema``.
+        Clients reject a result without it for such tools, so a return value that does
+        not match the schema is a tool error.
         """
+        (td, result), content = await self._call_tool(name, arguments)
+        return content, _build_structured_content(td, result)
+
+    async def _call_tool(self, name: str, arguments: dict[str, Any]) -> tuple[tuple[ToolDef, Any], Sequence[Content]]:
         td = self._tools.get(name)
         if td is None:
             raise ToolError(f"Unknown tool: {name}")
@@ -251,9 +256,9 @@ class Registry:
                 json_bytes = td.output_adapter.dump_json(result)
             except Exception as e:
                 raise ToolError(f"Failed to serialize tool output: {e}") from e
-            return [TextContent(text=json_bytes.decode())], _build_structured_content(td, result)
+            return (td, result), [TextContent(text=json_bytes.decode())]
 
-        return _convert_to_content(result), _build_structured_content(td, result)
+        return (td, result), _convert_to_content(result)
 
     # -- Resource registration ----------------------------------------------
 
@@ -518,11 +523,13 @@ def _build_structured_content(td: ToolDef, result: Any) -> dict[str, Any] | None
     try:
         validated = td.structured_adapter.validate_python(result)
         structured = td.structured_adapter.dump_python(validated, mode="json", by_alias=True)
-    except Exception:
-        logger.warning("Tool '%s' returned a value that does not match its outputSchema", td.name, exc_info=True)
-        return None
+    except Exception as e:
+        raise ToolError(f"Tool output does not match its output schema: {e}") from e
 
-    return structured if isinstance(structured, dict) else None
+    if not isinstance(structured, dict):
+        raise ToolError("Tool output does not match its output schema: not an object")
+
+    return structured
 
 
 _CONTENT_TYPES = (TextContent, ImageContent, AudioContent, EmbeddedResource, ResourceLink)

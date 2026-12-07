@@ -51,6 +51,11 @@ def build_app_builder(*, stateless: bool, json_response: bool) -> AppBuilder:
         """Get a user"""
         return User(name=name, age=30)
 
+    @mcp.tool()
+    async def broken_user() -> User:
+        """Return a value that does not match the declared type"""
+        return "not a user"  # type: ignore[return-value]
+
     @mcp.resource("config://{service}")
     async def config(service: str) -> str:
         """Service config"""
@@ -62,6 +67,15 @@ def build_app_builder(*, stateless: bool, json_response: bool) -> AppBuilder:
         return f"Greet {name}"
 
     return AppBuilder(mcp=mcp, path=PATH, stateless=stateless, json_response=json_response)
+
+
+async def wait_until_idle(app_builder: AppBuilder) -> bool:
+    manager = app_builder._session_manager
+    for _ in range(100):
+        if not manager._tasks and not manager._server_instances:
+            return True
+        await asyncio.sleep(0.05)
+    return False
 
 
 @asynccontextmanager
@@ -80,6 +94,7 @@ async def test_official_client_full_session(stateless: bool, json_response: bool
             tools = await client.list_tools()
             add_result = await client.call_tool("add", {"a": 1, "b": 2})
             user_result = await client.call_tool("get_user", {"name": "Ann"})
+            broken_result = await client.call_tool("broken_user", {})
             resource = await client.read_resource("config://billing")
             templates = await client.list_resource_templates()
             prompts = await client.list_prompts()
@@ -89,6 +104,7 @@ async def test_official_client_full_session(stateless: bool, json_response: bool
             assert [(t.name, t.title, t.output_schema) for t in tools.tools] == [
                 ("add", None, None),
                 ("get_user", "Get user", USER_SCHEMA),
+                ("broken_user", None, USER_SCHEMA),
             ]
             assert (add_result.content, add_result.structured_content, add_result.is_error) == (
                 [TextContent(type="text", text="3")],
@@ -100,6 +116,7 @@ async def test_official_client_full_session(stateless: bool, json_response: bool
                 {"name": "Ann", "age": 30},
                 False,
             )
+            assert (broken_result.is_error, broken_result.structured_content) == (True, None)
             assert [(str(c.uri), c.text) for c in resource.contents if isinstance(c, TextResourceContents)] == [
                 ("config://billing", "config for billing")
             ]
@@ -130,14 +147,12 @@ async def test_official_client_receives_tool_notifications_over_sse(stateless: b
 @pytest.mark.parametrize(("stateless", "json_response"), SERVER_MODES)
 async def test_official_client_leaves_no_server_tasks_or_sessions(stateless: bool, json_response: bool) -> None:
     app_builder = build_app_builder(stateless=stateless, json_response=json_response)
-    manager = app_builder._session_manager
 
     async with run_server(app_builder) as url:
         async with Client(url) as client:
             await client.call_tool("add", {"a": 1, "b": 2})
 
-        await asyncio.sleep(0.1)
-        assert (len(manager._tasks), len(manager._server_instances)) == (0, 0)
+        assert await wait_until_idle(app_builder)
 
 
 def rpc_headers(protocol_version: str | None) -> dict[str, str]:
@@ -200,7 +215,7 @@ async def test_unsupported_protocol_version_lists_supported_versions(stateless: 
             headers=rpc_headers("2026-07-28"),
         )
         body = await response.json()
-        await asyncio.sleep(0.1)
+        idle = await wait_until_idle(app_builder)
 
     assert (response.status, body) == (
         HTTPStatus.BAD_REQUEST,
@@ -217,4 +232,4 @@ async def test_unsupported_protocol_version_lists_supported_versions(stateless: 
             },
         },
     )
-    assert (len(app_builder._session_manager._tasks), len(app_builder._session_manager._server_instances)) == (0, 0)
+    assert idle

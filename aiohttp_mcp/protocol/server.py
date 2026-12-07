@@ -31,7 +31,7 @@ from .models import (
     ToolsCapability,
 )
 from .registry import Registry, ToolError
-from .streams import StreamReader, StreamWriter
+from .streams import ClosedStreamError, StreamReader, StreamWriter
 from .versions import dump_for_version
 
 logger = logging.getLogger(__name__)
@@ -73,7 +73,10 @@ class MCPServer:
                 message=JSONRPCMessage(root=msg),
                 metadata=metadata,
             )
-            await write_stream.send(session_msg)
+            try:
+                await write_stream.send(session_msg)
+            except ClosedStreamError:
+                logger.debug("Client disconnected before the response for id=%s was sent", msg.id)
 
         async def send_error(
             request_id: str | int,
