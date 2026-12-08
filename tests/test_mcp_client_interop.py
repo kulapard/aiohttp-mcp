@@ -12,7 +12,7 @@ from unittest.mock import MagicMock
 import pytest
 from aiohttp import ClientResponse, web
 from aiohttp.test_utils import TestClient, TestServer
-from mcp import Client
+from mcp import Client, MCPError
 from mcp.types import LoggingMessageNotificationParams, TextContent, TextResourceContents
 from pydantic import BaseModel, Field
 
@@ -303,6 +303,18 @@ async def test_structured_content_and_text_come_from_one_serialisation(tool: str
 
     text = [c.text for c in result.content if isinstance(c, TextContent)]
     assert (result.is_error, result.structured_content, [json.loads(t) for t in text]) == (False, expected, [expected])
+
+
+@pytest.mark.parametrize("stateless", [True, False])
+async def test_unknown_resource_is_resource_not_found(stateless: bool) -> None:
+    app_builder = build_app_builder(stateless=stateless, json_response=False)
+
+    async with run_server(app_builder) as url:
+        async with Client(url) as client:
+            with pytest.raises(MCPError) as error:
+                await asyncio.wait_for(client.read_resource("missing://x"), 5)
+
+    assert (error.value.code, error.value.error.data) == (-32002, {"uri": "missing://x"})
 
 
 async def test_output_made_invalid_after_construction_is_a_tool_error() -> None:
