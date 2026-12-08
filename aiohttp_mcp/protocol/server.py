@@ -11,8 +11,10 @@ from typing import Any
 from .context import Context, RequestContext, set_current_context
 from .messages import ServerMessageMetadata, SessionMessage
 from .models import (
+    DEFAULT_NEGOTIATED_VERSION,
     INTERNAL_ERROR,
     LATEST_PROTOCOL_VERSION,
+    MCP_PROTOCOL_VERSION_HEADER,
     METHOD_NOT_FOUND,
     SUPPORTED_PROTOCOL_VERSIONS,
     ErrorData,
@@ -29,7 +31,7 @@ from .models import (
     ToolsCapability,
 )
 from .registry import Registry, ToolError
-from .streams import StreamReader, StreamWriter
+from .streams import ClosedStreamError, StreamReader, StreamWriter
 from .versions import dump_for_version
 
 logger = logging.getLogger(__name__)
@@ -61,7 +63,7 @@ class MCPServer:
         raise_exceptions: bool = False,
     ) -> None:
         """Main dispatch loop - reads messages and dispatches to handlers."""
-        negotiated_version = LATEST_PROTOCOL_VERSION
+        negotiated_version: str | None = None
 
         async def send_response(
             msg: JSONRPCResponse | JSONRPCError,
@@ -71,7 +73,10 @@ class MCPServer:
                 message=JSONRPCMessage(root=msg),
                 metadata=metadata,
             )
-            await write_stream.send(session_msg)
+            try:
+                await write_stream.send(session_msg)
+            except ClosedStreamError:
+                logger.debug("Client disconnected before the response for id=%s was sent", msg.id)
 
         async def send_error(
             request_id: str | int,
@@ -162,7 +167,15 @@ class MCPServer:
                 set_current_context(ctx)
 
                 try:
-                    result = await self._dispatch(method, params, negotiated_version)
+                    header_version = http_request.headers.get(MCP_PROTOCOL_VERSION_HEADER) if http_request else None
+                    if negotiated_version is not None:
+                        version = negotiated_version
+                    elif header_version in SUPPORTED_PROTOCOL_VERSIONS:
+                        version = header_version
+                    else:
+                        version = DEFAULT_NEGOTIATED_VERSION
+
+                    result = await self._dispatch(method, params, version)
                     await send_response(
                         JSONRPCResponse(id=request_id, result=result),
                         metadata=response_metadata,
@@ -241,21 +254,7 @@ class MCPServer:
             return {"tools": [dump_for_version(t, version) for t in tools]}
 
         elif method == "tools/call":
-            name = params.get("name", "")
-            arguments = params.get("arguments", {})
-
-            try:
-                content = await self.registry.call_tool(name, arguments)
-                return {
-                    "content": [dump_for_version(c, version) for c in content],
-                    "isError": False,
-                }
-            except ToolError as e:
-                logger.warning("Tool '%s' execution error: %s", name, e)
-                return {
-                    "content": [{"type": "text", "text": str(e)}],
-                    "isError": True,
-                }
+            return await self._call_tool(params, version)
 
         elif method == "resources/list":
             resources = await self.registry.list_resources()
@@ -284,6 +283,31 @@ class MCPServer:
 
         else:
             raise _MethodNotFoundError(f"Method not found: {method}")
+
+    async def _call_tool(self, params: dict[str, Any], version: str) -> dict[str, Any]:
+        name = params.get("name", "")
+        arguments = params.get("arguments", {})
+
+        try:
+            structured_content: dict[str, Any] | None = None
+            if version == "2025-03-26":
+                content = await self.registry.call_tool(name, arguments)
+            else:
+                content, structured_content = await self.registry.call_tool_structured(name, arguments)
+
+            call_result: dict[str, Any] = {
+                "content": [dump_for_version(c, version) for c in content],
+                "isError": False,
+            }
+            if structured_content is not None:
+                call_result["structuredContent"] = structured_content
+            return call_result
+        except ToolError as e:
+            logger.warning("Tool '%s' execution error: %s", name, e)
+            return {
+                "content": [{"type": "text", "text": str(e)}],
+                "isError": True,
+            }
 
 
 class _MethodNotFoundError(Exception):

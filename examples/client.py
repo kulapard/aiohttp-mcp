@@ -16,12 +16,12 @@ from anthropic.types import (
 )
 from dotenv import load_dotenv
 from mcp import ClientSession
-from mcp.client.sse import sse_client
+from mcp.client.streamable_http import streamable_http_client
 
 load_dotenv()  # load environment variables from .env
 
 MCP_SERVER_URL = "http://localhost:8080/mcp"
-ANTHROPIC_MODEL = "claude-3-5-sonnet-20241022"
+ANTHROPIC_MODEL = "claude-sonnet-5-5"
 MAX_TOKENS = 1000
 
 
@@ -33,8 +33,8 @@ class MCPClient:
         self.anthropic: Anthropic = Anthropic()
 
     @asynccontextmanager
-    async def connect_sse(self, url: str) -> AsyncGenerator[None, None]:
-        async with sse_client(url) as (read_stream, write_stream):
+    async def connect(self, url: str) -> AsyncGenerator[None, None]:
+        async with streamable_http_client(url) as (read_stream, write_stream):
             async with ClientSession(read_stream, write_stream) as session:
                 self.session = session
 
@@ -152,7 +152,7 @@ class MCPClient:
 async def main() -> None:
     client = MCPClient()
     try:
-        async with client.connect_sse(MCP_SERVER_URL):
+        async with client.connect(MCP_SERVER_URL):
             await client.chat_loop()
     finally:
         await client.cleanup()

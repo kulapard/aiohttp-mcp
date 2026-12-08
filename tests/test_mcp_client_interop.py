@@ -1,0 +1,433 @@
+"""Interoperability tests: the official ``mcp`` SDK client drives the server over real HTTP."""
+
+import asyncio
+import datetime
+import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from http import HTTPStatus
+from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
+from aiohttp.test_utils import TestClient, TestServer
+from mcp import Client
+from mcp.types import LoggingMessageNotificationParams, TextContent, TextResourceContents
+from pydantic import BaseModel, Field
+
+from aiohttp_mcp import AiohttpMCP, AppBuilder, InMemoryEventStore, get_current_context
+from aiohttp_mcp.protocol.models import MCP_PROTOCOL_VERSION_HEADER
+from aiohttp_mcp.streamable_http import StreamableHTTPServerTransport
+
+PATH = "/mcp"
+USER_SCHEMA = {
+    "properties": {"name": {"title": "Name", "type": "string"}, "age": {"title": "Age", "type": "integer"}},
+    "required": ["name", "age"],
+    "title": "User",
+    "type": "object",
+}
+SLOW_TOOL_STARTED = asyncio.Event()
+SLOW_TOOL_RELEASE = asyncio.Event()
+SERVER_MODES = [
+    pytest.param(True, False, id="stateless-sse"),
+    pytest.param(True, True, id="stateless-json"),
+    pytest.param(False, False, id="stateful-sse"),
+    pytest.param(False, True, id="stateful-json"),
+]
+
+
+class User(BaseModel):
+    name: str
+    age: int
+
+
+class Aliased(BaseModel):
+    value: int = Field(serialization_alias="wireValue")
+
+
+def build_app_builder(*, stateless: bool, json_response: bool) -> AppBuilder:
+    mcp = AiohttpMCP(event_store=None if stateless else InMemoryEventStore())
+
+    @mcp.tool()
+    async def add(a: int, b: int) -> int:
+        """Add two numbers"""
+        ctx = get_current_context()
+        await ctx.info("adding")
+        await ctx.report_progress(1, 2)
+        return a + b
+
+    @mcp.tool(title="Get user")
+    async def get_user(name: str) -> User:
+        """Get a user"""
+        return User(name=name, age=30)
+
+    @mcp.tool()
+    async def broken_user() -> User:
+        """Return a value that does not match the declared type"""
+        return "not a user"  # type: ignore[return-value]
+
+    @mcp.tool()
+    async def aliased() -> Aliased:
+        """Serialise a field under another name"""
+        return Aliased(value=1)
+
+    @mcp.tool()
+    async def mutated_user() -> User:
+        """Return a model made invalid after construction"""
+        user = User(name="Ann", age=30)
+        user.age = "oops"  # type: ignore[assignment]
+        return user
+
+    @mcp.tool()
+    async def holidays() -> dict[str, datetime.date]:
+        """Return values that plain json cannot serialise"""
+        return {"new_year": datetime.date(2027, 1, 1)}
+
+    @mcp.tool()
+    async def coerced() -> dict[str, int]:
+        """Return a value the output type coerces"""
+        return {"count": "3"}  # type: ignore[dict-item]
+
+    @mcp.tool()
+    async def slow() -> str:
+        """Wait until released"""
+        SLOW_TOOL_STARTED.set()
+        await SLOW_TOOL_RELEASE.wait()
+        return "done"
+
+    @mcp.resource("config://{service}")
+    async def config(service: str) -> str:
+        """Service config"""
+        return f"config for {service}"
+
+    @mcp.prompt()
+    async def greet(name: str) -> str:
+        """Greet a user"""
+        return f"Greet {name}"
+
+    return AppBuilder(mcp=mcp, path=PATH, stateless=stateless, json_response=json_response)
+
+
+async def wait_until_idle(app_builder: AppBuilder) -> bool:
+    manager = app_builder._session_manager
+    for _ in range(40):
+        if not manager._tasks and not manager._server_instances:
+            return True
+        await asyncio.sleep(0.05)
+    return False
+
+
+@asynccontextmanager
+async def run_server(app_builder: AppBuilder) -> AsyncIterator[str]:
+    async with TestServer(app_builder.build()) as server:
+        yield str(server.make_url(PATH))
+
+
+@pytest.mark.parametrize(("stateless", "json_response"), SERVER_MODES)
+@pytest.mark.parametrize("mode", ["auto", "legacy"])
+async def test_official_client_full_session(stateless: bool, json_response: bool, mode: str) -> None:
+    app_builder = build_app_builder(stateless=stateless, json_response=json_response)
+
+    async with run_server(app_builder) as url:
+        async with Client(url, mode=mode) as client:
+            tools = await client.list_tools()
+            add_result = await client.call_tool("add", {"a": 1, "b": 2})
+            user_result = await client.call_tool("get_user", {"name": "Ann"})
+            broken_result = await client.call_tool("broken_user", {})
+            resource = await client.read_resource("config://billing")
+            templates = await client.list_resource_templates()
+            prompts = await client.list_prompts()
+            prompt = await client.get_prompt("greet", {"name": "Ann"})
+
+            assert client.protocol_version == "2025-11-25"
+            assert [(t.name, t.title, t.output_schema) for t in tools.tools[:3]] == [
+                ("add", None, None),
+                ("get_user", "Get user", USER_SCHEMA),
+                ("broken_user", None, USER_SCHEMA),
+            ]
+            assert (add_result.content, add_result.structured_content, add_result.is_error) == (
+                [TextContent(type="text", text="3")],
+                None,
+                False,
+            )
+            assert (user_result.content, user_result.structured_content, user_result.is_error) == (
+                [TextContent(type="text", text='{"name":"Ann","age":30}')],
+                {"name": "Ann", "age": 30},
+                False,
+            )
+            assert (broken_result.is_error, broken_result.structured_content) == (True, None)
+            assert [(str(c.uri), c.text) for c in resource.contents if isinstance(c, TextResourceContents)] == [
+                ("config://billing", "config for billing")
+            ]
+            assert [t.uri_template for t in templates.resource_templates] == ["config://{service}"]
+            assert [p.name for p in prompts.prompts] == ["greet"]
+            assert [m.content for m in prompt.messages] == [TextContent(type="text", text="Greet Ann")]
+
+
+@pytest.mark.parametrize("stateless", [True, False])
+async def test_official_client_receives_tool_notifications_over_sse(stateless: bool) -> None:
+    app_builder = build_app_builder(stateless=stateless, json_response=False)
+    logs: list[Any] = []
+    seen_progress: list[tuple[float, float | None]] = []
+
+    async def on_log(params: LoggingMessageNotificationParams) -> None:
+        logs.append(params.data)
+
+    async def on_progress(progress: float, total: float | None, message: str | None) -> None:
+        seen_progress.append((progress, total))
+
+    async with run_server(app_builder) as url:
+        async with Client(url, logging_callback=on_log) as client:
+            await client.call_tool("add", {"a": 1, "b": 2}, progress_callback=on_progress)
+
+    assert (logs, seen_progress) == (["adding"], [(1.0, 2.0)])
+
+
+@pytest.mark.parametrize(("stateless", "json_response"), SERVER_MODES)
+async def test_official_client_leaves_no_server_tasks_or_sessions(stateless: bool, json_response: bool) -> None:
+    app_builder = build_app_builder(stateless=stateless, json_response=json_response)
+
+    async with run_server(app_builder) as url:
+        async with Client(url) as client:
+            await client.call_tool("add", {"a": 1, "b": 2})
+
+        assert await wait_until_idle(app_builder)
+
+
+def rpc_headers(protocol_version: str | None) -> dict[str, str]:
+    headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
+    if protocol_version is not None:
+        headers[MCP_PROTOCOL_VERSION_HEADER] = protocol_version
+    return headers
+
+
+@pytest.mark.parametrize(
+    ("protocol_version", "expected_tool"),
+    [
+        (None, {"name": "get_user", "description": "Get a user"}),
+        ("2025-03-26", {"name": "get_user", "description": "Get a user"}),
+        (
+            "2025-06-18",
+            {"name": "get_user", "title": "Get user", "description": "Get a user", "outputSchema": USER_SCHEMA},
+        ),
+        (
+            "2025-11-25",
+            {"name": "get_user", "title": "Get user", "description": "Get a user", "outputSchema": USER_SCHEMA},
+        ),
+    ],
+)
+async def test_stateless_response_shape_follows_protocol_version_header(
+    protocol_version: str | None, expected_tool: dict[str, Any]
+) -> None:
+    app_builder = build_app_builder(stateless=True, json_response=True)
+
+    async with TestClient(TestServer(app_builder.build())) as http:
+        list_response = await http.post(
+            PATH, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, headers=rpc_headers(protocol_version)
+        )
+        call_response = await http.post(
+            PATH,
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "get_user", "arguments": {"name": "Ann"}},
+            },
+            headers=rpc_headers(protocol_version),
+        )
+        tool = (await list_response.json())["result"]["tools"][1]
+        call_result = (await call_response.json())["result"]
+
+    tool.pop("inputSchema")
+    assert tool == expected_tool
+    assert ("structuredContent" in call_result) == ("outputSchema" in expected_tool)
+
+
+@pytest.mark.parametrize("stateless", [True, False])
+@pytest.mark.parametrize("method", ["server/discover", "initialize"])
+async def test_unsupported_protocol_version_header_is_rejected(stateless: bool, method: str) -> None:
+    app_builder = build_app_builder(stateless=stateless, json_response=True)
+
+    async with TestClient(TestServer(app_builder.build())) as http:
+        response = await http.post(
+            PATH,
+            json={"jsonrpc": "2.0", "id": 42, "method": method, "params": {"protocolVersion": "2025-11-25"}},
+            headers=rpc_headers("2026-07-28"),
+        )
+        body = await response.json()
+        idle = await wait_until_idle(app_builder)
+
+    assert (response.status, body) == (
+        HTTPStatus.BAD_REQUEST,
+        {
+            "jsonrpc": "2.0",
+            "id": 42,
+            "error": {
+                "code": -32600,
+                "message": (
+                    "Bad Request: Unsupported protocol version: 2026-07-28. "
+                    "Supported versions: 2025-11-25, 2025-06-18, 2025-03-26"
+                ),
+            },
+        },
+    )
+    assert idle
+
+
+async def call_tool_over_http(http: TestClient[Any, Any], name: str, protocol_version: str | None) -> dict[str, Any]:
+    response = await http.post(
+        PATH,
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": {}}},
+        headers=rpc_headers(protocol_version),
+    )
+    result: dict[str, Any] = (await response.json())["result"]
+    return result
+
+
+@pytest.mark.parametrize(
+    ("tool", "expected"),
+    [
+        ("aliased", {"wireValue": 1}),
+        ("holidays", {"new_year": "2027-01-01"}),
+        ("coerced", {"count": 3}),
+    ],
+)
+async def test_structured_content_and_text_come_from_one_serialisation(tool: str, expected: dict[str, Any]) -> None:
+    app_builder = build_app_builder(stateless=True, json_response=True)
+
+    async with run_server(app_builder) as url:
+        async with Client(url) as client:
+            result = await client.call_tool(tool, {})
+
+    text = [c.text for c in result.content if isinstance(c, TextContent)]
+    assert (result.is_error, result.structured_content, [json.loads(t) for t in text]) == (False, expected, [expected])
+
+
+async def test_output_made_invalid_after_construction_is_a_tool_error() -> None:
+    app_builder = build_app_builder(stateless=True, json_response=True)
+
+    async with run_server(app_builder) as url:
+        async with Client(url) as client:
+            result = await client.call_tool("mutated_user", {})
+
+    assert (result.is_error, result.structured_content) == (True, None)
+
+
+async def test_client_without_output_schema_gets_plain_content_for_mismatched_output() -> None:
+    app_builder = build_app_builder(stateless=True, json_response=True)
+
+    async with TestClient(TestServer(app_builder.build())) as http:
+        result = await call_tool_over_http(http, "broken_user", None)
+
+    assert result == {"content": [{"type": "text", "text": "not a user"}], "isError": False}
+
+
+async def test_stateless_standalone_get_is_not_allowed() -> None:
+    app_builder = build_app_builder(stateless=True, json_response=False)
+
+    async with TestClient(TestServer(app_builder.build())) as http:
+        response = await http.get(PATH, headers={"Accept": "text/event-stream"})
+        idle = await wait_until_idle(app_builder)
+
+    assert (response.status, idle) == (HTTPStatus.METHOD_NOT_ALLOWED, True)
+
+
+async def initialize_session(http: TestClient[Any, Any], protocol_version: str) -> str:
+    response = await http.post(
+        PATH,
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": protocol_version,
+                "capabilities": {},
+                "clientInfo": {"name": "test", "version": "1"},
+            },
+        },
+        headers=rpc_headers(None),
+    )
+    return response.headers["mcp-session-id"]
+
+
+async def test_header_cannot_change_version_of_established_session() -> None:
+    app_builder = build_app_builder(stateless=False, json_response=True)
+
+    async with TestClient(TestServer(app_builder.build())) as http:
+        session_id = await initialize_session(http, "2025-03-26")
+        response = await http.post(
+            PATH,
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            headers={**rpc_headers("2025-11-25"), "mcp-session-id": session_id},
+        )
+        tool = (await response.json())["result"]["tools"][1]
+
+    tool.pop("inputSchema")
+    assert tool == {"name": "get_user", "description": "Get a user"}
+
+
+async def test_delete_removes_session_while_a_tool_is_running() -> None:
+    app_builder = build_app_builder(stateless=False, json_response=True)
+    manager = app_builder._session_manager
+    SLOW_TOOL_STARTED.clear()
+    SLOW_TOOL_RELEASE.clear()
+
+    async with TestClient(TestServer(app_builder.build())) as http:
+        session_id = await initialize_session(http, "2025-11-25")
+        headers = {**rpc_headers("2025-11-25"), "mcp-session-id": session_id}
+        call = asyncio.create_task(
+            http.post(
+                PATH,
+                json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "slow", "arguments": {}}},
+                headers=headers,
+            )
+        )
+        await asyncio.wait_for(SLOW_TOOL_STARTED.wait(), 5)
+        delete_response = await http.delete(PATH, headers=headers)
+        sessions_after_delete = len(manager._server_instances)
+        SLOW_TOOL_RELEASE.set()
+        await asyncio.wait([call], timeout=5)
+        idle = await wait_until_idle(app_builder)
+
+    assert (delete_response.status, sessions_after_delete, idle) == (HTTPStatus.OK, 0, True)
+
+
+@pytest.mark.parametrize("stateless", [True, False])
+@pytest.mark.parametrize("cancel_during", ["startup", "handler"])
+async def test_cancelled_request_leaves_no_server_task_or_session(
+    stateless: bool, cancel_during: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app_builder = build_app_builder(stateless=stateless, json_response=True)
+    manager = app_builder._session_manager
+    body_requested = asyncio.Event()
+    server_starting = asyncio.Event()
+
+    @asynccontextmanager
+    async def blocked_connect(self: StreamableHTTPServerTransport) -> AsyncIterator[None]:
+        server_starting.set()
+        await asyncio.Event().wait()
+        yield
+
+    if cancel_during == "startup":
+        monkeypatch.setattr(StreamableHTTPServerTransport, "connect", blocked_connect)
+
+    async def blocked_body() -> str:
+        body_requested.set()
+        await asyncio.Event().wait()
+        return ""
+
+    request = MagicMock()
+    request.method = "POST"
+    request.headers = {"accept": "application/json, text/event-stream", "content-type": "application/json"}
+    request.text = blocked_body
+
+    async with manager.run():
+        handler = asyncio.create_task(manager.handle_request(request))
+        if cancel_during == "startup":
+            await asyncio.wait_for(server_starting.wait(), 5)
+        else:
+            await asyncio.wait_for(body_requested.wait(), 5)
+        handler.cancel()
+        await asyncio.wait([handler])
+
+        assert await wait_until_idle(app_builder)

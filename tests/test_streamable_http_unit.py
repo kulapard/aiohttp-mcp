@@ -38,24 +38,29 @@ When to Add Tests Here:
 
 Related Test Files:
 - test_streamable_http_integration.py: Integration tests with real MCP servers
-- test_sse_transport.py: Tests for SSE transport mode
+- test_mcp_client_interop.py: Official mcp SDK client against the server over HTTP
 """
 
+import asyncio
 from http import HTTPStatus
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from aiohttp import HttpVersion
+from aiohttp import HttpVersion, web
 
 from aiohttp_mcp.protocol.messages import EventMessage
-from aiohttp_mcp.protocol.models import JSONRPCMessage, JSONRPCNotification, JSONRPCResponse
+from aiohttp_mcp.protocol.models import (
+    MCP_PROTOCOL_VERSION_HEADER,
+    JSONRPCMessage,
+    JSONRPCNotification,
+    JSONRPCResponse,
+)
 from aiohttp_mcp.protocol.streams import create_memory_stream
 from aiohttp_mcp.streamable_http import (
     CONTENT_TYPE_JSON,
     CONTENT_TYPE_SSE,
     LAST_EVENT_ID_HEADER,
     MAXIMUM_MESSAGE_SIZE,
-    MCP_PROTOCOL_VERSION_HEADER,
     MCP_SESSION_ID_HEADER,
     EventType,
     StreamableHTTPServerTransport,
@@ -270,7 +275,7 @@ class TestConnectLifecycle:
             assert not transport_stateful._terminated
 
             # Terminate the session
-            await transport_stateful._terminate_session()
+            await transport_stateful.terminate()
 
             # Should be marked as terminated
             assert transport_stateful._terminated
@@ -528,7 +533,7 @@ class TestTerminateSession:
             body_text='{"jsonrpc": "2.0", "method": "ping", "id": "1"}',
         )
         async with transport_stateful.connect():
-            await transport_stateful._terminate_session()
+            await transport_stateful.terminate()
             response = await transport_stateful.handle_request(request)
             assert response.status == HTTPStatus.NOT_FOUND
 
@@ -540,7 +545,7 @@ class TestTerminateSession:
             transport_stateful._request_streams["req-2"] = create_memory_stream(0)
             assert len(transport_stateful._request_streams) == 2
 
-            await transport_stateful._terminate_session()
+            await transport_stateful.terminate()
             assert len(transport_stateful._request_streams) == 0
 
 
@@ -586,6 +591,33 @@ class TestReplayEvents:
 
 class TestProtocolVersionValidation:
     """Test protocol version validation edge cases."""
+
+    async def test_falsy_error_response_is_still_returned(
+        self, transport_stateless: StreamableHTTPServerTransport, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """aiohttp < 3.10 responses are empty mappings, so an error response is falsy."""
+
+        class FalsyResponse(web.Response):
+            def __bool__(self) -> bool:
+                return False
+
+        monkeypatch.setattr(
+            transport_stateless,
+            "_create_error_response",
+            lambda message, status, *args, **kwargs: FalsyResponse(status=status),
+        )
+        request = create_mock_request(
+            method="POST",
+            headers={
+                "accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}",
+                "content-type": CONTENT_TYPE_JSON,
+                MCP_PROTOCOL_VERSION_HEADER: "1999-01-01",
+            },
+            body_text='{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}',
+        )
+        async with transport_stateless.connect():
+            response = await asyncio.wait_for(transport_stateless.handle_request(request), 2)
+            assert response.status == HTTPStatus.BAD_REQUEST
 
     async def test_unsupported_protocol_version(self, transport_stateless: StreamableHTTPServerTransport) -> None:
         """Unsupported protocol version returns 400."""

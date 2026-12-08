@@ -9,6 +9,7 @@ import inspect
 import json as _json_module
 import logging
 import re
+import warnings
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -63,6 +64,7 @@ class ToolDef:
     icons: list[Icon] | None = None
     output_schema: dict[str, Any] | None = None
     output_adapter: TypeAdapter[Any] | None = None
+    structured_adapter: TypeAdapter[Any] | None = None
 
 
 @dataclass
@@ -170,7 +172,7 @@ class Registry:
         meta_obj = func_metadata(fn, skip_names=skip_names)
         is_async = inspect.iscoroutinefunction(fn)
 
-        output_schema, output_adapter = _build_output_adapter(fn)
+        output_schema, output_adapter, structured_adapter = _build_output_adapter(fn)
 
         self._tools[tool_name] = ToolDef(
             fn=fn,
@@ -184,6 +186,7 @@ class Registry:
             icons=icons,
             output_schema=output_schema,
             output_adapter=output_adapter,
+            structured_adapter=structured_adapter,
         )
 
     def remove_tool(self, name: str) -> None:
@@ -209,6 +212,27 @@ class Registry:
         return tools
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> Sequence[Content]:
+        td, result = await self._call_tool(name, arguments)
+        return _build_content(td, result)
+
+    async def call_tool_structured(
+        self, name: str, arguments: dict[str, Any]
+    ) -> tuple[Sequence[Content], dict[str, Any] | None]:
+        """Call a tool and return its content together with ``structuredContent``.
+
+        The structured part is set only for tools that advertise an ``outputSchema``.
+        Clients reject a result without it for such tools, so a return value that does
+        not match the schema is a tool error.
+        """
+        td, result = await self._call_tool(name, arguments)
+        if td.structured_adapter is None:
+            return _build_content(td, result), None
+
+        structured = _build_structured_content(td.structured_adapter, result)
+        text = _json_module.dumps(structured, ensure_ascii=False, separators=(",", ":"))
+        return [TextContent(text=text)], structured
+
+    async def _call_tool(self, name: str, arguments: dict[str, Any]) -> tuple[ToolDef, Any]:
         td = self._tools.get(name)
         if td is None:
             raise ToolError(f"Unknown tool: {name}")
@@ -233,14 +257,7 @@ class Registry:
         except Exception as e:
             raise ToolError(str(e)) from e
 
-        if td.output_adapter is not None and not isinstance(result, (str, dict, list, *_CONTENT_TYPES)):
-            try:
-                json_bytes = td.output_adapter.dump_json(result)
-            except Exception as e:
-                raise ToolError(f"Failed to serialize tool output: {e}") from e
-            return [TextContent(text=json_bytes.decode())]
-
-        return _convert_to_content(result)
+        return td, result
 
     # -- Resource registration ----------------------------------------------
 
@@ -320,18 +337,18 @@ class Registry:
         # Try exact match first (static resources)
         if uri_str in self._resources:
             rd = self._resources[uri_str]
-            return await self._call_resource(rd, {})
+            return await self._call_resource(rd, uri_str, {})
 
         # Try template matching
         for rd in self._resources.values():
             if rd.is_template:
                 params = _match_uri(rd.uri, uri_str)
                 if params is not None:
-                    return await self._call_resource(rd, params)
+                    return await self._call_resource(rd, uri_str, params)
 
         raise ValueError(f"Unknown resource: {uri_str}")
 
-    async def _call_resource(self, rd: ResourceDef, params: dict[str, str]) -> Iterable[TextResourceContents]:
+    async def _call_resource(self, rd: ResourceDef, uri: str, params: dict[str, str]) -> Iterable[TextResourceContents]:
         kwargs: dict[str, Any] = dict(params)
         if rd.context_kwarg:
             try:
@@ -347,7 +364,7 @@ class Registry:
         content = str(result)
         return [
             TextResourceContents(
-                uri=AnyUrl(rd.uri),
+                uri=AnyUrl(uri),
                 text=content,
                 mimeType=rd.mime_type or "text/plain",
             )
@@ -447,13 +464,18 @@ class Registry:
 # ---------------------------------------------------------------------------
 
 
-def _build_output_adapter(fn: Callable[..., Any]) -> tuple[dict[str, Any] | None, TypeAdapter[Any] | None]:
-    """Inspect a function's return annotation and build outputSchema + TypeAdapter.
+def _build_output_adapter(
+    fn: Callable[..., Any],
+) -> tuple[dict[str, Any] | None, TypeAdapter[Any] | None, TypeAdapter[Any] | None]:
+    """Inspect a function's return annotation and build outputSchema + TypeAdapters.
 
-    Returns (output_schema, output_adapter) where:
-    - output_schema is generated for any return annotation (str, int, BaseModel, dataclass, etc.)
+    Returns (output_schema, output_adapter, structured_adapter) where:
+    - output_schema is set only when the return annotation maps to a JSON object
+      (BaseModel, dataclass, TypedDict, dict[str, ...]): MCP up to 2025-11-25 requires
+      ``type: "object"`` at the root and clients reject the whole ``tools/list`` otherwise
     - output_adapter is only set for structured types (BaseModel, dataclass) that need
       special serialization via TypeAdapter.dump_json()
+    - structured_adapter is set together with output_schema and produces ``structuredContent``
     """
     try:
         sig = inspect.signature(fn, eval_str=True)
@@ -463,15 +485,15 @@ def _build_output_adapter(fn: Callable[..., Any]) -> tuple[dict[str, Any] | None
             getattr(fn, "__qualname__", fn),
             exc_info=True,
         )
-        return None, None
+        return None, None, None
 
     annotation = sig.return_annotation
     if annotation is inspect.Parameter.empty or annotation is Any:
-        return None, None
+        return None, None, None
 
     try:
         adapter = TypeAdapter(annotation)
-        schema = adapter.json_schema()
+        schema = adapter.json_schema(mode="serialization")
     except Exception:
         logger.warning(
             "Could not generate outputSchema for '%s' with return annotation %r",
@@ -479,7 +501,7 @@ def _build_output_adapter(fn: Callable[..., Any]) -> tuple[dict[str, Any] | None
             annotation,
             exc_info=True,
         )
-        return None, None
+        return None, None, None
 
     # Only use adapter for serialization of structured types (BaseModel, dataclass).
     # Simple types (str, int, dict, list) are already handled by _convert_to_content.
@@ -487,7 +509,37 @@ def _build_output_adapter(fn: Callable[..., Any]) -> tuple[dict[str, Any] | None
     is_dc = dataclasses.is_dataclass(annotation) and isinstance(annotation, type)
     serialization_adapter = adapter if (is_model or is_dc) else None
 
-    return schema, serialization_adapter
+    if schema.get("type") != "object":
+        return None, serialization_adapter, None
+
+    return schema, serialization_adapter, adapter
+
+
+def _build_content(td: ToolDef, result: Any) -> list[Content]:
+    if td.output_adapter is not None and not isinstance(result, (str, dict, list, *_CONTENT_TYPES)):
+        try:
+            json_bytes = td.output_adapter.dump_json(result)
+        except Exception as e:
+            raise ToolError(f"Failed to serialize tool output: {e}") from e
+        return [TextContent(text=json_bytes.decode())]
+
+    return _convert_to_content(result)
+
+
+def _build_structured_content(adapter: TypeAdapter[Any], result: Any) -> dict[str, Any]:
+    try:
+        validated = adapter.validate_python(result)
+        # Pydantic only warns when a model was mutated into a value its schema forbids
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            structured = adapter.dump_python(validated, mode="json", by_alias=True)
+    except Exception as e:
+        raise ToolError(f"Tool output does not match its output schema: {e}") from e
+
+    if not isinstance(structured, dict):
+        raise ToolError("Tool output does not match its output schema: not an object")
+
+    return structured
 
 
 _CONTENT_TYPES = (TextContent, ImageContent, AudioContent, EmbeddedResource, ResourceLink)

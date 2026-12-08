@@ -1,16 +1,17 @@
 """Tests for structured return types (BaseModel, dataclass) and outputSchema generation."""
 
 import dataclasses
+import inspect
 import json
 from collections.abc import Callable
 from typing import Any
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter
 
 from aiohttp_mcp import AiohttpMCP
 from aiohttp_mcp.protocol.models import TextContent
-from aiohttp_mcp.protocol.registry import ToolError, _build_output_adapter
+from aiohttp_mcp.protocol.registry import ToolError, _build_output_adapter, _build_structured_content
 
 # -- Test models --
 
@@ -124,58 +125,18 @@ class TestOutputSchemaGeneration:
             "type": "object",
         }
 
-    async def test_str_return_generates_output_schema(self) -> None:
+    @pytest.mark.parametrize("annotation", [str, int, bool, float, list[str], str | None, None])
+    async def test_non_object_return_has_no_output_schema(self, annotation: Any) -> None:
         mcp = AiohttpMCP()
 
-        @mcp.tool()
-        def echo(msg: str) -> str:
-            return msg
+        def tool_fn() -> Any:
+            return None
+
+        tool_fn.__annotations__["return"] = annotation
+        mcp.add_tool(tool_fn)
 
         tools = await mcp.list_tools()
-        assert tools[0].outputSchema == {"type": "string"}
-
-    async def test_int_return_generates_output_schema(self) -> None:
-        mcp = AiohttpMCP()
-
-        @mcp.tool()
-        def count() -> int:
-            return 42
-
-        tools = await mcp.list_tools()
-        assert tools[0].outputSchema == {"type": "integer"}
-
-    async def test_bool_return_generates_output_schema(self) -> None:
-        mcp = AiohttpMCP()
-
-        @mcp.tool()
-        def check() -> bool:
-            return True
-
-        tools = await mcp.list_tools()
-        assert tools[0].outputSchema == {"type": "boolean"}
-
-    async def test_float_return_generates_output_schema(self) -> None:
-        mcp = AiohttpMCP()
-
-        @mcp.tool()
-        def measure() -> float:
-            return 3.14
-
-        tools = await mcp.list_tools()
-        assert tools[0].outputSchema == {"type": "number"}
-
-    async def test_list_return_generates_output_schema(self) -> None:
-        mcp = AiohttpMCP()
-
-        @mcp.tool()
-        def items() -> list[str]:
-            return ["a", "b"]
-
-        tools = await mcp.list_tools()
-        assert tools[0].outputSchema == {
-            "items": {"type": "string"},
-            "type": "array",
-        }
+        assert tools[0].outputSchema is None
 
     async def test_dict_return_generates_output_schema(self) -> None:
         mcp = AiohttpMCP()
@@ -190,18 +151,6 @@ class TestOutputSchemaGeneration:
             "type": "object",
         }
 
-    async def test_optional_return_generates_output_schema(self) -> None:
-        mcp = AiohttpMCP()
-
-        @mcp.tool()
-        def maybe() -> str | None:
-            return None
-
-        tools = await mcp.list_tools()
-        assert tools[0].outputSchema == {
-            "anyOf": [{"type": "string"}, {"type": "null"}],
-        }
-
     async def test_any_return_no_output_schema(self) -> None:
         mcp = AiohttpMCP()
 
@@ -211,16 +160,6 @@ class TestOutputSchemaGeneration:
 
         tools = await mcp.list_tools()
         assert tools[0].outputSchema is None
-
-    async def test_none_return_generates_output_schema(self) -> None:
-        mcp = AiohttpMCP()
-
-        @mcp.tool()
-        def noop() -> None:
-            pass
-
-        tools = await mcp.list_tools()
-        assert tools[0].outputSchema == {"type": "null"}
 
     async def test_no_return_annotation_no_output_schema(self) -> None:
         mcp = AiohttpMCP()
@@ -242,23 +181,22 @@ def _no_annotation_tool(msg: str):  # type: ignore[no-untyped-def]
 class TestErrorPaths:
     """Test error/failure paths in _build_output_adapter and call_tool serialization."""
 
-    async def test_uninspectable_function_returns_no_schema(self) -> None:
-        """Functions whose signature can't be inspected should return (None, None)."""
-        # Built-in functions raise ValueError from inspect.signature
-        schema, adapter = _build_output_adapter(len)
-        assert schema is None
-        assert adapter is None
+    async def test_uninspectable_function_returns_no_schema(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def uninspectable(*args: Any, **kwargs: Any) -> Any:
+            raise ValueError("no signature found")
+
+        monkeypatch.setattr(inspect, "signature", uninspectable)
+
+        assert _build_output_adapter(len) == (None, None, None)
 
     async def test_unsupported_annotation_returns_no_schema(self) -> None:
-        """Annotations that TypeAdapter can't handle should return (None, None)."""
+        """Annotations that TypeAdapter can't handle should return no schema and no adapters."""
 
         # Bare Callable without args is not schema-able
         def tool_fn() -> Callable:  # type: ignore[type-arg,empty-body]
             pass
 
-        schema, adapter = _build_output_adapter(tool_fn)
-        assert schema is None
-        assert adapter is None
+        assert _build_output_adapter(tool_fn) == (None, None, None)
 
     async def test_dump_json_failure_raises_tool_error(self) -> None:
         """If dump_json fails at runtime, it should raise ToolError, not internal error."""
@@ -528,3 +466,8 @@ class TestBackwardCompatibility:
         content = result[0]
         assert isinstance(content, TextContent)
         assert content.text == "custom"
+
+
+def test_structured_content_must_be_an_object() -> None:
+    with pytest.raises(ToolError, match="not an object"):
+        _build_structured_content(TypeAdapter(list[int]), [1])

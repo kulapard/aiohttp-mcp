@@ -29,7 +29,6 @@ Test Coverage:
 
 - AppBuilder Integration:
   - Building apps with streamable transport mode
-  - Mixed transport modes (SSE + Streamable in one app)
   - Sub-application setup
 
 - Event Store and Resumability:
@@ -47,7 +46,7 @@ Testing Approach:
 - Uses real MCP Server instances with registered tools
 - Creates actual aiohttp applications and request handlers
 - Tests end-to-end message flow from request to response
-- Uses anyio task groups for concurrent operation testing
+- Uses asyncio task groups for concurrent operation testing
 - Includes MockEventStore for resumability testing
 
 When to Add Tests Here:
@@ -60,7 +59,7 @@ When to Add Tests Here:
 
 Related Test Files:
 - test_streamable_http_unit.py: Unit tests with mocked requests
-- test_sse_transport.py: Tests for SSE transport mode
+- test_mcp_client_interop.py: Official mcp SDK client against the server over HTTP
 """
 
 import asyncio
@@ -77,6 +76,7 @@ from aiohttp import HttpVersion, web
 from aiohttp_mcp import AiohttpMCP, AppBuilder, build_mcp_app
 from aiohttp_mcp.protocol.messages import EventMessage, EventStore, SessionMessage
 from aiohttp_mcp.protocol.models import (
+    MCP_PROTOCOL_VERSION_HEADER,
     JSONRPCMessage,
     JSONRPCNotification,
     JSONRPCRequest,
@@ -86,7 +86,6 @@ from aiohttp_mcp.protocol.server import MCPServer
 from aiohttp_mcp.streamable_http import (
     CONTENT_TYPE_JSON,
     CONTENT_TYPE_SSE,
-    MCP_PROTOCOL_VERSION_HEADER,
     MCP_SESSION_ID_HEADER,
     EventType,
     StreamableHTTPServerTransport,
@@ -322,7 +321,7 @@ class TestStreamableHTTPServerTransport:
         """Test that terminated sessions return 404."""
         async with transport_stateful.connect():
             # Terminate the session
-            await transport_stateful._terminate_session()
+            await transport_stateful.terminate()
 
             # Any request should now return 404
             request = create_mock_request(method="GET", headers={MCP_SESSION_ID_HEADER: "test-session-123"})
@@ -677,7 +676,7 @@ class TestStreamableHTTPSessionManager:
 
         async with session_manager_stateful.run():
             response = await session_manager_stateful.handle_request(request)
-            assert response.status == HTTPStatus.BAD_REQUEST
+            assert response.status == HTTPStatus.NOT_FOUND
 
 
 class TestAppBuilderIntegration:
@@ -826,7 +825,7 @@ class TestErrorHandling:
         """Test that resources are properly cleaned up on session termination."""
         async with transport_stateful.connect():
             # Terminate session
-            await transport_stateful._terminate_session()
+            await transport_stateful.terminate()
 
             # All streams should be cleaned up
             assert len(transport_stateful._request_streams) == 0
@@ -869,4 +868,4 @@ class TestSessionManagerEdgeCases:
         )
         async with manager.run():
             response = await manager.handle_request(request)
-            assert response.status == HTTPStatus.BAD_REQUEST
+            assert response.status == HTTPStatus.NOT_FOUND

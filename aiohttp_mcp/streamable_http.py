@@ -19,10 +19,11 @@ from pydantic import ValidationError
 
 from .protocol.messages import EventMessage, EventStore, ServerMessageMetadata, SessionMessage
 from .protocol.models import (
+    DEFAULT_NEGOTIATED_VERSION,
     INTERNAL_ERROR,
     INVALID_PARAMS,
     INVALID_REQUEST,
-    LATEST_PROTOCOL_VERSION,
+    MCP_PROTOCOL_VERSION_HEADER,
     PARSE_ERROR,
     SUPPORTED_PROTOCOL_VERSIONS,
     ErrorData,
@@ -36,14 +37,12 @@ from .protocol.typedefs import RequestId
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_NEGOTIATED_VERSION = LATEST_PROTOCOL_VERSION
 
 # Maximum size for incoming messages
 MAXIMUM_MESSAGE_SIZE = 4 * 1024 * 1024  # 4MB
 
 # Header names
 MCP_SESSION_ID_HEADER = "mcp-session-id"
-MCP_PROTOCOL_VERSION_HEADER = "mcp-protocol-version"
 LAST_EVENT_ID_HEADER = "last-event-id"
 
 # Content types
@@ -99,12 +98,17 @@ class StreamableHTTPServerTransport:
         ] = {}
         self._terminated = False
 
+    @property
+    def is_terminated(self) -> bool:
+        return self._terminated
+
     def _create_error_response(
         self,
         error_message: str,
         status_code: HTTPStatus,
         error_code: int = INVALID_REQUEST,
         headers: dict[str, str] | None = None,
+        request_id: RequestId = "server-error",
     ) -> web.Response:
         response_headers = {"Content-Type": CONTENT_TYPE_JSON}
         if headers:
@@ -114,7 +118,7 @@ class StreamableHTTPServerTransport:
 
         error_response = JSONRPCError(
             jsonrpc="2.0",
-            id="server-error",
+            id=request_id,
             error=ErrorData(code=error_code, message=error_message),
         )
         return web.Response(
@@ -227,7 +231,13 @@ class StreamableHTTPServerTransport:
                         return self._create_error_response(
                             "Not Found: Invalid or expired session ID", HTTPStatus.NOT_FOUND
                         )
-            elif error_response := await self._validate_request_headers(request):
+
+            rpc_id = getattr(message.root, "id", None)
+            if is_initialization_request:
+                error_response = await self._validate_protocol_version(request, rpc_id)
+            else:
+                error_response = await self._validate_request_headers(request, rpc_id)
+            if error_response is not None:
                 return error_response
 
             # For notifications and responses only, return 202 Accepted
@@ -294,7 +304,7 @@ class StreamableHTTPServerTransport:
                         "Connection": "keep-alive",
                         **({MCP_SESSION_ID_HEADER: self.mcp_session_id} if self.mcp_session_id else {}),
                     }
-                    async with sse_response(request, headers=headers) as sse_resp:
+                    async with sse_response(request, headers=headers, allow_all_methods=True) as sse_resp:
                         async with asyncio.TaskGroup() as tg:
 
                             async def _process_response_inner() -> None:
@@ -338,7 +348,8 @@ class StreamableHTTPServerTransport:
                 "Not Acceptable: Client must accept text/event-stream", HTTPStatus.NOT_ACCEPTABLE
             )
 
-        if error_response := await self._validate_request_headers(request):
+        error_response = await self._validate_request_headers(request)
+        if error_response is not None:
             return error_response
 
         if last_event_id := request.headers.get(LAST_EVENT_ID_HEADER):
@@ -402,13 +413,14 @@ class StreamableHTTPServerTransport:
                 "Method Not Allowed: Session termination not supported", HTTPStatus.METHOD_NOT_ALLOWED
             )
 
-        if error_response := await self._validate_request_headers(request):
+        error_response = await self._validate_request_headers(request)
+        if error_response is not None:
             return error_response
 
-        await self._terminate_session()
+        await self.terminate()
         return self._create_json_response(None, HTTPStatus.OK)
 
-    async def _terminate_session(self) -> None:
+    async def terminate(self) -> None:
         self._terminated = True
         logger.info("Terminating session: %s", self.mcp_session_id)
 
@@ -441,12 +453,13 @@ class StreamableHTTPServerTransport:
             headers[MCP_SESSION_ID_HEADER] = self.mcp_session_id
         return self._create_error_response("Method Not Allowed", HTTPStatus.METHOD_NOT_ALLOWED, headers=headers)
 
-    async def _validate_request_headers(self, request: web.Request) -> web.Response | None:
-        if error_response := await self._validate_session(request):
+    async def _validate_request_headers(
+        self, request: web.Request, request_id: RequestId | None = None
+    ) -> web.Response | None:
+        error_response = await self._validate_protocol_version(request, request_id)
+        if error_response is not None:
             return error_response
-        if error_response := await self._validate_protocol_version(request):
-            return error_response
-        return None
+        return await self._validate_session(request)
 
     async def _validate_session(self, request: web.Request) -> web.Response | None:
         if not self.mcp_session_id:
@@ -459,7 +472,9 @@ class StreamableHTTPServerTransport:
             return self._create_error_response("Not Found: Invalid or expired session ID", HTTPStatus.NOT_FOUND)
         return None
 
-    async def _validate_protocol_version(self, request: web.Request) -> web.Response | None:
+    async def _validate_protocol_version(
+        self, request: web.Request, request_id: RequestId | None = None
+    ) -> web.Response | None:
         protocol_version = request.headers.get(MCP_PROTOCOL_VERSION_HEADER)
         if protocol_version is None:
             protocol_version = DEFAULT_NEGOTIATED_VERSION
@@ -470,6 +485,7 @@ class StreamableHTTPServerTransport:
                 f"Bad Request: Unsupported protocol version: {protocol_version}. "
                 + f"Supported versions: {supported_versions}",
                 HTTPStatus.BAD_REQUEST,
+                request_id="server-error" if request_id is None else request_id,
             )
         return None
 
