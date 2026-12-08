@@ -3,7 +3,7 @@
 import asyncio
 import datetime
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from http import HTTPStatus
 from typing import Any
@@ -17,9 +17,9 @@ from mcp.types import LoggingMessageNotificationParams, TextContent, TextResourc
 from pydantic import BaseModel, Field
 
 from aiohttp_mcp import AiohttpMCP, AppBuilder, InMemoryEventStore, get_current_context
-from aiohttp_mcp.protocol.messages import SessionMessage
+from aiohttp_mcp.protocol.messages import EventMessage, EventStore, SessionMessage
 from aiohttp_mcp.protocol.models import MCP_PROTOCOL_VERSION_HEADER, JSONRPCMessage, JSONRPCResponse
-from aiohttp_mcp.streamable_http import StreamableHTTPServerTransport
+from aiohttp_mcp.streamable_http import GET_STREAM_KEY, StreamableHTTPServerTransport
 
 PATH = "/mcp"
 USER_SCHEMA = {
@@ -447,6 +447,47 @@ class ResponseAwareEventStore(InMemoryEventStore):
         return event_id
 
 
+class FailingReplayEventStore(InMemoryEventStore):
+    async def replay_events_after(
+        self, last_event_id: str, send_callback: Callable[[EventMessage], Awaitable[None]]
+    ) -> str | None:
+        raise RuntimeError("event store unavailable")
+
+
+def build_replay_app_builder(event_store: EventStore, release: asyncio.Event) -> AppBuilder:
+    mcp = AiohttpMCP(event_store=event_store)
+
+    @mcp.tool()
+    async def chatty() -> str:
+        """Log, wait until released, log again"""
+        ctx = get_current_context()
+        await ctx.info("one")
+        await release.wait()
+        await ctx.info("two")
+        await ctx.info("three")
+        return "done"
+
+    return AppBuilder(mcp=mcp, path=PATH, stateless=False)
+
+
+def sse_headers(session_id: str, last_event_id: str | None = None) -> dict[str, str]:
+    headers = {"Accept": "text/event-stream", MCP_PROTOCOL_VERSION_HEADER: "2025-11-25", "mcp-session-id": session_id}
+    if last_event_id is not None:
+        headers["last-event-id"] = last_event_id
+    return headers
+
+
+async def start_chatty_call(http: TestClient[Any, Any], session_id: str) -> tuple[ClientResponse, str, dict[str, Any]]:
+    call = await http.post(
+        PATH,
+        json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "chatty", "arguments": {}}},
+        headers={**rpc_headers("2025-11-25"), "mcp-session-id": session_id},
+    )
+    first_event = await read_next_sse_event(call, 5)
+    assert first_event is not None
+    return call, *first_event
+
+
 async def read_sse_event(response: ClientResponse) -> tuple[str, dict[str, Any]] | None:
     fields: dict[str, str] = {}
     async for raw_line in response.content:
@@ -467,6 +508,13 @@ async def read_next_sse_event(response: ClientResponse, timeout: float) -> tuple
         return None
 
 
+async def wait_for_request_stream(app_builder: AppBuilder, stream_id: str) -> None:
+    transport = next(iter(app_builder._session_manager._server_instances.values()))
+    async with asyncio.timeout(5):
+        while stream_id not in transport._request_streams:
+            await asyncio.sleep(0.01)
+
+
 async def wait_for_request_streams_closed(app_builder: AppBuilder) -> list[str | int]:
     transport = next(iter(app_builder._session_manager._server_instances.values()))
     for _ in range(40):
@@ -480,81 +528,113 @@ def log_notification(data: str) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "method": "notifications/message", "params": {"level": "info", "data": data}}
 
 
+CHATTY_TAIL = [
+    log_notification("two"),
+    log_notification("three"),
+    {"jsonrpc": "2.0", "id": 2, "result": {"content": [{"type": "text", "text": "done"}], "isError": False}},
+]
+
+
 async def test_reconnect_with_last_event_id_replays_missed_events() -> None:
     event_store = ResponseAwareEventStore()
     release = asyncio.Event()
-    mcp = AiohttpMCP(event_store=event_store)
-
-    @mcp.tool()
-    async def chatty() -> str:
-        """Log, wait until released, log again"""
-        ctx = get_current_context()
-        await ctx.info("one")
-        await release.wait()
-        await ctx.info("two")
-        await ctx.info("three")
-        return "done"
-
-    app_builder = AppBuilder(mcp=mcp, path=PATH, stateless=False)
+    app_builder = build_replay_app_builder(event_store, release)
 
     async with TestClient(TestServer(app_builder.build())) as http:
         session_id = await initialize_session(http, "2025-11-25")
-        headers = {**rpc_headers("2025-11-25"), "mcp-session-id": session_id}
-        call = await http.post(
-            PATH,
-            json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "chatty", "arguments": {}}},
-            headers=headers,
-        )
-        first_event = await read_next_sse_event(call, 5)
-        assert first_event is not None
-        first_id, first = first_event
+        call, first_id, first = await start_chatty_call(http, session_id)
         call.close()
         release.set()
         await asyncio.wait_for(event_store.response_stored.wait(), 5)
 
-        replay = await http.get(
-            PATH,
-            headers={
-                "Accept": "text/event-stream",
-                MCP_PROTOCOL_VERSION_HEADER: "2025-11-25",
-                "mcp-session-id": session_id,
-                "last-event-id": first_id,
-            },
-        )
+        replay = await http.get(PATH, headers=sse_headers(session_id, first_id))
         replayed = [await read_next_sse_event(replay, 5) for _ in range(3)]
         extra = await read_next_sse_event(replay, 0.2)
         replay.close()
         streams_left = await wait_for_request_streams_closed(app_builder)
 
-    result = {"content": [{"type": "text", "text": "done"}], "isError": False}
     assert (call.status, replay.status, first["params"]["data"], extra) == (HTTPStatus.OK, HTTPStatus.OK, "one", None)
-    assert [(event_id != first_id, message) for event_id, message in filter(None, replayed)] == [
-        (True, log_notification("two")),
-        (True, log_notification("three")),
-        (True, {"jsonrpc": "2.0", "id": 2, "result": result}),
-    ]
-    assert len({event_id for event_id, _ in filter(None, replayed)}) == 3
+    assert [message for _, message in filter(None, replayed)] == CHATTY_TAIL
+    assert len({first_id, *(event_id for event_id, _ in filter(None, replayed))}) == 4
     assert streams_left == []
 
 
-async def test_standalone_stream_can_reopen_after_resumed_stream_disconnects() -> None:
-    mcp = AiohttpMCP(event_store=InMemoryEventStore())
-    app_builder = AppBuilder(mcp=mcp, path=PATH, stateless=False)
+async def test_resumed_stream_forwards_events_sent_after_reconnect() -> None:
+    release = asyncio.Event()
+    app_builder = build_replay_app_builder(InMemoryEventStore(), release)
 
     async with TestClient(TestServer(app_builder.build())) as http:
         session_id = await initialize_session(http, "2025-11-25")
-        headers = {
-            "Accept": "text/event-stream",
-            MCP_PROTOCOL_VERSION_HEADER: "2025-11-25",
-            "mcp-session-id": session_id,
-        }
+        call, first_id, _ = await start_chatty_call(http, session_id)
+        call.close()
+        streams_after_drop = await wait_for_request_streams_closed(app_builder)
+
+        resumed = await http.get(PATH, headers=sse_headers(session_id, first_id))
+        await wait_for_request_stream(app_builder, "2")
+        release.set()
+        forwarded = [await read_next_sse_event(resumed, 5) for _ in range(3)]
+        resumed.close()
+        streams_left = await wait_for_request_streams_closed(app_builder)
+
+    assert (streams_after_drop, resumed.status, streams_left) == ([], HTTPStatus.OK, [])
+    assert [message for _, message in filter(None, forwarded)] == CHATTY_TAIL
+
+
+@pytest.mark.parametrize(
+    "event_store_factory",
+    [pytest.param(InMemoryEventStore, id="unknown-event-id"), pytest.param(FailingReplayEventStore, id="store-error")],
+)
+async def test_resume_without_replayable_stream_ends_with_no_events(
+    event_store_factory: Callable[[], EventStore],
+) -> None:
+    app_builder = build_replay_app_builder(event_store_factory(), asyncio.Event())
+
+    async with TestClient(TestServer(app_builder.build())) as http:
+        session_id = await initialize_session(http, "2025-11-25")
+        resumed = await http.get(PATH, headers=sse_headers(session_id, "unknown"))
+        body = await asyncio.wait_for(resumed.read(), 5)
+        streams_left = await wait_for_request_streams_closed(app_builder)
+
+    assert (resumed.status, resumed.content_type, body, streams_left) == (
+        HTTPStatus.OK,
+        "text/event-stream",
+        b"",
+        [],
+    )
+
+
+async def test_resume_returns_500_when_sse_response_cannot_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    def broken_sse_response(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("cannot start stream")
+
+    app_builder = build_replay_app_builder(InMemoryEventStore(), asyncio.Event())
+
+    async with TestClient(TestServer(app_builder.build())) as http:
+        session_id = await initialize_session(http, "2025-11-25")
+        monkeypatch.setattr("aiohttp_mcp.streamable_http.sse_response", broken_sse_response)
+        resumed = await http.get(PATH, headers=sse_headers(session_id, "unknown"))
+        body = await resumed.json()
+
+    assert (resumed.status, body) == (
+        HTTPStatus.INTERNAL_SERVER_ERROR,
+        {
+            "jsonrpc": "2.0",
+            "id": "server-error",
+            "error": {"code": -32603, "message": "Error replaying events: cannot start stream"},
+        },
+    )
+
+
+async def test_standalone_stream_can_reopen_after_resumed_stream_disconnects() -> None:
+    app_builder = build_replay_app_builder(InMemoryEventStore(), asyncio.Event())
+
+    async with TestClient(TestServer(app_builder.build())) as http:
+        session_id = await initialize_session(http, "2025-11-25")
         transport = app_builder._session_manager._server_instances[session_id]
         notification = JSONRPCMessage.model_validate({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
 
-        standalone = await http.get(PATH, headers=headers)
-        async with asyncio.timeout(5):
-            while not transport._request_streams:
-                await asyncio.sleep(0.01)
+        standalone = await http.get(PATH, headers=sse_headers(session_id))
+        await wait_for_request_stream(app_builder, GET_STREAM_KEY)
         assert transport._write_stream is not None
         await transport._write_stream.send(SessionMessage(notification))
         pushed = await read_next_sse_event(standalone, 5)
@@ -562,12 +642,12 @@ async def test_standalone_stream_can_reopen_after_resumed_stream_disconnects() -
         standalone.close()
         await wait_for_request_streams_closed(app_builder)
 
-        resumed = await http.get(PATH, headers={**headers, "last-event-id": pushed[0]})
+        resumed = await http.get(PATH, headers=sse_headers(session_id, pushed[0]))
         nothing_missed = await read_next_sse_event(resumed, 0.2)
         resumed.close()
         await wait_for_request_streams_closed(app_builder)
 
-        reopened = await http.get(PATH, headers=headers)
+        reopened = await http.get(PATH, headers=sse_headers(session_id))
         reopened.close()
 
     assert (resumed.status, nothing_missed, reopened.status) == (HTTPStatus.OK, None, HTTPStatus.OK)
