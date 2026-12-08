@@ -510,6 +510,8 @@ class StreamableHTTPServerTransport:
             sse_stream_writer, sse_stream_reader = create_memory_stream(0)  # type: ignore[var-annotated]
 
             async def replay_sender() -> None:
+                live_stream_id: str | None = None
+                live_streams: tuple[StreamWriter[EventMessage], StreamReader[EventMessage]] | None = None
                 try:
 
                     async def send_event(event_message: EventMessage) -> None:
@@ -519,15 +521,18 @@ class StreamableHTTPServerTransport:
                     stream_id = await event_store.replay_events_after(last_event_id, send_event)
 
                     if stream_id and stream_id not in self._request_streams:
-                        self._request_streams[stream_id] = create_memory_stream(0)
-                        msg_reader = self._request_streams[stream_id][1]
-                        async for event_message in msg_reader:
+                        live_stream_id = stream_id
+                        live_streams = create_memory_stream(0)
+                        self._request_streams[stream_id] = live_streams
+                        async for event_message in live_streams[1]:
                             event_data = self._create_event_data(event_message)
                             await sse_stream_writer.send(event_data)
                 except Exception as e:
                     logger.exception("Error in replay sender: %s", e)
                 finally:
                     await sse_stream_writer.aclose()
+                    if live_stream_id is not None and self._request_streams.get(live_stream_id) is live_streams:
+                        await self._clean_up_memory_streams(live_stream_id)
 
             try:
                 async with sse_response(request, headers=headers) as sse_resp:

@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - MCPServer dispatch loop tests (18 tests, 87% server.py coverage)
 
 ### Fixed
+- In stateful mode, an SSE stream resumed with `Last-Event-ID` stayed registered after the client disconnected: later messages for that stream were queued unread until the session ended, and after resuming the standalone `GET` stream a new `GET` was rejected with `409 Conflict`
 - SSE responses to POST requests failed with `500 Internal Server Error` under `aiohttp-sse` 3.0
 - Stateless mode leaked one server task per request; stateful mode leaked the session created by a rejected first request and kept terminated sessions
 - Stateless mode ignored the `MCP-Protocol-Version` header and always answered in the 2025-11-25 shape; without a handshake the header now selects the response shape, and a request without it is treated as `2025-03-26`. A session keeps the version negotiated by `initialize`

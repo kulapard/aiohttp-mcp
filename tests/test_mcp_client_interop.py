@@ -17,6 +17,7 @@ from mcp.types import LoggingMessageNotificationParams, TextContent, TextResourc
 from pydantic import BaseModel, Field
 
 from aiohttp_mcp import AiohttpMCP, AppBuilder, InMemoryEventStore, get_current_context
+from aiohttp_mcp.protocol.messages import SessionMessage
 from aiohttp_mcp.protocol.models import MCP_PROTOCOL_VERSION_HEADER, JSONRPCMessage, JSONRPCResponse
 from aiohttp_mcp.streamable_http import StreamableHTTPServerTransport
 
@@ -466,6 +467,15 @@ async def read_next_sse_event(response: ClientResponse, timeout: float) -> tuple
         return None
 
 
+async def wait_for_request_streams_closed(app_builder: AppBuilder) -> list[str | int]:
+    transport = next(iter(app_builder._session_manager._server_instances.values()))
+    for _ in range(40):
+        if not transport._request_streams:
+            break
+        await asyncio.sleep(0.05)
+    return list(transport._request_streams)
+
+
 def log_notification(data: str) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "method": "notifications/message", "params": {"level": "info", "data": data}}
 
@@ -514,6 +524,7 @@ async def test_reconnect_with_last_event_id_replays_missed_events() -> None:
         replayed = [await read_next_sse_event(replay, 5) for _ in range(3)]
         extra = await read_next_sse_event(replay, 0.2)
         replay.close()
+        streams_left = await wait_for_request_streams_closed(app_builder)
 
     result = {"content": [{"type": "text", "text": "done"}], "isError": False}
     assert (call.status, replay.status, first["params"]["data"], extra) == (HTTPStatus.OK, HTTPStatus.OK, "one", None)
@@ -523,3 +534,40 @@ async def test_reconnect_with_last_event_id_replays_missed_events() -> None:
         (True, {"jsonrpc": "2.0", "id": 2, "result": result}),
     ]
     assert len({event_id for event_id, _ in filter(None, replayed)}) == 3
+    assert streams_left == []
+
+
+async def test_standalone_stream_can_reopen_after_resumed_stream_disconnects() -> None:
+    mcp = AiohttpMCP(event_store=InMemoryEventStore())
+    app_builder = AppBuilder(mcp=mcp, path=PATH, stateless=False)
+
+    async with TestClient(TestServer(app_builder.build())) as http:
+        session_id = await initialize_session(http, "2025-11-25")
+        headers = {
+            "Accept": "text/event-stream",
+            MCP_PROTOCOL_VERSION_HEADER: "2025-11-25",
+            "mcp-session-id": session_id,
+        }
+        transport = app_builder._session_manager._server_instances[session_id]
+        notification = JSONRPCMessage.model_validate({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+
+        standalone = await http.get(PATH, headers=headers)
+        async with asyncio.timeout(5):
+            while not transport._request_streams:
+                await asyncio.sleep(0.01)
+        assert transport._write_stream is not None
+        await transport._write_stream.send(SessionMessage(notification))
+        pushed = await read_next_sse_event(standalone, 5)
+        assert pushed is not None
+        standalone.close()
+        await wait_for_request_streams_closed(app_builder)
+
+        resumed = await http.get(PATH, headers={**headers, "last-event-id": pushed[0]})
+        nothing_missed = await read_next_sse_event(resumed, 0.2)
+        resumed.close()
+        await wait_for_request_streams_closed(app_builder)
+
+        reopened = await http.get(PATH, headers=headers)
+        reopened.close()
+
+    assert (resumed.status, nothing_missed, reopened.status) == (HTTPStatus.OK, None, HTTPStatus.OK)
