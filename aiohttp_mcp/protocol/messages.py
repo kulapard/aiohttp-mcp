@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import abc
 import uuid
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -79,20 +79,38 @@ class InMemoryEventStore(EventStore):
     Stores events in memory, keyed by stream ID. Each event gets a unique
     UUID-based event ID. Suitable for single-process deployments and testing.
 
+    Keeps at most ``max_events`` events across all streams and evicts the oldest
+    first. A client resuming from an evicted event gets 400 Bad Request.
+
     For production deployments with multiple processes or persistence needs,
     implement a custom EventStore backed by Redis, a database, etc.
     """
 
-    def __init__(self) -> None:
-        self._events_by_stream: dict[str, list[tuple[str, JSONRPCMessage]]] = defaultdict(list)
+    def __init__(self, max_events: int = 10_000) -> None:
+        if max_events < 1:
+            raise ValueError("max_events must be at least 1")
+        self.max_events = max_events
+        self._events_by_stream: dict[str, deque[tuple[str, JSONRPCMessage]]] = defaultdict(deque)
         self._event_id_to_stream: dict[str, str] = {}
+        self._event_ids_oldest_first: deque[str] = deque()
 
     async def store_event(self, stream_id: str | RequestId, message: JSONRPCMessage) -> str:
         event_id = uuid.uuid4().hex
         key = str(stream_id)
         self._events_by_stream[key].append((event_id, message))
         self._event_id_to_stream[event_id] = key
+        self._event_ids_oldest_first.append(event_id)
+        if len(self._event_ids_oldest_first) > self.max_events:
+            self._evict_oldest()
         return event_id
+
+    def _evict_oldest(self) -> None:
+        oldest_id = self._event_ids_oldest_first.popleft()
+        stream_id = self._event_id_to_stream.pop(oldest_id)
+        events = self._events_by_stream[stream_id]
+        events.popleft()
+        if not events:
+            del self._events_by_stream[stream_id]
 
     async def replay_events_after(
         self,
@@ -103,18 +121,8 @@ class InMemoryEventStore(EventStore):
         if stream_id is None:
             return None
 
-        events = self._events_by_stream[stream_id]
-
-        # Find index of last_event_id
-        start_index = None
-        for i, (eid, _) in enumerate(events):
-            if eid == last_event_id:
-                start_index = i + 1
-                break
-
-        if start_index is None or start_index >= len(events):
-            return stream_id
-
+        events = list(self._events_by_stream[stream_id])
+        start_index = next(i for i, (eid, _) in enumerate(events) if eid == last_event_id) + 1
         for event_id, message in events[start_index:]:
             await send_callback(EventMessage(message, event_id))
 

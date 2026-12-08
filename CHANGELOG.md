@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - MCPServer dispatch loop tests (18 tests, 87% server.py coverage)
 
 ### Fixed
+- `InMemoryEventStore` never removed events, so a stateful server's memory grew until restart. It now keeps at most `max_events` events (default `10_000`, new constructor argument) across all sessions and evicts the oldest first; a resume from an evicted event gets `400 Bad Request`
 - Resuming an SSE stream with `Last-Event-ID` answered `200` with an empty stream when the event store failed, which a client could not tell from "no missed events"; it now returns `500 Internal Server Error` with a JSON-RPC error
 - In stateful mode, an SSE stream resumed with `Last-Event-ID` stayed registered after the client disconnected: later messages for that stream were queued unread until the session ended, and after resuming the standalone `GET` stream a new `GET` was rejected with `409 Conflict`
 - SSE responses to POST requests failed with `500 Internal Server Error` under `aiohttp-sse` 3.0

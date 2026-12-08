@@ -119,6 +119,8 @@ app = build_mcp_app(mcp, path="/mcp", stateless=False)
 
 > **Note:** `InMemoryEventStore` is in-process only. For multi-instance stateful deployments, implement a custom `EventStore` backed by shared storage (e.g., Redis) and use sticky sessions.
 
+`InMemoryEventStore` keeps at most `max_events` events (default `10_000`) across all sessions and evicts the oldest first; a resume from an evicted event gets `400 Bad Request`. Size it to cover the events a client may miss while disconnected: `InMemoryEventStore(max_events=50_000)`.
+
 A resume with an unknown `Last-Event-ID` gets `400 Bad Request`, and an event store error gets `500 Internal Server Error`. A custom `EventStore.replay_events_after` must return the stream ID for any known event ID, even when nothing follows it, and `None` only for an unknown one. Stream IDs passed to the store are scoped by session: a session cannot replay another session's events, and a `Last-Event-ID` from another session gets `400`.
 
 > **Note:** MCP spec [2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/changelog) removes SSE resumability and the `Last-Event-ID` header. `event_store` and `InMemoryEventStore` apply only to clients on earlier protocol versions and will go away once those are no longer supported; see [#99](https://github.com/kulapard/aiohttp-mcp/issues/99).
