@@ -690,3 +690,57 @@ async def test_standalone_stream_can_reopen_after_resumed_stream_disconnects() -
         reopened.close()
 
     assert (resumed.status, nothing_missed, reopened.status) == (HTTPStatus.OK, None, HTTPStatus.OK)
+
+
+async def test_replay_does_not_include_another_sessions_events() -> None:
+    release = asyncio.Event()
+    app_builder = build_replay_app_builder(InMemoryEventStore(), release)
+
+    async with TestClient(TestServer(app_builder.build())) as http:
+        session_a = await initialize_session(http, "2025-11-25")
+        session_b = await initialize_session(http, "2025-11-25")
+        call_a, first_a, _ = await start_chatty_call(http, session_a)
+        call_a.close()
+        call_b, _, _ = await start_chatty_call(http, session_b)
+
+        resumed_a = await http.get(PATH, headers=sse_headers(session_a, first_a))
+        transport_a = app_builder._session_manager._server_instances[session_a]
+        async with asyncio.timeout(5):
+            while "2" not in transport_a._request_streams:
+                await asyncio.sleep(0.01)
+        release.set()
+        received_a = [await read_next_sse_event(resumed_a, 5) for _ in range(3)]
+        extra_a = await read_next_sse_event(resumed_a, 0.2)
+        rest_b = [await read_next_sse_event(call_b, 5) for _ in range(3)]
+        resumed_a.close()
+        call_b.close()
+
+    assert [message for _, message in filter(None, received_a)] == CHATTY_TAIL
+    assert extra_a is None
+    assert [message for _, message in filter(None, rest_b)] == CHATTY_TAIL
+
+
+async def test_resume_with_another_sessions_event_id_is_rejected() -> None:
+    release = asyncio.Event()
+    app_builder = build_replay_app_builder(InMemoryEventStore(), release)
+
+    async with TestClient(TestServer(app_builder.build())) as http:
+        session_a = await initialize_session(http, "2025-11-25")
+        session_b = await initialize_session(http, "2025-11-25")
+        call_b, first_b, _ = await start_chatty_call(http, session_b)
+        release.set()
+        rest_b = [await read_next_sse_event(call_b, 5) for _ in range(3)]
+        call_b.close()
+
+        resumed = await http.get(PATH, headers=sse_headers(session_a, first_b))
+        body = await asyncio.wait_for(resumed.read(), 5)
+
+    assert [message for _, message in filter(None, rest_b)] == CHATTY_TAIL
+    assert (resumed.status, json.loads(body)) == (
+        HTTPStatus.BAD_REQUEST,
+        {
+            "jsonrpc": "2.0",
+            "id": "server-error",
+            "error": {"code": -32600, "message": "Bad Request: Unknown Last-Event-ID"},
+        },
+    )

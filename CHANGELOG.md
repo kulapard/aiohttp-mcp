@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- In stateful mode with an `event_store`, a session resuming a stream with `Last-Event-ID` received other sessions' events that used the same request id or went to the standalone `GET` stream, because one store serves all sessions and stream keys did not include the session. Stream keys are now scoped by session, and a `Last-Event-ID` from another session gets `400 Bad Request` ([GHSA-cfh4-cr8j-v48j](https://github.com/kulapard/aiohttp-mcp/security/advisories/GHSA-cfh4-cr8j-v48j))
+
 ### Added
 - Python 3.15 support: tested in CI and declared in the package classifiers
 - **Structured return types**: Tools can now return Pydantic `BaseModel` or `dataclass` instances — they are automatically serialized to JSON via Pydantic's `TypeAdapter` instead of `str()`

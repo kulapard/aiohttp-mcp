@@ -145,6 +145,10 @@ class StreamableHTTPServerTransport:
             headers=response_headers,
         )
 
+    @property
+    def _event_stream_prefix(self) -> str:
+        return f"{self.mcp_session_id}/" if self.mcp_session_id else ""
+
     def _get_session_id(self, request: web.Request) -> str | None:
         return request.headers.get(MCP_SESSION_ID_HEADER)
 
@@ -514,9 +518,11 @@ class StreamableHTTPServerTransport:
             await sse_stream_writer.send(self._create_event_data(event_message))
 
         try:
-            stream_id = await event_store.replay_events_after(last_event_id, send_event)
-            if stream_id is None:
+            store_stream_id = await event_store.replay_events_after(last_event_id, send_event)
+            prefix = self._event_stream_prefix
+            if store_stream_id is None or not store_stream_id.startswith(prefix):
                 return self._create_error_response("Bad Request: Unknown Last-Event-ID", HTTPStatus.BAD_REQUEST)
+            stream_id = store_stream_id.removeprefix(prefix)
             if stream_id not in self._request_streams:
                 live_stream_id = stream_id
                 live_streams = create_memory_stream(0)
@@ -601,7 +607,9 @@ class StreamableHTTPServerTransport:
 
                     event_id = None
                     if self._event_store:
-                        event_id = await self._event_store.store_event(request_stream_id, message)
+                        event_id = await self._event_store.store_event(
+                            f"{self._event_stream_prefix}{request_stream_id}", message
+                        )
                         logger.debug("Stored %s from %s", event_id, request_stream_id)
 
                     if request_stream_id in self._request_streams:
