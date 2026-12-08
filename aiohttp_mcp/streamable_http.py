@@ -515,7 +515,9 @@ class StreamableHTTPServerTransport:
 
         try:
             stream_id = await event_store.replay_events_after(last_event_id, send_event)
-            if stream_id and stream_id not in self._request_streams:
+            if stream_id is None:
+                return self._create_error_response("Bad Request: Unknown Last-Event-ID", HTTPStatus.BAD_REQUEST)
+            if stream_id not in self._request_streams:
                 live_stream_id = stream_id
                 live_streams = create_memory_stream(0)
                 self._request_streams[stream_id] = live_streams

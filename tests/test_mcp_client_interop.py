@@ -598,19 +598,22 @@ async def test_resume_while_stream_is_open_leaves_original_stream_intact() -> No
     assert [message for _, message in filter(None, rest)] == CHATTY_TAIL
 
 
-async def test_resume_with_unknown_event_id_ends_with_no_events() -> None:
+async def test_resume_with_unknown_event_id_is_rejected() -> None:
     app_builder = build_replay_app_builder(InMemoryEventStore(), asyncio.Event())
 
     async with TestClient(TestServer(app_builder.build())) as http:
         session_id = await initialize_session(http, "2025-11-25")
         resumed = await http.get(PATH, headers=sse_headers(session_id, "unknown"))
-        body = await asyncio.wait_for(resumed.read(), 5)
+        body = await asyncio.wait_for(resumed.json(), 5)
         streams_left = await wait_for_request_streams_closed(app_builder)
 
-    assert (resumed.status, resumed.content_type, body, streams_left) == (
-        HTTPStatus.OK,
-        "text/event-stream",
-        b"",
+    assert (resumed.status, body, streams_left) == (
+        HTTPStatus.BAD_REQUEST,
+        {
+            "jsonrpc": "2.0",
+            "id": "server-error",
+            "error": {"code": -32600, "message": "Bad Request: Unknown Last-Event-ID"},
+        },
         [],
     )
 
@@ -625,7 +628,7 @@ async def test_resume_returns_500_when_event_store_fails() -> None:
     async with TestClient(TestServer(app_builder.build())) as http:
         session_id = await initialize_session(http, "2025-11-25")
         resumed = await http.get(PATH, headers=sse_headers(session_id, "unknown"))
-        body = await resumed.json()
+        body = await asyncio.wait_for(resumed.json(), 5)
         streams_left = await wait_for_request_streams_closed(app_builder)
 
     assert (resumed.status, body, streams_left) == (
@@ -649,7 +652,7 @@ async def test_resume_returns_500_when_sse_response_cannot_start(monkeypatch: py
         streams_after_drop = await wait_for_request_streams_closed(app_builder)
         monkeypatch.setattr("aiohttp_mcp.streamable_http.sse_response", broken_sse_response)
         resumed = await http.get(PATH, headers=sse_headers(session_id, first_id))
-        body = await resumed.json()
+        body = await asyncio.wait_for(resumed.json(), 5)
         streams_left = await wait_for_request_streams_closed(app_builder)
         release.set()
 
