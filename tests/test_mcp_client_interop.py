@@ -919,7 +919,8 @@ def test_invalid_session_idle_timeout_is_rejected(entry_point: str, session_idle
         build()
 
 
-async def test_official_client_keeps_its_session_alive() -> None:
+@pytest.mark.parametrize("json_response", [False, True])
+async def test_official_client_keeps_its_session_alive(json_response: bool) -> None:
     mcp = AiohttpMCP()
 
     @mcp.tool()
@@ -927,7 +928,9 @@ async def test_official_client_keeps_its_session_alive() -> None:
         """Add two numbers"""
         return a + b
 
-    app_builder = AppBuilder(mcp=mcp, path=PATH, stateless=False, session_idle_timeout=IDLE_TIMEOUT)
+    app_builder = AppBuilder(
+        mcp=mcp, path=PATH, stateless=False, json_response=json_response, session_idle_timeout=IDLE_TIMEOUT
+    )
 
     async with run_server(app_builder) as url:
         async with Client(url) as client:
