@@ -435,6 +435,9 @@ async def test_cancelled_request_leaves_no_server_task_or_session(
         assert await wait_until_idle(app_builder)
 
 
+CHATTY_REQUEST_ID = 2
+
+
 class ResponseAwareEventStore(InMemoryEventStore):
     def __init__(self) -> None:
         super().__init__()
@@ -442,7 +445,7 @@ class ResponseAwareEventStore(InMemoryEventStore):
 
     async def store_event(self, stream_id: str | int, message: JSONRPCMessage) -> str:
         event_id = await super().store_event(stream_id, message)
-        if isinstance(message.root, JSONRPCResponse):
+        if isinstance(message.root, JSONRPCResponse) and message.root.id == CHATTY_REQUEST_ID:
             self.response_stored.set()
         return event_id
 
@@ -482,7 +485,12 @@ def sse_headers(session_id: str, last_event_id: str | None = None) -> dict[str, 
 async def start_chatty_call(http: TestClient[Any, Any], session_id: str) -> tuple[ClientResponse, str, dict[str, Any]]:
     call = await http.post(
         PATH,
-        json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "chatty", "arguments": {}}},
+        json={
+            "jsonrpc": "2.0",
+            "id": CHATTY_REQUEST_ID,
+            "method": "tools/call",
+            "params": {"name": "chatty", "arguments": {}},
+        },
         headers={**rpc_headers("2025-11-25"), "mcp-session-id": session_id},
     )
     first_event = await read_next_sse_event(call, 5)
