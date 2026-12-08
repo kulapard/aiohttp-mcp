@@ -281,19 +281,7 @@ class MCPServer:
             return {"resources": [dump_for_version(r, version) for r in resources]}
 
         elif method == "resources/read":
-            uri = params.get("uri")
-            if not isinstance(uri, str):
-                raise _InvalidParamsError("Invalid params: uri must be a string")
-            try:
-                contents = await self.registry.read_resource(uri)
-            except ResourceNotFoundError as e:
-                # A resource function that reads another unknown URI is a server error, not a missing resource
-                if e.uri != str(uri):
-                    raise
-                raise _ResourceNotFoundError(e.uri) from e
-            return {
-                "contents": [dump_for_version(c, version) for c in contents],
-            }
+            return await self._read_resource(params, version)
 
         elif method == "resources/templates/list":
             templates = await self.registry.list_resource_templates()
@@ -311,6 +299,21 @@ class MCPServer:
 
         else:
             raise _MethodNotFoundError(f"Method not found: {method}")
+
+    async def _read_resource(self, params: dict[str, Any], version: str) -> dict[str, Any]:
+        uri = params.get("uri")
+        if not isinstance(uri, str):
+            raise _InvalidParamsError("Invalid params: uri must be a string")
+        try:
+            contents = await self.registry.read_resource(uri)
+        except ResourceNotFoundError as e:
+            # A resource function that reads another unknown URI is a server error, not a missing resource
+            if e.uri != uri:
+                raise
+            raise _ResourceNotFoundError(e.uri) from e
+        return {
+            "contents": [dump_for_version(c, version) for c in contents],
+        }
 
     async def _call_tool(self, params: dict[str, Any], version: str) -> dict[str, Any]:
         name = params.get("name", "")
