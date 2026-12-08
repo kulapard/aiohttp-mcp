@@ -580,6 +580,24 @@ async def test_resumed_stream_forwards_events_sent_after_reconnect() -> None:
     assert [message for _, message in filter(None, forwarded)] == CHATTY_TAIL
 
 
+async def test_resume_while_stream_is_open_leaves_original_stream_intact() -> None:
+    release = asyncio.Event()
+    app_builder = build_replay_app_builder(InMemoryEventStore(), release)
+
+    async with TestClient(TestServer(app_builder.build())) as http:
+        session_id = await initialize_session(http, "2025-11-25")
+        call, first_id, _ = await start_chatty_call(http, session_id)
+
+        resumed = await http.get(PATH, headers=sse_headers(session_id, first_id))
+        resumed_body = await asyncio.wait_for(resumed.read(), 5)
+        release.set()
+        rest = [await read_next_sse_event(call, 5) for _ in range(3)]
+        call.close()
+
+    assert (resumed.status, resumed_body) == (HTTPStatus.OK, b"")
+    assert [message for _, message in filter(None, rest)] == CHATTY_TAIL
+
+
 @pytest.mark.parametrize(
     "event_store_factory",
     [pytest.param(InMemoryEventStore, id="unknown-event-id"), pytest.param(FailingReplayEventStore, id="store-error")],
