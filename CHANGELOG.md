@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - MCPServer dispatch loop tests (18 tests, 87% server.py coverage)
 
 ### Fixed
+- A request stream resumed with `Last-Event-ID` stayed open after it delivered the response, until the client disconnected; it now ends once the response is sent, replayed or live, as the spec recommends
 - In stateful mode, the response to a request whose SSE stream the client had dropped was routed to the standalone `GET` stream: a resume with `Last-Event-ID` replayed the notifications but never the response, and an open `GET` stream received a response, which the spec forbids. Responses now always go to their request stream
 - `InMemoryEventStore` never removed events, so a stateful server's memory grew until restart. It now keeps at most `max_events` events (default `10_000`, new constructor argument) across all sessions and evicts the oldest first; a resume from an evicted event gets `400 Bad Request`
 - Resuming an SSE stream with `Last-Event-ID` answered `200` with an empty stream when the event store failed, which a client could not tell from "no missed events"; it now returns `500 Internal Server Error` with a JSON-RPC error

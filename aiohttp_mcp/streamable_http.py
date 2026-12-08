@@ -514,7 +514,13 @@ class StreamableHTTPServerTransport:
         live_stream_id: str | None = None
         live_streams: tuple[StreamWriter[EventMessage], StreamReader[EventMessage]] | None = None
 
+        response_replayed = False
+
         async def send_event(event_message: EventMessage) -> None:
+            nonlocal response_replayed
+            response_replayed = response_replayed or isinstance(
+                event_message.message.root, JSONRPCResponse | JSONRPCError
+            )
             await sse_stream_writer.send(self._create_event_data(event_message))
 
         try:
@@ -523,7 +529,7 @@ class StreamableHTTPServerTransport:
             if store_stream_id is None or not store_stream_id.startswith(prefix):
                 return self._create_error_response("Bad Request: Unknown Last-Event-ID", HTTPStatus.BAD_REQUEST)
             stream_id = store_stream_id.removeprefix(prefix)
-            if stream_id not in self._request_streams:
+            if not response_replayed and stream_id not in self._request_streams:
                 live_stream_id = stream_id
                 live_streams = create_memory_stream(0)
                 self._request_streams[stream_id] = live_streams
@@ -533,6 +539,8 @@ class StreamableHTTPServerTransport:
                     if live_streams is not None:
                         async for event_message in live_streams[1]:
                             await sse_stream_writer.send(self._create_event_data(event_message))
+                            if isinstance(event_message.message.root, JSONRPCResponse | JSONRPCError):
+                                break
                 except Exception as e:
                     logger.exception("Error in replay sender: %s", e)
                 finally:

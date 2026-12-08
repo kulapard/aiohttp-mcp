@@ -435,6 +435,9 @@ async def test_cancelled_request_leaves_no_server_task_or_session(
         assert await wait_until_idle(app_builder)
 
 
+CHATTY_REQUEST_ID = 2
+
+
 class ResponseAwareEventStore(InMemoryEventStore):
     def __init__(self) -> None:
         super().__init__()
@@ -442,7 +445,7 @@ class ResponseAwareEventStore(InMemoryEventStore):
 
     async def store_event(self, stream_id: str | int, message: JSONRPCMessage) -> str:
         event_id = await super().store_event(stream_id, message)
-        if isinstance(message.root, JSONRPCResponse):
+        if isinstance(message.root, JSONRPCResponse) and message.root.id == CHATTY_REQUEST_ID:
             self.response_stored.set()
         return event_id
 
@@ -482,7 +485,12 @@ def sse_headers(session_id: str, last_event_id: str | None = None) -> dict[str, 
 async def start_chatty_call(http: TestClient[Any, Any], session_id: str) -> tuple[ClientResponse, str, dict[str, Any]]:
     call = await http.post(
         PATH,
-        json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "chatty", "arguments": {}}},
+        json={
+            "jsonrpc": "2.0",
+            "id": CHATTY_REQUEST_ID,
+            "method": "tools/call",
+            "params": {"name": "chatty", "arguments": {}},
+        },
         headers={**rpc_headers("2025-11-25"), "mcp-session-id": session_id},
     )
     first_event = await read_next_sse_event(call, 5)
@@ -552,12 +560,17 @@ async def test_reconnect_with_last_event_id_replays_missed_events() -> None:
 
         replay = await http.get(PATH, headers=sse_headers(session_id, first_id))
         replayed = [await read_next_sse_event(replay, 5) for _ in range(3)]
-        extra = await read_next_sse_event(replay, 0.2)
+        rest_of_stream = await asyncio.wait_for(replay.content.read(), 5)
         replay.close()
         streams_left = await wait_for_request_streams_closed(app_builder)
 
     assert streams_after_drop == []
-    assert (call.status, replay.status, first["params"]["data"], extra) == (HTTPStatus.OK, HTTPStatus.OK, "one", None)
+    assert (call.status, replay.status, first["params"]["data"], rest_of_stream) == (
+        HTTPStatus.OK,
+        HTTPStatus.OK,
+        "one",
+        b"",
+    )
     assert [message for _, message in filter(None, replayed)] == CHATTY_TAIL
     assert len({first_id, *(event_id for event_id, _ in filter(None, replayed))}) == 4
     assert streams_left == []
@@ -577,10 +590,11 @@ async def test_resumed_stream_forwards_events_sent_after_reconnect() -> None:
         await wait_for_request_stream(app_builder, "2")
         release.set()
         forwarded = [await read_next_sse_event(resumed, 5) for _ in range(3)]
+        rest_of_stream = await asyncio.wait_for(resumed.content.read(), 5)
         resumed.close()
         streams_left = await wait_for_request_streams_closed(app_builder)
 
-    assert (streams_after_drop, resumed.status, streams_left) == ([], HTTPStatus.OK, [])
+    assert (streams_after_drop, resumed.status, rest_of_stream, streams_left) == ([], HTTPStatus.OK, b"", [])
     assert [message for _, message in filter(None, forwarded)] == CHATTY_TAIL
 
 
