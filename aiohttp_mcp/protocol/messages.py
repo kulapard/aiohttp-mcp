@@ -92,18 +92,20 @@ class InMemoryEventStore(EventStore):
         self.max_events = max_events
         self._events_by_stream: dict[str, deque[tuple[str, JSONRPCMessage]]] = defaultdict(deque)
         self._event_id_to_stream: dict[str, str] = {}
+        self._event_ids_oldest_first: deque[str] = deque()
 
     async def store_event(self, stream_id: str | RequestId, message: JSONRPCMessage) -> str:
         event_id = uuid.uuid4().hex
         key = str(stream_id)
         self._events_by_stream[key].append((event_id, message))
         self._event_id_to_stream[event_id] = key
-        if len(self._event_id_to_stream) > self.max_events:
+        self._event_ids_oldest_first.append(event_id)
+        if len(self._event_ids_oldest_first) > self.max_events:
             self._evict_oldest()
         return event_id
 
     def _evict_oldest(self) -> None:
-        oldest_id = next(iter(self._event_id_to_stream))
+        oldest_id = self._event_ids_oldest_first.popleft()
         stream_id = self._event_id_to_stream.pop(oldest_id)
         events = self._events_by_stream[stream_id]
         events.popleft()
