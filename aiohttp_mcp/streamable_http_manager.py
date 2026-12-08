@@ -8,6 +8,7 @@ Uses native asyncio instead of anyio.
 import asyncio
 import contextlib
 import logging
+import math
 import threading
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass
@@ -36,14 +37,20 @@ class StreamableHTTPSessionManager:
         event_store: EventStore | None = None,
         json_response: bool = False,
         stateless: bool = True,
+        session_idle_timeout: float | None = None,
     ) -> None:
+        if session_idle_timeout is not None and not (math.isfinite(session_idle_timeout) and session_idle_timeout > 0):
+            raise ValueError("session_idle_timeout must be a positive, finite number of seconds")
         self.server = server
         self.event_store = event_store
         self.json_response = json_response
         self.stateless = stateless
+        self.session_idle_timeout = session_idle_timeout
 
         self._server_instances: dict[str, StreamableHTTPServerTransport] = {}
         self._tasks: set[asyncio.Task[None]] = set()
+        self._requests_in_flight: dict[str, int] = {}
+        self._idle_timers: dict[str, asyncio.TimerHandle] = {}
 
         self._run_lock = threading.Lock()
         self._has_started = False
@@ -66,6 +73,10 @@ class StreamableHTTPSessionManager:
         finally:
             logger.info("StreamableHTTP session manager shutting down")
             self._running = False
+            for timer in self._idle_timers.values():
+                timer.cancel()
+            self._idle_timers.clear()
+            self._requests_in_flight.clear()
             # Cancel all running tasks
             for task in self._tasks:
                 task.cancel()
@@ -79,6 +90,7 @@ class StreamableHTTPSessionManager:
         self._tasks.discard(task)
         if session_id:
             self._server_instances.pop(session_id, None)
+            self._forget_session(session_id)
         if task.cancelled():
             return
         exc = task.exception()
@@ -124,9 +136,14 @@ class StreamableHTTPSessionManager:
         if request_mcp_session_id is not None and request_mcp_session_id in self._server_instances:
             transport = self._server_instances[request_mcp_session_id]
             logger.debug("Session already exists, handling request directly")
-            response = await transport.handle_request(request)
+            self._request_started(request_mcp_session_id)
+            try:
+                response = await transport.handle_request(request)
+            finally:
+                self._request_finished(request_mcp_session_id)
             if transport.is_terminated:
                 self._server_instances.pop(request_mcp_session_id, None)
+                self._forget_session(request_mcp_session_id)
             return response
 
         if request_mcp_session_id is not None:
@@ -155,7 +172,52 @@ class StreamableHTTPSessionManager:
 
         if response.status >= HTTPStatus.BAD_REQUEST or http_transport.is_terminated:
             await self._discard(http_transport, task)
+        else:
+            self._arm_idle_timer(new_session_id)
         return response
+
+    def _request_started(self, session_id: str) -> None:
+        if self.session_idle_timeout is None:
+            return
+        self._requests_in_flight[session_id] = self._requests_in_flight.get(session_id, 0) + 1
+        if timer := self._idle_timers.pop(session_id, None):
+            timer.cancel()
+
+    def _request_finished(self, session_id: str) -> None:
+        if self.session_idle_timeout is None:
+            return
+        remaining = self._requests_in_flight.get(session_id, 1) - 1
+        if remaining > 0:
+            self._requests_in_flight[session_id] = remaining
+            return
+        self._requests_in_flight.pop(session_id, None)
+        if session_id in self._server_instances:
+            self._arm_idle_timer(session_id)
+
+    def _arm_idle_timer(self, session_id: str) -> None:
+        if self.session_idle_timeout is None:
+            return
+        if timer := self._idle_timers.pop(session_id, None):
+            timer.cancel()
+        loop = asyncio.get_running_loop()
+        self._idle_timers[session_id] = loop.call_later(self.session_idle_timeout, self._expire_session, session_id)
+
+    def _expire_session(self, session_id: str) -> None:
+        self._idle_timers.pop(session_id, None)
+        if self._requests_in_flight.get(session_id):
+            return
+        transport = self._server_instances.pop(session_id, None)
+        if transport is None:
+            return
+        logger.info("Session %s idle timeout", session_id)
+        task = asyncio.create_task(transport.terminate())
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    def _forget_session(self, session_id: str) -> None:
+        self._requests_in_flight.pop(session_id, None)
+        if timer := self._idle_timers.pop(session_id, None):
+            timer.cancel()
 
     def _start_server(self, transport: StreamableHTTPServerTransport, session_id: str | None) -> "_ServerTask":
         ready = asyncio.Event()

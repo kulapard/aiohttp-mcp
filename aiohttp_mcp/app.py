@@ -24,6 +24,7 @@ class AppBuilder:
         path: str = "/mcp",
         json_response: bool = False,
         stateless: bool = True,
+        session_idle_timeout: float | None = None,
     ) -> None:
         self._mcp = mcp
         self._path = path
@@ -33,6 +34,7 @@ class AppBuilder:
             event_store=self._mcp.event_store,
             json_response=json_response,
             stateless=stateless,
+            session_idle_timeout=session_idle_timeout,
         )
 
     @property
@@ -71,6 +73,7 @@ def build_mcp_app(
     is_subapp: bool = False,
     json_response: bool = False,
     stateless: bool = True,
+    session_idle_timeout: float | None = None,
 ) -> web.Application:
     """Build the MCP server application."""
     return AppBuilder(
@@ -78,6 +81,7 @@ def build_mcp_app(
         path=path,
         json_response=json_response,
         stateless=stateless,
+        session_idle_timeout=session_idle_timeout,
     ).build(is_subapp=is_subapp)
 
 
@@ -88,6 +92,7 @@ def setup_mcp_subapp(
     package_names: list[str] | None = None,
     json_response: bool = False,
     stateless: bool = True,
+    session_idle_timeout: float | None = None,
 ) -> None:
     """Set up the MCP server sub-application with the given prefix."""
     discover_modules(package_names)
@@ -98,6 +103,7 @@ def setup_mcp_subapp(
         is_subapp=True,
         json_response=json_response,
         stateless=stateless,
+        session_idle_timeout=session_idle_timeout,
     )
     app.add_subapp(prefix, mcp_app)
 
