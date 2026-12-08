@@ -44,11 +44,18 @@ class EventMessage:
 
 
 class EventStore(abc.ABC):
-    """Abstract base class for event stores supporting resumability."""
+    """Abstract base class for event stores supporting resumability.
+
+    One store serves every session of the process. The transport scopes each stream ID
+    by session, so a store treats stream IDs as opaque keys.
+
+    MCP spec 2026-07-28 removes SSE resumability and `Last-Event-ID`, so event stores
+    apply only to clients on earlier protocol versions.
+    """
 
     @abc.abstractmethod
     async def store_event(self, stream_id: str | RequestId, message: JSONRPCMessage) -> str:
-        """Store an event and return its event ID."""
+        """Store an event and return its event ID. Event IDs must be unique across all streams."""
         ...
 
     @abc.abstractmethod
