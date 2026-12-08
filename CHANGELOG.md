@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - MCPServer dispatch loop tests (18 tests, 87% server.py coverage)
 
 ### Fixed
+- In stateful mode, the response to a request whose SSE stream the client had dropped was routed to the standalone `GET` stream: a resume with `Last-Event-ID` replayed the notifications but never the response, and an open `GET` stream received a response, which the spec forbids. Responses now always go to their request stream
 - `InMemoryEventStore` never removed events, so a stateful server's memory grew until restart. It now keeps at most `max_events` events (default `10_000`, new constructor argument) across all sessions and evicts the oldest first; a resume from an evicted event gets `400 Bad Request`
 - Resuming an SSE stream with `Last-Event-ID` answered `200` with an empty stream when the event store failed, which a client could not tell from "no missed events"; it now returns `500 Internal Server Error` with a JSON-RPC error
 - In stateful mode, an SSE stream resumed with `Last-Event-ID` stayed registered after the client disconnected: later messages for that stream were queued unread until the session ended, and after resuming the standalone `GET` stream a new `GET` was rejected with `409 Conflict`
@@ -44,6 +45,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Tools returning Pydantic models or dataclasses no longer produce ugly `str()` repr — they are serialized as proper JSON
 
 ### Changed
+- In stateful mode without an `event_store`, the response to a request whose SSE stream was dropped is no longer delivered on an open standalone `GET` stream; with nothing to resume from, the client re-issues the request
 - Resuming an SSE stream with an unknown `Last-Event-ID` answered `200` with an empty stream, so the official `mcp` client reconnected every second without end; it now returns `400 Bad Request` with a JSON-RPC error, and the client gives up after its retry limit. The official `mcp` server still answers `200` here; the spec does not define this case. A custom `EventStore` whose `replay_events_after` returns `None` for a known event ID with nothing to replay now gets `400` too: it must return the stream ID
 - **`stateless=True` is now the default** for `build_mcp_app()`, `setup_mcp_subapp()`, and `AppBuilder`. This is safer for multi-instance and load-balanced deployments. Use `stateless=False` to opt into stateful sessions (server push, event replay).
 - **Runtime dependencies reduced from 5+ to 3**: `aiohttp`, `aiohttp-sse`, `pydantic`
