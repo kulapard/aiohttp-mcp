@@ -10,13 +10,13 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
-from aiohttp import ClientResponse
+from aiohttp import ClientResponse, web
 from aiohttp.test_utils import TestClient, TestServer
 from mcp import Client
 from mcp.types import LoggingMessageNotificationParams, TextContent, TextResourceContents
 from pydantic import BaseModel, Field
 
-from aiohttp_mcp import AiohttpMCP, AppBuilder, InMemoryEventStore, get_current_context
+from aiohttp_mcp import AiohttpMCP, AppBuilder, InMemoryEventStore, build_mcp_app, get_current_context, setup_mcp_subapp
 from aiohttp_mcp.protocol.messages import EventMessage, EventStore, SessionMessage
 from aiohttp_mcp.protocol.models import MCP_PROTOCOL_VERSION_HEADER, JSONRPCMessage, JSONRPCResponse
 from aiohttp_mcp.streamable_http import GET_STREAM_KEY, StreamableHTTPServerTransport
@@ -454,7 +454,9 @@ class FailingReplayEventStore(InMemoryEventStore):
         raise RuntimeError("event store unavailable")
 
 
-def build_replay_app_builder(event_store: EventStore | None, release: asyncio.Event) -> AppBuilder:
+def build_replay_app_builder(
+    event_store: EventStore | None, release: asyncio.Event, session_idle_timeout: float | None = None
+) -> AppBuilder:
     mcp = AiohttpMCP(event_store=event_store)
 
     @mcp.tool()
@@ -467,7 +469,7 @@ def build_replay_app_builder(event_store: EventStore | None, release: asyncio.Ev
         await ctx.info("three")
         return "done"
 
-    return AppBuilder(mcp=mcp, path=PATH, stateless=False)
+    return AppBuilder(mcp=mcp, path=PATH, stateless=False, session_idle_timeout=session_idle_timeout)
 
 
 def sse_headers(session_id: str, last_event_id: str | None = None) -> dict[str, str]:
@@ -771,3 +773,119 @@ async def test_response_for_dropped_request_stream_is_not_sent_on_standalone_str
         standalone.close()
 
     assert on_standalone is None
+
+
+IDLE_TIMEOUT = 0.5
+LONGER_THAN_IDLE_TIMEOUT = 1.0
+
+
+async def list_tools_status(http: TestClient[Any, Any], session_id: str) -> int:
+    response = await http.post(
+        PATH,
+        json={"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
+        headers={**rpc_headers("2025-11-25"), "mcp-session-id": session_id},
+    )
+    await asyncio.wait_for(response.read(), 5)
+    return response.status
+
+
+async def test_idle_session_is_removed() -> None:
+    app_builder = build_replay_app_builder(None, asyncio.Event(), session_idle_timeout=IDLE_TIMEOUT)
+
+    async with TestClient(TestServer(app_builder.build())) as http:
+        session_id = await initialize_session(http, "2025-11-25")
+        await asyncio.sleep(LONGER_THAN_IDLE_TIMEOUT)
+        status = await list_tools_status(http, session_id)
+        idle = await wait_until_idle(app_builder)
+
+    assert (status, idle) == (HTTPStatus.NOT_FOUND, True)
+
+
+async def test_requests_keep_session_alive() -> None:
+    app_builder = build_replay_app_builder(None, asyncio.Event(), session_idle_timeout=IDLE_TIMEOUT)
+
+    async with TestClient(TestServer(app_builder.build())) as http:
+        session_id = await initialize_session(http, "2025-11-25")
+        statuses = []
+        for _ in range(3):
+            await asyncio.sleep(IDLE_TIMEOUT / 2)
+            statuses.append(await list_tools_status(http, session_id))
+        await asyncio.sleep(LONGER_THAN_IDLE_TIMEOUT)
+        statuses.append(await list_tools_status(http, session_id))
+
+    assert statuses == [HTTPStatus.OK, HTTPStatus.OK, HTTPStatus.OK, HTTPStatus.NOT_FOUND]
+
+
+async def test_open_standalone_stream_keeps_session_alive() -> None:
+    app_builder = build_replay_app_builder(None, asyncio.Event(), session_idle_timeout=IDLE_TIMEOUT)
+
+    async with TestClient(TestServer(app_builder.build())) as http:
+        session_id = await initialize_session(http, "2025-11-25")
+        standalone = await http.get(PATH, headers=sse_headers(session_id))
+        await wait_for_request_stream(app_builder, GET_STREAM_KEY)
+        await asyncio.sleep(LONGER_THAN_IDLE_TIMEOUT)
+        status_while_open = await list_tools_status(http, session_id)
+        standalone.close()
+        await wait_for_request_streams_closed(app_builder)
+        await asyncio.sleep(LONGER_THAN_IDLE_TIMEOUT)
+        status_after_close = await list_tools_status(http, session_id)
+
+    assert (status_while_open, status_after_close) == (HTTPStatus.OK, HTTPStatus.NOT_FOUND)
+
+
+async def test_request_in_flight_keeps_session_alive() -> None:
+    release = asyncio.Event()
+    app_builder = build_replay_app_builder(None, release, session_idle_timeout=IDLE_TIMEOUT)
+
+    async with TestClient(TestServer(app_builder.build())) as http:
+        session_id = await initialize_session(http, "2025-11-25")
+        call, _, _ = await start_chatty_call(http, session_id)
+        await asyncio.sleep(LONGER_THAN_IDLE_TIMEOUT)
+        release.set()
+        rest = [await read_next_sse_event(call, 5) for _ in range(3)]
+        call.close()
+        status = await list_tools_status(http, session_id)
+
+    assert ([message for _, message in filter(None, rest)], status) == (CHATTY_TAIL, HTTPStatus.OK)
+
+
+async def test_sessions_never_expire_without_idle_timeout() -> None:
+    app_builder = build_replay_app_builder(None, asyncio.Event())
+
+    async with TestClient(TestServer(app_builder.build())) as http:
+        session_id = await initialize_session(http, "2025-11-25")
+        await asyncio.sleep(LONGER_THAN_IDLE_TIMEOUT)
+        status = await list_tools_status(http, session_id)
+
+    assert status == HTTPStatus.OK
+
+
+async def test_dropped_request_does_not_keep_session_alive() -> None:
+    release = asyncio.Event()
+    app_builder = build_replay_app_builder(None, release, session_idle_timeout=IDLE_TIMEOUT)
+
+    async with TestClient(TestServer(app_builder.build())) as http:
+        session_id = await initialize_session(http, "2025-11-25")
+        call, _, _ = await start_chatty_call(http, session_id)
+        call.close()
+        await asyncio.sleep(LONGER_THAN_IDLE_TIMEOUT)
+        status = await list_tools_status(http, session_id)
+        release.set()
+        idle = await wait_until_idle(app_builder)
+
+    assert (status, idle) == (HTTPStatus.NOT_FOUND, True)
+
+
+@pytest.mark.parametrize("entry_point", ["AppBuilder", "build_mcp_app", "setup_mcp_subapp"])
+@pytest.mark.parametrize("session_idle_timeout", [0, -1, float("inf"), float("nan")])
+def test_invalid_session_idle_timeout_is_rejected(entry_point: str, session_idle_timeout: float) -> None:
+    mcp = AiohttpMCP()
+    build: Callable[[], object] = {
+        "AppBuilder": lambda: AppBuilder(mcp=mcp, stateless=False, session_idle_timeout=session_idle_timeout),
+        "build_mcp_app": lambda: build_mcp_app(mcp, stateless=False, session_idle_timeout=session_idle_timeout),
+        "setup_mcp_subapp": lambda: setup_mcp_subapp(
+            web.Application(), mcp, stateless=False, session_idle_timeout=session_idle_timeout
+        ),
+    }[entry_point]
+    with pytest.raises(ValueError, match="session_idle_timeout must be a positive, finite number of seconds"):
+        build()
