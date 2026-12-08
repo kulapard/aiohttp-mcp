@@ -16,6 +16,7 @@ from .models import (
     LATEST_PROTOCOL_VERSION,
     MCP_PROTOCOL_VERSION_HEADER,
     METHOD_NOT_FOUND,
+    RESOURCE_NOT_FOUND,
     SUPPORTED_PROTOCOL_VERSIONS,
     ErrorData,
     Implementation,
@@ -30,7 +31,7 @@ from .models import (
     ServerCapabilities,
     ToolsCapability,
 )
-from .registry import Registry, ToolError
+from .registry import Registry, ResourceNotFoundError, ToolError
 from .streams import ClosedStreamError, StreamReader, StreamWriter
 from .versions import dump_for_version
 
@@ -83,11 +84,12 @@ class MCPServer:
             code: int,
             message: str,
             metadata: ServerMessageMetadata | None = None,
+            data: Any | None = None,
         ) -> None:
             await send_response(
                 JSONRPCError(
                     id=request_id,
-                    error=ErrorData(code=code, message=message),
+                    error=ErrorData(code=code, message=message, data=data),
                 ),
                 metadata=metadata,
             )
@@ -191,6 +193,15 @@ class MCPServer:
                     metadata=response_metadata,
                 )
 
+            except _ResourceNotFoundError as e:
+                await send_error(
+                    request_id,
+                    RESOURCE_NOT_FOUND,
+                    str(e),
+                    metadata=response_metadata,
+                    data={"uri": e.uri},
+                )
+
             except Exception as e:
                 logger.exception("Error handling request %s: %s", method, e)
                 if raise_exceptions:
@@ -262,7 +273,13 @@ class MCPServer:
 
         elif method == "resources/read":
             uri = params.get("uri", "")
-            contents = await self.registry.read_resource(uri)
+            try:
+                contents = await self.registry.read_resource(uri)
+            except ResourceNotFoundError as e:
+                # A resource function that reads another unknown URI is a server error, not a missing resource
+                if e.uri != str(uri):
+                    raise
+                raise _ResourceNotFoundError(e.uri) from e
             return {
                 "contents": [dump_for_version(c, version) for c in contents],
             }
@@ -314,3 +331,11 @@ class _MethodNotFoundError(Exception):
     """Internal error for unknown methods."""
 
     pass
+
+
+class _ResourceNotFoundError(Exception):
+    """Internal error for a resources/read URI that matches no resource."""
+
+    def __init__(self, uri: str) -> None:
+        super().__init__(f"Unknown resource: {uri}")
+        self.uri = uri

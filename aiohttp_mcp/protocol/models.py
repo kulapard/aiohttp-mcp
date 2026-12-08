@@ -18,6 +18,7 @@ INVALID_REQUEST: int = -32600
 METHOD_NOT_FOUND: int = -32601
 INVALID_PARAMS: int = -32602
 INTERNAL_ERROR: int = -32603
+RESOURCE_NOT_FOUND: int = -32002
 
 
 # ---------------------------------------------------------------------------

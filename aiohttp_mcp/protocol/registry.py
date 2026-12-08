@@ -46,6 +46,14 @@ class ToolError(Exception):
     """Raised when a tool execution fails."""
 
 
+class ResourceNotFoundError(ValueError):
+    """Raised when no registered resource or template matches a URI."""
+
+    def __init__(self, uri: str) -> None:
+        super().__init__(f"Unknown resource: {uri}")
+        self.uri = uri
+
+
 # ---------------------------------------------------------------------------
 # Internal definitions
 # ---------------------------------------------------------------------------
@@ -346,7 +354,7 @@ class Registry:
                 if params is not None:
                     return await self._call_resource(rd, uri_str, params)
 
-        raise ValueError(f"Unknown resource: {uri_str}")
+        raise ResourceNotFoundError(uri_str)
 
     async def _call_resource(self, rd: ResourceDef, uri: str, params: dict[str, str]) -> Iterable[TextResourceContents]:
         kwargs: dict[str, Any] = dict(params)

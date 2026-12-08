@@ -12,8 +12,10 @@ import pytest
 from aiohttp_mcp.protocol.context import Context
 from aiohttp_mcp.protocol.messages import SessionMessage
 from aiohttp_mcp.protocol.models import (
+    INTERNAL_ERROR,
     LATEST_PROTOCOL_VERSION,
     METHOD_NOT_FOUND,
+    RESOURCE_NOT_FOUND,
     JSONRPCError,
     JSONRPCMessage,
     JSONRPCNotification,
@@ -252,6 +254,60 @@ class TestResources:
         templates = result["resourceTemplates"]
         assert len(templates) == 1
         assert templates[0]["uriTemplate"] == "echo://{msg}"
+
+    async def test_resources_read_unknown_uri(self, server: MCPServer) -> None:
+        result = await _run_request(
+            server,
+            JSONRPCRequest(id=1, method="resources/read", params={"uri": "missing://x"}),
+        )
+        assert result == {
+            "_error": {
+                "code": RESOURCE_NOT_FOUND,
+                "message": "Unknown resource: missing://x",
+                "data": {"uri": "missing://x"},
+            }
+        }
+
+    @pytest.mark.parametrize(
+        ("uri", "message"),
+        [
+            ("broken://resource", "Something went wrong"),
+            ("nested://resource", "Unknown resource: missing://inner"),
+        ],
+    )
+    async def test_resources_read_failure_inside_resource_is_internal_error(self, uri: str, message: str) -> None:
+        reg = Registry()
+
+        def broken() -> str:
+            raise ValueError("Something went wrong")
+
+        async def nested(ctx: Context) -> str:
+            contents = await ctx.read_resource("missing://inner")
+            return str(contents)
+
+        reg.register_resource(broken, uri="broken://resource", name="broken")
+        reg.register_resource(nested, uri="nested://resource", name="nested")
+        server = MCPServer(name="test-server", version="1.0.0", registry=reg)
+
+        result = await _run_request(server, JSONRPCRequest(id=1, method="resources/read", params={"uri": uri}))
+
+        assert result == {"_error": {"code": INTERNAL_ERROR, "message": message, "data": None}}
+
+    async def test_tool_reading_unknown_resource_returns_tool_error(self) -> None:
+        reg = Registry()
+
+        async def reader(ctx: Context) -> str:
+            contents = await ctx.read_resource("missing://x")
+            return str(contents)
+
+        reg.register_tool(reader)
+        server = MCPServer(name="test-server", version="1.0.0", registry=reg)
+
+        result = await _run_request(
+            server, JSONRPCRequest(id=1, method="tools/call", params={"name": "reader", "arguments": {}})
+        )
+
+        assert (result["isError"], result["content"][0]["text"]) == (True, "Unknown resource: missing://x")
 
 
 class TestPrompts:
