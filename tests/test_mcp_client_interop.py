@@ -454,7 +454,7 @@ class FailingReplayEventStore(InMemoryEventStore):
         raise RuntimeError("event store unavailable")
 
 
-def build_replay_app_builder(event_store: EventStore, release: asyncio.Event) -> AppBuilder:
+def build_replay_app_builder(event_store: EventStore | None, release: asyncio.Event) -> AppBuilder:
     mcp = AiohttpMCP(event_store=event_store)
 
     @mcp.tool()
@@ -494,7 +494,7 @@ async def read_sse_event(response: ClientResponse) -> tuple[str, dict[str, Any]]
         line = raw_line.decode().rstrip("\r\n")
         if not line:
             if "data" in fields:
-                return fields["id"], json.loads(fields["data"])
+                return fields.get("id", ""), json.loads(fields["data"])
             continue
         name, _, value = line.partition(":")
         fields[name] = value.removeprefix(" ")
@@ -544,6 +544,7 @@ async def test_reconnect_with_last_event_id_replays_missed_events() -> None:
         session_id = await initialize_session(http, "2025-11-25")
         call, first_id, first = await start_chatty_call(http, session_id)
         call.close()
+        streams_after_drop = await wait_for_request_streams_closed(app_builder)
         release.set()
         await asyncio.wait_for(event_store.response_stored.wait(), 5)
 
@@ -553,6 +554,7 @@ async def test_reconnect_with_last_event_id_replays_missed_events() -> None:
         replay.close()
         streams_left = await wait_for_request_streams_closed(app_builder)
 
+    assert streams_after_drop == []
     assert (call.status, replay.status, first["params"]["data"], extra) == (HTTPStatus.OK, HTTPStatus.OK, "one", None)
     assert [message for _, message in filter(None, replayed)] == CHATTY_TAIL
     assert len({first_id, *(event_id for event_id, _ in filter(None, replayed))}) == 4
@@ -744,3 +746,28 @@ async def test_resume_with_another_sessions_event_id_is_rejected() -> None:
             "error": {"code": -32600, "message": "Bad Request: Unknown Last-Event-ID"},
         },
     )
+
+
+@pytest.mark.parametrize("with_event_store", [True, False])
+async def test_response_for_dropped_request_stream_is_not_sent_on_standalone_stream(with_event_store: bool) -> None:
+    event_store = ResponseAwareEventStore() if with_event_store else None
+    release = asyncio.Event()
+    app_builder = build_replay_app_builder(event_store, release)
+
+    async with TestClient(TestServer(app_builder.build())) as http:
+        session_id = await initialize_session(http, "2025-11-25")
+        standalone = await http.get(PATH, headers=sse_headers(session_id))
+        await wait_for_request_stream(app_builder, GET_STREAM_KEY)
+        call, _, _ = await start_chatty_call(http, session_id)
+        call.close()
+        transport = app_builder._session_manager._server_instances[session_id]
+        async with asyncio.timeout(5):
+            while "2" in transport._request_streams:
+                await asyncio.sleep(0.01)
+        release.set()
+        if event_store is not None:
+            await asyncio.wait_for(event_store.response_stored.wait(), 5)
+        on_standalone = await read_next_sse_event(standalone, 0.5)
+        standalone.close()
+
+    assert on_standalone is None

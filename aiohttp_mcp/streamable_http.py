@@ -592,9 +592,7 @@ class StreamableHTTPServerTransport:
                     target_request_id = None
 
                     if isinstance(message.root, JSONRPCResponse | JSONRPCError):
-                        response_id = str(message.root.id)
-                        if response_id in self._request_streams:
-                            target_request_id = response_id
+                        target_request_id = str(message.root.id)
                     else:
                         if (
                             session_message.metadata is not None
