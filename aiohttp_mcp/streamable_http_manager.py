@@ -23,6 +23,8 @@ from .streamable_http import MCP_SESSION_ID_HEADER, StreamableHTTPServerTranspor
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_SESSION_IDLE_TIMEOUT = 1800.0
+
 
 class StreamableHTTPSessionManager:
     """Session orchestrator for StreamableHTTP transports.
@@ -37,7 +39,7 @@ class StreamableHTTPSessionManager:
         event_store: EventStore | None = None,
         json_response: bool = False,
         stateless: bool = True,
-        session_idle_timeout: float | None = None,
+        session_idle_timeout: float | None = DEFAULT_SESSION_IDLE_TIMEOUT,
     ) -> None:
         if session_idle_timeout is not None and not (math.isfinite(session_idle_timeout) and session_idle_timeout > 0):
             raise ValueError("session_idle_timeout must be a positive, finite number of seconds")

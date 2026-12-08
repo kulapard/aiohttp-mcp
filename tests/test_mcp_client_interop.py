@@ -2,6 +2,7 @@
 
 import asyncio
 import datetime
+import inspect
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -20,6 +21,7 @@ from aiohttp_mcp import AiohttpMCP, AppBuilder, InMemoryEventStore, build_mcp_ap
 from aiohttp_mcp.protocol.messages import EventMessage, EventStore, SessionMessage
 from aiohttp_mcp.protocol.models import MCP_PROTOCOL_VERSION_HEADER, JSONRPCMessage, JSONRPCResponse
 from aiohttp_mcp.streamable_http import GET_STREAM_KEY, StreamableHTTPServerTransport
+from aiohttp_mcp.streamable_http_manager import DEFAULT_SESSION_IDLE_TIMEOUT, StreamableHTTPSessionManager
 
 PATH = "/mcp"
 USER_SCHEMA = {
@@ -875,8 +877,8 @@ async def test_request_in_flight_keeps_session_alive() -> None:
     assert ([message for _, message in filter(None, rest)], status) == (CHATTY_TAIL, HTTPStatus.OK)
 
 
-async def test_sessions_never_expire_without_idle_timeout() -> None:
-    app_builder = build_replay_app_builder(None, asyncio.Event())
+async def test_sessions_never_expire_with_idle_timeout_none() -> None:
+    app_builder = build_replay_app_builder(None, asyncio.Event(), session_idle_timeout=None)
 
     async with TestClient(TestServer(app_builder.build())) as http:
         session_id = await initialize_session(http, "2025-11-25")
@@ -915,3 +917,32 @@ def test_invalid_session_idle_timeout_is_rejected(entry_point: str, session_idle
     }[entry_point]
     with pytest.raises(ValueError, match="session_idle_timeout must be a positive, finite number of seconds"):
         build()
+
+
+@pytest.mark.parametrize("json_response", [False, True])
+async def test_official_client_keeps_its_session_alive(json_response: bool) -> None:
+    mcp = AiohttpMCP()
+
+    @mcp.tool()
+    async def add(a: int, b: int) -> int:
+        """Add two numbers"""
+        return a + b
+
+    app_builder = AppBuilder(
+        mcp=mcp, path=PATH, stateless=False, json_response=json_response, session_idle_timeout=IDLE_TIMEOUT
+    )
+
+    async with run_server(app_builder) as url:
+        async with Client(url) as client:
+            await client.call_tool("add", {"a": 1, "b": 2})
+            await asyncio.sleep(LONGER_THAN_IDLE_TIMEOUT)
+            result = await asyncio.wait_for(client.call_tool("add", {"a": 2, "b": 2}), 5)
+
+    assert [c.text for c in result.content if isinstance(c, TextContent)] == ["4"]
+
+
+@pytest.mark.parametrize("entry_point", [AppBuilder, build_mcp_app, setup_mcp_subapp, StreamableHTTPSessionManager])
+def test_session_idle_timeout_defaults_to_30_minutes(entry_point: Callable[..., object]) -> None:
+    default = inspect.signature(entry_point).parameters["session_idle_timeout"].default
+
+    assert default == DEFAULT_SESSION_IDLE_TIMEOUT == 1800
