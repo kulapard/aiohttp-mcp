@@ -10,13 +10,14 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+from aiohttp import ClientResponse
 from aiohttp.test_utils import TestClient, TestServer
 from mcp import Client
 from mcp.types import LoggingMessageNotificationParams, TextContent, TextResourceContents
 from pydantic import BaseModel, Field
 
 from aiohttp_mcp import AiohttpMCP, AppBuilder, InMemoryEventStore, get_current_context
-from aiohttp_mcp.protocol.models import MCP_PROTOCOL_VERSION_HEADER
+from aiohttp_mcp.protocol.models import MCP_PROTOCOL_VERSION_HEADER, JSONRPCMessage, JSONRPCResponse
 from aiohttp_mcp.streamable_http import StreamableHTTPServerTransport
 
 PATH = "/mcp"
@@ -431,3 +432,94 @@ async def test_cancelled_request_leaves_no_server_task_or_session(
         await asyncio.wait([handler])
 
         assert await wait_until_idle(app_builder)
+
+
+class ResponseAwareEventStore(InMemoryEventStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.response_stored = asyncio.Event()
+
+    async def store_event(self, stream_id: str | int, message: JSONRPCMessage) -> str:
+        event_id = await super().store_event(stream_id, message)
+        if isinstance(message.root, JSONRPCResponse):
+            self.response_stored.set()
+        return event_id
+
+
+async def read_sse_event(response: ClientResponse) -> tuple[str, dict[str, Any]] | None:
+    fields: dict[str, str] = {}
+    async for raw_line in response.content:
+        line = raw_line.decode().rstrip("\r\n")
+        if not line:
+            if "data" in fields:
+                return fields["id"], json.loads(fields["data"])
+            continue
+        name, _, value = line.partition(":")
+        fields[name] = value.removeprefix(" ")
+    return None
+
+
+async def read_next_sse_event(response: ClientResponse, timeout: float) -> tuple[str, dict[str, Any]] | None:
+    try:
+        return await asyncio.wait_for(read_sse_event(response), timeout)
+    except TimeoutError:
+        return None
+
+
+def log_notification(data: str) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "method": "notifications/message", "params": {"level": "info", "data": data}}
+
+
+async def test_reconnect_with_last_event_id_replays_missed_events() -> None:
+    event_store = ResponseAwareEventStore()
+    release = asyncio.Event()
+    mcp = AiohttpMCP(event_store=event_store)
+
+    @mcp.tool()
+    async def chatty() -> str:
+        """Log, wait until released, log again"""
+        ctx = get_current_context()
+        await ctx.info("one")
+        await release.wait()
+        await ctx.info("two")
+        await ctx.info("three")
+        return "done"
+
+    app_builder = AppBuilder(mcp=mcp, path=PATH, stateless=False)
+
+    async with TestClient(TestServer(app_builder.build())) as http:
+        session_id = await initialize_session(http, "2025-11-25")
+        headers = {**rpc_headers("2025-11-25"), "mcp-session-id": session_id}
+        call = await http.post(
+            PATH,
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "chatty", "arguments": {}}},
+            headers=headers,
+        )
+        first_event = await read_next_sse_event(call, 5)
+        assert first_event is not None
+        first_id, first = first_event
+        call.close()
+        release.set()
+        await asyncio.wait_for(event_store.response_stored.wait(), 5)
+
+        replay = await http.get(
+            PATH,
+            headers={
+                "Accept": "text/event-stream",
+                MCP_PROTOCOL_VERSION_HEADER: "2025-11-25",
+                "mcp-session-id": session_id,
+                "last-event-id": first_id,
+            },
+        )
+        replayed = [await read_next_sse_event(replay, 5) for _ in range(3)]
+        extra = await read_next_sse_event(replay, 0.2)
+        replay.close()
+
+    result = {"content": [{"type": "text", "text": "done"}], "isError": False}
+    assert (call.status, replay.status, first["params"]["data"], extra) == (HTTPStatus.OK, HTTPStatus.OK, "one", None)
+    assert [(event_id != first_id, message) for event_id, message in filter(None, replayed)] == [
+        (True, log_notification("two")),
+        (True, log_notification("three")),
+        (True, {"jsonrpc": "2.0", "id": 2, "result": result}),
+    ]
+    assert len({event_id for event_id, _ in filter(None, replayed)}) == 3
