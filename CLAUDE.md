@@ -59,7 +59,7 @@ The library uses **Streamable HTTP** transport (MCP spec 2025-11-25):
 
 **Event Store and Resumability:**
 
-The `event_store` parameter enables SSE resumability in stateful mode. When a client's SSE connection drops, it can reconnect with `Last-Event-ID` header and the server replays missed events. The built-in `InMemoryEventStore` stores events in a Python dict — it only works within a single process. For multi-instance stateful deployments, you would need a custom `EventStore` implementation backed by shared storage (e.g., Redis) plus sticky sessions. In stateless mode, `event_store` is always set to `None` regardless of what is passed.
+The `event_store` parameter enables SSE resumability in stateful mode. When a client's SSE connection drops, it can reconnect with `Last-Event-ID` header and the server replays missed events. The built-in `InMemoryEventStore` stores events in a Python dict — it only works within a single process. For multi-instance stateful deployments, you would need a custom `EventStore` implementation backed by shared storage (e.g., Redis) plus sticky sessions. In stateless mode, `event_store` is always set to `None` regardless of what is passed. `EventStore.replay_events_after` returns the stream ID for any known event ID and `None` only for an unknown one: the server answers an unknown `Last-Event-ID` with 400 and an event store error with 500.
 
 **Usage:**
 ```python

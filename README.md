@@ -119,6 +119,8 @@ app = build_mcp_app(mcp, path="/mcp", stateless=False)
 
 > **Note:** `InMemoryEventStore` is in-process only. For multi-instance stateful deployments, implement a custom `EventStore` backed by shared storage (e.g., Redis) and use sticky sessions.
 
+A resume with an unknown `Last-Event-ID` gets `400 Bad Request`, and an event store error gets `500 Internal Server Error`. A custom `EventStore.replay_events_after` must return the stream ID for any known event ID, even when nothing follows it, and `None` only for an unknown one.
+
 ### Context Access
 
 There are 3 ways to access the MCP context inside tools. All return the same `Context` object:
