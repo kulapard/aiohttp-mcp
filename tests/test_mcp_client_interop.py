@@ -552,12 +552,17 @@ async def test_reconnect_with_last_event_id_replays_missed_events() -> None:
 
         replay = await http.get(PATH, headers=sse_headers(session_id, first_id))
         replayed = [await read_next_sse_event(replay, 5) for _ in range(3)]
-        extra = await read_next_sse_event(replay, 0.2)
+        rest_of_stream = await asyncio.wait_for(replay.content.read(), 5)
         replay.close()
         streams_left = await wait_for_request_streams_closed(app_builder)
 
     assert streams_after_drop == []
-    assert (call.status, replay.status, first["params"]["data"], extra) == (HTTPStatus.OK, HTTPStatus.OK, "one", None)
+    assert (call.status, replay.status, first["params"]["data"], rest_of_stream) == (
+        HTTPStatus.OK,
+        HTTPStatus.OK,
+        "one",
+        b"",
+    )
     assert [message for _, message in filter(None, replayed)] == CHATTY_TAIL
     assert len({first_id, *(event_id for event_id, _ in filter(None, replayed))}) == 4
     assert streams_left == []
@@ -577,10 +582,11 @@ async def test_resumed_stream_forwards_events_sent_after_reconnect() -> None:
         await wait_for_request_stream(app_builder, "2")
         release.set()
         forwarded = [await read_next_sse_event(resumed, 5) for _ in range(3)]
+        rest_of_stream = await asyncio.wait_for(resumed.content.read(), 5)
         resumed.close()
         streams_left = await wait_for_request_streams_closed(app_builder)
 
-    assert (streams_after_drop, resumed.status, streams_left) == ([], HTTPStatus.OK, [])
+    assert (streams_after_drop, resumed.status, rest_of_stream, streams_left) == ([], HTTPStatus.OK, b"", [])
     assert [message for _, message in filter(None, forwarded)] == CHATTY_TAIL
 
 
