@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Python 3.15 support: tested in CI and declared in the package classifiers
 - **Structured return types**: Tools can now return Pydantic `BaseModel` or `dataclass` instances — they are automatically serialized to JSON via Pydantic's `TypeAdapter` instead of `str()`
 - **`outputSchema` generation**: Tools whose return annotation has a JSON Schema with an object root (`BaseModel`, `dataclass`, `TypedDict`, `dict[str, ...]`) populate `outputSchema` in `tools/list` and return `structuredContent` from `tools/call` (MCP protocol 2025-06-18+). The schema describes the serialized output, the text content is the same JSON, and a return value that does not match the schema is reported as a tool error. Recursive models (root `$ref`) and non-object types get no schema
 - Native MCP protocol implementation (`aiohttp_mcp/protocol/`) replacing the `mcp` SDK dependency
