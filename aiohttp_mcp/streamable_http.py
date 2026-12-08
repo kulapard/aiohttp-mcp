@@ -498,64 +498,52 @@ class StreamableHTTPServerTransport:
                 INTERNAL_ERROR,
             )
 
+        headers = {
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "Content-Type": CONTENT_TYPE_SSE,
+        }
+        if self.mcp_session_id:
+            headers[MCP_SESSION_ID_HEADER] = self.mcp_session_id
+
+        sse_stream_writer, sse_stream_reader = create_memory_stream(0)  # type: ignore[var-annotated]
+        live_stream_id: str | None = None
+        live_streams: tuple[StreamWriter[EventMessage], StreamReader[EventMessage]] | None = None
+
+        async def send_event(event_message: EventMessage) -> None:
+            await sse_stream_writer.send(self._create_event_data(event_message))
+
         try:
-            headers = {
-                "Cache-Control": "no-cache, no-transform",
-                "Connection": "keep-alive",
-                "Content-Type": CONTENT_TYPE_SSE,
-            }
-            if self.mcp_session_id:
-                headers[MCP_SESSION_ID_HEADER] = self.mcp_session_id
+            stream_id = await event_store.replay_events_after(last_event_id, send_event)
+            if stream_id and stream_id not in self._request_streams:
+                live_stream_id = stream_id
+                live_streams = create_memory_stream(0)
+                self._request_streams[stream_id] = live_streams
 
-            sse_stream_writer, sse_stream_reader = create_memory_stream(0)  # type: ignore[var-annotated]
-
-            async def replay_sender() -> None:
-                live_stream_id: str | None = None
-                live_streams: tuple[StreamWriter[EventMessage], StreamReader[EventMessage]] | None = None
+            async def live_sender() -> None:
                 try:
-
-                    async def send_event(event_message: EventMessage) -> None:
-                        event_data = self._create_event_data(event_message)
-                        await sse_stream_writer.send(event_data)
-
-                    stream_id = await event_store.replay_events_after(last_event_id, send_event)
-
-                    if stream_id and stream_id not in self._request_streams:
-                        live_stream_id = stream_id
-                        live_streams = create_memory_stream(0)
-                        self._request_streams[stream_id] = live_streams
+                    if live_streams is not None:
                         async for event_message in live_streams[1]:
-                            event_data = self._create_event_data(event_message)
-                            await sse_stream_writer.send(event_data)
+                            await sse_stream_writer.send(self._create_event_data(event_message))
                 except Exception as e:
                     logger.exception("Error in replay sender: %s", e)
                 finally:
                     await sse_stream_writer.aclose()
-                    if live_stream_id is not None and self._request_streams.get(live_stream_id) is live_streams:
-                        await self._clean_up_memory_streams(live_stream_id)
 
-            try:
-                async with sse_response(request, headers=headers) as sse_resp:
-                    async with asyncio.TaskGroup() as tg:
+            async with sse_response(request, headers=headers) as sse_resp:
+                async with asyncio.TaskGroup() as tg:
 
-                        async def _process_response_inner() -> None:
-                            logger.debug("Starting SSE stream processor")
-                            async for event in sse_stream_reader:
-                                logger.debug("Sending event via SSE: %s", event)
-                                await sse_resp.send(data=event.data, event=event.event_type, id=event.event_id)
-                                logger.debug("Sent event via SSE: %s", event)
+                    async def _process_response_inner() -> None:
+                        logger.debug("Starting SSE stream processor")
+                        async for event in sse_stream_reader:
+                            logger.debug("Sending event via SSE: %s", event)
+                            await sse_resp.send(data=event.data, event=event.event_type, id=event.event_id)
+                            logger.debug("Sent event via SSE: %s", event)
 
-                        tg.create_task(_process_response_inner())
-                        tg.create_task(replay_sender())
+                    tg.create_task(_process_response_inner())
+                    tg.create_task(live_sender())
 
-                    return sse_resp
-            except Exception as e:
-                logger.exception("Error in replay response: %s", e)
-                raise
-            finally:
-                await sse_stream_writer.aclose()
-                await sse_stream_reader.aclose()
-
+                return sse_resp
         except Exception as e:
             logger.exception("Error replaying events: %s", e)
             return self._create_error_response(
@@ -563,6 +551,11 @@ class StreamableHTTPServerTransport:
                 HTTPStatus.INTERNAL_SERVER_ERROR,
                 INTERNAL_ERROR,
             )
+        finally:
+            await sse_stream_writer.aclose()
+            await sse_stream_reader.aclose()
+            if live_stream_id is not None and self._request_streams.get(live_stream_id) is live_streams:
+                await self._clean_up_memory_streams(live_stream_id)
 
     @asynccontextmanager
     async def connect(  # noqa: C901

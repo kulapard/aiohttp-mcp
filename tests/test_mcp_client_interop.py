@@ -598,14 +598,8 @@ async def test_resume_while_stream_is_open_leaves_original_stream_intact() -> No
     assert [message for _, message in filter(None, rest)] == CHATTY_TAIL
 
 
-@pytest.mark.parametrize(
-    "event_store_factory",
-    [pytest.param(InMemoryEventStore, id="unknown-event-id"), pytest.param(FailingReplayEventStore, id="store-error")],
-)
-async def test_resume_without_replayable_stream_ends_with_no_events(
-    event_store_factory: Callable[[], EventStore],
-) -> None:
-    app_builder = build_replay_app_builder(event_store_factory(), asyncio.Event())
+async def test_resume_with_unknown_event_id_ends_with_no_events() -> None:
+    app_builder = build_replay_app_builder(InMemoryEventStore(), asyncio.Event())
 
     async with TestClient(TestServer(app_builder.build())) as http:
         session_id = await initialize_session(http, "2025-11-25")
@@ -621,25 +615,49 @@ async def test_resume_without_replayable_stream_ends_with_no_events(
     )
 
 
+def replay_error(message: str) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": "server-error", "error": {"code": -32603, "message": message}}
+
+
+async def test_resume_returns_500_when_event_store_fails() -> None:
+    app_builder = build_replay_app_builder(FailingReplayEventStore(), asyncio.Event())
+
+    async with TestClient(TestServer(app_builder.build())) as http:
+        session_id = await initialize_session(http, "2025-11-25")
+        resumed = await http.get(PATH, headers=sse_headers(session_id, "unknown"))
+        body = await resumed.json()
+        streams_left = await wait_for_request_streams_closed(app_builder)
+
+    assert (resumed.status, body, streams_left) == (
+        HTTPStatus.INTERNAL_SERVER_ERROR,
+        replay_error("Error replaying events: event store unavailable"),
+        [],
+    )
+
+
 async def test_resume_returns_500_when_sse_response_cannot_start(monkeypatch: pytest.MonkeyPatch) -> None:
     def broken_sse_response(*args: Any, **kwargs: Any) -> Any:
         raise RuntimeError("cannot start stream")
 
-    app_builder = build_replay_app_builder(InMemoryEventStore(), asyncio.Event())
+    release = asyncio.Event()
+    app_builder = build_replay_app_builder(InMemoryEventStore(), release)
 
     async with TestClient(TestServer(app_builder.build())) as http:
         session_id = await initialize_session(http, "2025-11-25")
+        call, first_id, _ = await start_chatty_call(http, session_id)
+        call.close()
+        streams_after_drop = await wait_for_request_streams_closed(app_builder)
         monkeypatch.setattr("aiohttp_mcp.streamable_http.sse_response", broken_sse_response)
-        resumed = await http.get(PATH, headers=sse_headers(session_id, "unknown"))
+        resumed = await http.get(PATH, headers=sse_headers(session_id, first_id))
         body = await resumed.json()
+        streams_left = await wait_for_request_streams_closed(app_builder)
+        release.set()
 
-    assert (resumed.status, body) == (
+    assert (streams_after_drop, resumed.status, body, streams_left) == (
+        [],
         HTTPStatus.INTERNAL_SERVER_ERROR,
-        {
-            "jsonrpc": "2.0",
-            "id": "server-error",
-            "error": {"code": -32603, "message": "Error replaying events: cannot start stream"},
-        },
+        replay_error("Error replaying events: cannot start stream"),
+        [],
     )
 
 
