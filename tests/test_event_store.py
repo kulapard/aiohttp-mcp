@@ -129,3 +129,52 @@ class TestReplayEventsAfter:
         assert replayed[0].message.root.method == "second"
         assert isinstance(replayed[1].message.root, JSONRPCNotification)
         assert replayed[1].message.root.method == "third"
+
+
+class TestEventLimit:
+    async def test_evicts_oldest_events_across_streams(self) -> None:
+        store = InMemoryEventStore(max_events=3)
+        first = await store.store_event("s1", _make_notification(method="a"))
+        second = await store.store_event("s2", _make_notification(method="b"))
+        third = await store.store_event("s1", _make_notification(method="c"))
+        fourth = await store.store_event("s2", _make_notification(method="d"))
+
+        replayed, cb = _collector()
+        stream_of_first = await store.replay_events_after(first, cb)
+        stream_of_second = await store.replay_events_after(second, cb)
+
+        assert (stream_of_first, stream_of_second) == (None, "s2")
+        assert [event.event_id for event in replayed] == [fourth]
+        assert {key: [eid for eid, _ in events] for key, events in store._events_by_stream.items()} == {
+            "s1": [third],
+            "s2": [second, fourth],
+        }
+
+    async def test_drops_stream_whose_events_are_all_evicted(self) -> None:
+        store = InMemoryEventStore(max_events=1)
+        await store.store_event("s1", _make_notification())
+        latest = await store.store_event("s2", _make_notification())
+
+        assert (list(store._events_by_stream), list(store._event_id_to_stream)) == (["s2"], [latest])
+
+    @pytest.mark.parametrize("max_events", [0, -1])
+    def test_rejects_limit_below_one(self, max_events: int) -> None:
+        with pytest.raises(ValueError, match="max_events must be at least 1"):
+            InMemoryEventStore(max_events=max_events)
+
+    def test_default_limit(self) -> None:
+        assert InMemoryEventStore().max_events == 10_000
+
+    async def test_replay_tolerates_events_stored_during_replay(self) -> None:
+        store = InMemoryEventStore(max_events=3)
+        first = await store.store_event("s1", _make_notification(method="a"))
+        second = await store.store_event("s1", _make_notification(method="b"))
+        replayed: list[EventMessage] = []
+
+        async def store_while_replaying(event: EventMessage) -> None:
+            replayed.append(event)
+            await store.store_event("s1", _make_notification(method="late"))
+
+        await store.replay_events_after(first, store_while_replaying)
+
+        assert [event.event_id for event in replayed] == [second]
