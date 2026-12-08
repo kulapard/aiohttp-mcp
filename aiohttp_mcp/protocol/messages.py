@@ -59,7 +59,9 @@ class EventStore(abc.ABC):
     ) -> str | None:
         """Replay events after the given event ID.
 
-        Returns the stream ID that was being replayed, or None.
+        Returns the ID of the stream the event belongs to, even when no events follow it.
+        Returns None only for an unknown event ID: the server then answers 400 Bad Request.
+        An exception makes the server answer 500 Internal Server Error.
         """
         ...
 

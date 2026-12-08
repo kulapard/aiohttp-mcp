@@ -161,14 +161,13 @@ class MockEventStore(EventStore):
             if target_stream:
                 break
 
-        if target_stream and start_index < len(self.events[target_stream]):
-            # Replay events after the last event ID
-            for event_id, message in self.events[target_stream][start_index:]:
-                if message is not None:
-                    await callback(EventMessage(message, event_id))
-            return target_stream
+        if target_stream is None:
+            return None
 
-        return None
+        for event_id, message in self.events[target_stream][start_index:]:
+            if message is not None:
+                await callback(EventMessage(message, event_id))
+        return target_stream
 
 
 @pytest.fixture
