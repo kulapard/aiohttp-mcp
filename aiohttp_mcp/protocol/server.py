@@ -13,6 +13,7 @@ from .messages import ServerMessageMetadata, SessionMessage
 from .models import (
     DEFAULT_NEGOTIATED_VERSION,
     INTERNAL_ERROR,
+    INVALID_PARAMS,
     LATEST_PROTOCOL_VERSION,
     MCP_PROTOCOL_VERSION_HEADER,
     METHOD_NOT_FOUND,
@@ -193,6 +194,14 @@ class MCPServer:
                     metadata=response_metadata,
                 )
 
+            except _InvalidParamsError as e:
+                await send_error(
+                    request_id,
+                    INVALID_PARAMS,
+                    str(e),
+                    metadata=response_metadata,
+                )
+
             except _ResourceNotFoundError as e:
                 await send_error(
                     request_id,
@@ -272,7 +281,9 @@ class MCPServer:
             return {"resources": [dump_for_version(r, version) for r in resources]}
 
         elif method == "resources/read":
-            uri = params.get("uri", "")
+            uri = params.get("uri")
+            if not isinstance(uri, str):
+                raise _InvalidParamsError("Invalid params: uri must be a string")
             try:
                 contents = await self.registry.read_resource(uri)
             except ResourceNotFoundError as e:
@@ -331,6 +342,10 @@ class _MethodNotFoundError(Exception):
     """Internal error for unknown methods."""
 
     pass
+
+
+class _InvalidParamsError(Exception):
+    """Internal error for request params that do not match the method's schema."""
 
 
 class _ResourceNotFoundError(Exception):

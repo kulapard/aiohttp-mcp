@@ -13,6 +13,7 @@ from aiohttp_mcp.protocol.context import Context
 from aiohttp_mcp.protocol.messages import SessionMessage
 from aiohttp_mcp.protocol.models import (
     INTERNAL_ERROR,
+    INVALID_PARAMS,
     LATEST_PROTOCOL_VERSION,
     METHOD_NOT_FOUND,
     RESOURCE_NOT_FOUND,
@@ -266,6 +267,16 @@ class TestResources:
                 "message": "Unknown resource: missing://x",
                 "data": {"uri": "missing://x"},
             }
+        }
+
+    @pytest.mark.parametrize("params", [{}, {"uri": None}, {"uri": 1}, {"uri": ["test://resource"]}])
+    async def test_resources_read_without_string_uri_is_invalid_params(
+        self, server: MCPServer, params: dict[str, Any]
+    ) -> None:
+        result = await _run_request(server, JSONRPCRequest(id=1, method="resources/read", params=params))
+
+        assert result == {
+            "_error": {"code": INVALID_PARAMS, "message": "Invalid params: uri must be a string", "data": None}
         }
 
     @pytest.mark.parametrize(
