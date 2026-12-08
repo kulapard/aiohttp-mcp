@@ -4,7 +4,7 @@ from collections.abc import AsyncIterator
 from aiohttp import web
 
 from .core import AiohttpMCP
-from .streamable_http_manager import StreamableHTTPSessionManager
+from .streamable_http_manager import DEFAULT_SESSION_IDLE_TIMEOUT, StreamableHTTPSessionManager
 from .utils.discover import discover_modules
 
 __all__ = ["AppBuilder", "build_mcp_app", "setup_mcp_subapp"]
@@ -24,7 +24,7 @@ class AppBuilder:
         path: str = "/mcp",
         json_response: bool = False,
         stateless: bool = True,
-        session_idle_timeout: float | None = None,
+        session_idle_timeout: float | None = DEFAULT_SESSION_IDLE_TIMEOUT,
     ) -> None:
         self._mcp = mcp
         self._path = path
@@ -73,7 +73,7 @@ def build_mcp_app(
     is_subapp: bool = False,
     json_response: bool = False,
     stateless: bool = True,
-    session_idle_timeout: float | None = None,
+    session_idle_timeout: float | None = DEFAULT_SESSION_IDLE_TIMEOUT,
 ) -> web.Application:
     """Build the MCP server application."""
     return AppBuilder(
@@ -92,7 +92,7 @@ def setup_mcp_subapp(
     package_names: list[str] | None = None,
     json_response: bool = False,
     stateless: bool = True,
-    session_idle_timeout: float | None = None,
+    session_idle_timeout: float | None = DEFAULT_SESSION_IDLE_TIMEOUT,
 ) -> None:
     """Set up the MCP server sub-application with the given prefix."""
     discover_modules(package_names)

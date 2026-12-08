@@ -55,7 +55,7 @@ The library uses **Streamable HTTP** transport (MCP spec 2025-11-25):
 
 **Stateless vs Stateful:**
 - **Stateless (default):** Each request creates a fresh transport. Safe for load-balanced and multi-instance deployments. Tool notifications (`ctx.info()`) work inline via SSE POST responses. No server-initiated push or event replay: a standalone SSE `GET` returns 405. `event_store` is ignored. The response shape follows the `MCP-Protocol-Version` header of each request.
-- **Stateful (`stateless=False`):** Sessions persist in memory on a single process until `DELETE`, shutdown, or `session_idle_timeout` seconds with no request in flight (off by default; an open `GET` stream counts as a request in flight). Enables server-initiated notifications via GET SSE stream and event replay/resumability via `event_store`. **Not suitable for multi-instance deployments** — session state and event store are in-process only. Requires sticky sessions behind a load balancer.
+- **Stateful (`stateless=False`):** Sessions persist in memory on a single process until `DELETE`, shutdown, or `session_idle_timeout` seconds with no request in flight (default 1800 s, `None` disables; an open `GET` stream counts as a request in flight). Enables server-initiated notifications via GET SSE stream and event replay/resumability via `event_store`. **Not suitable for multi-instance deployments** — session state and event store are in-process only. Requires sticky sessions behind a load balancer.
 
 **Event Store and Resumability:**
 
