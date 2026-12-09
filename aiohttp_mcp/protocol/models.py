@@ -40,6 +40,10 @@ PROTOCOL_VERSION_META_KEY: str = "io.modelcontextprotocol/protocolVersion"
 CLIENT_CAPABILITIES_META_KEY: str = "io.modelcontextprotocol/clientCapabilities"
 # 2026-07-28 server identity in each result's _meta
 SERVER_INFO_META_KEY: str = "io.modelcontextprotocol/serverInfo"
+# 2026-07-28 methods whose results carry the ttlMs and cacheScope caching hints
+CACHEABLE_METHODS: frozenset[str] = frozenset(
+    {"server/discover", "tools/list", "prompts/list", "resources/list", "resources/templates/list", "resources/read"}
+)
 # Assumed when a request carries no MCP-Protocol-Version header and no handshake preceded it
 DEFAULT_NEGOTIATED_VERSION: str = "2025-03-26"
 MCP_PROTOCOL_VERSION_HEADER: str = "mcp-protocol-version"
@@ -354,4 +358,18 @@ class InitializeResult(BaseModel):
     protocolVersion: str
     capabilities: ServerCapabilities
     serverInfo: Implementation
+    instructions: str | None = None
+
+
+class DiscoverResult(BaseModel):
+    """Result of ``server/discover`` (2026-07-28).
+
+    The server adds ``resultType``, ``ttlMs``, ``cacheScope`` and the
+    ``serverInfo`` ``_meta`` entry as it does to every cacheable 2026-07-28 result.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    supportedVersions: list[str]
+    capabilities: ServerCapabilities
     instructions: str | None = None

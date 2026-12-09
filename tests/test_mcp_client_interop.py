@@ -14,7 +14,16 @@ import pytest
 from aiohttp import ClientResponse, web
 from aiohttp.test_utils import TestClient, TestServer
 from mcp import Client, MCPError
-from mcp.types import LoggingMessageNotificationParams, TextContent, TextResourceContents
+from mcp.types import (
+    DiscoverResult,
+    LoggingMessageNotificationParams,
+    PromptsCapability,
+    ResourcesCapability,
+    ServerCapabilities,
+    TextContent,
+    TextResourceContents,
+    ToolsCapability,
+)
 from pydantic import BaseModel, Field
 
 from aiohttp_mcp import AiohttpMCP, AppBuilder, InMemoryEventStore, build_mcp_app, get_current_context, setup_mcp_subapp
@@ -128,9 +137,23 @@ async def run_server(app_builder: AppBuilder) -> AsyncIterator[str]:
         yield str(server.make_url(PATH))
 
 
-@pytest.mark.parametrize(("stateless", "json_response"), SERVER_MODES)
-@pytest.mark.parametrize("mode", ["auto", "legacy"])
-async def test_official_client_full_session(stateless: bool, json_response: bool, mode: str) -> None:
+@pytest.mark.parametrize(
+    ("mode", "stateless", "json_response", "expected_version"),
+    [
+        pytest.param("auto", True, False, "2026-07-28", id="auto-stateless-sse"),
+        pytest.param("auto", True, True, "2026-07-28", id="auto-stateless-json"),
+        # A sessionless 2026-07-28 request gets 400 in stateful mode (#99), so auto falls back to initialize
+        pytest.param("auto", False, False, "2025-11-25", id="auto-stateful-sse"),
+        pytest.param("auto", False, True, "2025-11-25", id="auto-stateful-json"),
+        pytest.param("legacy", True, False, "2025-11-25", id="legacy-stateless-sse"),
+        pytest.param("legacy", True, True, "2025-11-25", id="legacy-stateless-json"),
+        pytest.param("legacy", False, False, "2025-11-25", id="legacy-stateful-sse"),
+        pytest.param("legacy", False, True, "2025-11-25", id="legacy-stateful-json"),
+    ],
+)
+async def test_official_client_full_session(
+    mode: str, stateless: bool, json_response: bool, expected_version: str
+) -> None:
     app_builder = build_app_builder(stateless=stateless, json_response=json_response)
 
     async with run_server(app_builder) as url:
@@ -144,7 +167,7 @@ async def test_official_client_full_session(stateless: bool, json_response: bool
             prompts = await client.list_prompts()
             prompt = await client.get_prompt("greet", {"name": "Ann"})
 
-            assert client.protocol_version == "2025-11-25"
+            assert client.protocol_version == expected_version
             assert [(t.name, t.title, t.output_schema) for t in tools.tools[:3]] == [
                 ("add", None, None),
                 ("get_user", "Get user", USER_SCHEMA),
@@ -167,6 +190,26 @@ async def test_official_client_full_session(stateless: bool, json_response: bool
             assert [t.uri_template for t in templates.resource_templates] == ["config://{service}"]
             assert [p.name for p in prompts.prompts] == ["greet"]
             assert [m.content for m in prompt.messages] == [TextContent(type="text", text="Greet Ann")]
+
+
+async def test_official_client_adopts_the_discover_result() -> None:
+    mcp = AiohttpMCP(name="discover-server", instructions="Use the tools")
+    app_builder = AppBuilder(mcp=mcp, path=PATH, stateless=True)
+
+    async with run_server(app_builder) as url:
+        async with Client(url) as client:
+            discover_result = client.session.discover_result
+
+    assert discover_result == DiscoverResult(
+        supported_versions=["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"],
+        capabilities=ServerCapabilities(
+            prompts=PromptsCapability(), resources=ResourcesCapability(), tools=ToolsCapability()
+        ),
+        instructions="Use the tools",
+        ttl_ms=0,
+        cache_scope="private",
+        _meta={"io.modelcontextprotocol/serverInfo": {"name": "discover-server", "version": "1.0.0"}},
+    )
 
 
 @pytest.mark.parametrize("stateless", [True, False])
@@ -311,8 +354,14 @@ async def test_structured_content_and_text_come_from_one_serialisation(tool: str
     assert (result.is_error, result.structured_content, [json.loads(t) for t in text]) == (False, expected, [expected])
 
 
-@pytest.mark.parametrize("stateless", [True, False])
-async def test_unknown_resource_is_resource_not_found(stateless: bool) -> None:
+@pytest.mark.parametrize(
+    ("stateless", "code"),
+    [
+        pytest.param(True, -32602, id="stateless-2026-07-28"),
+        pytest.param(False, -32002, id="stateful-2025-11-25"),
+    ],
+)
+async def test_unknown_resource_error_code(stateless: bool, code: int) -> None:
     app_builder = build_app_builder(stateless=stateless, json_response=False)
 
     async with run_server(app_builder) as url:
@@ -320,7 +369,7 @@ async def test_unknown_resource_is_resource_not_found(stateless: bool) -> None:
             with pytest.raises(MCPError) as error:
                 await asyncio.wait_for(client.read_resource("missing://x"), 5)
 
-    assert (error.value.code, error.value.error.data) == (-32002, {"uri": "missing://x"})
+    assert (error.value.code, error.value.error.data) == (code, {"uri": "missing://x"})
 
 
 async def test_output_made_invalid_after_construction_is_a_tool_error() -> None:

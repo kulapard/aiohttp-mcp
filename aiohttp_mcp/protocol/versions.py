@@ -145,8 +145,9 @@ class Prompt_2025_06_18(BaseModel):
 # 2026-07-28 response models
 # Same shape as the full (2025-11-25) models, except that Tool has no
 # execution field in this revision.
-# The 2026-07-28 additions (resultType, ttlMs/cacheScope, ...) are handled
-# by later issues (#95, #96, #101); this registry entry is where they land.
+# Result-level 2026-07-28 fields (resultType, ttlMs/cacheScope, serverInfo)
+# are added by MCPServer._with_modern_fields; entity changes such as #101
+# land in these models.
 # ============================================================================
 
 

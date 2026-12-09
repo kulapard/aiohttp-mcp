@@ -11,6 +11,7 @@ from typing import Any
 from .context import Context, RequestContext, set_current_context
 from .messages import ServerMessageMetadata, SessionMessage
 from .models import (
+    CACHEABLE_METHODS,
     DEFAULT_NEGOTIATED_VERSION,
     HANDSHAKE_PROTOCOL_VERSIONS,
     INTERNAL_ERROR,
@@ -22,6 +23,7 @@ from .models import (
     RESOURCE_NOT_FOUND,
     SERVER_INFO_META_KEY,
     SUPPORTED_PROTOCOL_VERSIONS,
+    DiscoverResult,
     ErrorData,
     Implementation,
     InitializeResult,
@@ -153,7 +155,7 @@ class MCPServer:
                     await send_response(
                         JSONRPCResponse(
                             id=request_id,
-                            result=self._with_server_info({}, version),
+                            result=self._with_modern_fields({}, method, version),
                         ),
                         metadata=response_metadata,
                     )
@@ -182,7 +184,7 @@ class MCPServer:
                 try:
                     result = await self._dispatch(method, params, version)
                     await send_response(
-                        JSONRPCResponse(id=request_id, result=self._with_server_info(result, version)),
+                        JSONRPCResponse(id=request_id, result=self._with_modern_fields(result, method, version)),
                         metadata=response_metadata,
                     )
                 finally:
@@ -255,11 +257,13 @@ class MCPServer:
             return header_version
         return DEFAULT_NEGOTIATED_VERSION
 
-    def _with_server_info(self, result: dict[str, Any], version: str) -> dict[str, Any]:
-        """Add ``serverInfo`` to a 2026-07-28 result's ``_meta`` (SHOULD).
+    def _with_modern_fields(self, result: dict[str, Any], method: str, version: str) -> dict[str, Any]:
+        """Add the fields a 2026-07-28 result carries.
 
-        2025-xx results are left untouched so their exact shape is
-        preserved for existing clients and tests.
+        ``resultType`` is required on every result, ``ttlMs`` and
+        ``cacheScope`` on the results of ``CACHEABLE_METHODS``; ``serverInfo``
+        in ``_meta`` is a SHOULD. 2025-xx results are left untouched so their
+        exact shape is preserved for existing clients and tests.
         """
         if version not in MODERN_PROTOCOL_VERSIONS:
             return result
@@ -268,6 +272,12 @@ class MCPServer:
             meta = {}
             result["_meta"] = meta
         meta.setdefault(SERVER_INFO_META_KEY, self._server_info_dict(version))
+        result.setdefault("resultType", "complete")
+        if method in CACHEABLE_METHODS:
+            # Immediately stale and never shared across callers: no client serves an outdated or
+            # another user's result. Letting applications set them is issue #96
+            result.setdefault("ttlMs", 0)
+            result.setdefault("cacheScope", "private")
         return result
 
     def _handle_initialize(self, params: dict[str, Any]) -> tuple[dict[str, Any], str]:
@@ -304,8 +314,27 @@ class MCPServer:
 
         return result_dict, negotiated_version
 
+    def _handle_discover(self) -> dict[str, Any]:
+        """Handle a 2026-07-28 ``server/discover`` request."""
+        # No listChanged/subscribe: 2026-07-28 delivers those notifications only via subscriptions/listen (#98)
+        capabilities = ServerCapabilities(
+            prompts=PromptsCapability(),
+            resources=ResourcesCapability(),
+            tools=ToolsCapability(),
+        )
+        result = DiscoverResult(
+            supportedVersions=SUPPORTED_PROTOCOL_VERSIONS,
+            capabilities=capabilities,
+            instructions=self.instructions,
+        )
+        return result.model_dump(mode="json", exclude_none=True)
+
     async def _dispatch(self, method: str, params: dict[str, Any], version: str) -> dict[str, Any]:
         """Dispatch a JSON-RPC method to the appropriate handler."""
+        # server/discover exists only in 2026-07-28: a 2025-xx request gets method not found
+        if method == "server/discover" and version in MODERN_PROTOCOL_VERSIONS:
+            return self._handle_discover()
+
         if method == "tools/list":
             tools = await self.registry.list_tools()
             return {"tools": [dump_for_version(t, version) for t in tools]}

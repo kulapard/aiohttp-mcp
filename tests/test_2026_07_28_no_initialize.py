@@ -1,9 +1,10 @@
-"""MCP 2026-07-28 requests without the initialize handshake, over HTTP (issue #93).
+"""MCP 2026-07-28 requests without the initialize handshake, over HTTP (issues #93, #94).
 
 A 2026-07-28 request carries its protocol version and client capabilities in
 ``params["_meta"]``, and the version must equal the MCP-Protocol-Version
 header. A rejection is HTTP 400 in both response modes, and each result
-carries the server's ``serverInfo`` in its ``_meta``.
+carries ``resultType`` (issue #95) and the server's ``serverInfo`` in its
+``_meta``. ``server/discover`` replaces ``initialize`` for these clients.
 """
 
 import json
@@ -29,8 +30,8 @@ HEADER_MISMATCH_ERROR = {
 }
 
 
-def build_app(*, stateless: bool, json_response: bool) -> web.Application:
-    mcp = AiohttpMCP(name="test-server")
+def build_app(*, stateless: bool, json_response: bool, instructions: str | None = None) -> web.Application:
+    mcp = AiohttpMCP(name="test-server", instructions=instructions)
 
     @mcp.tool()
     async def echo(message: str) -> str:
@@ -41,6 +42,11 @@ def build_app(*, stateless: bool, json_response: bool) -> web.Application:
     async def served_version() -> str:
         """Report the protocol version this request is served at"""
         return str(get_current_context().protocol_version)
+
+    @mcp.resource("static://greeting")
+    async def greeting() -> str:
+        """A resource a client can read"""
+        return "hello"
 
     @mcp.resource("nested://resource")
     async def nested() -> str:
@@ -58,11 +64,16 @@ def build_app(*, stateless: bool, json_response: bool) -> web.Application:
     return build_mcp_app(mcp, path=PATH, stateless=stateless, json_response=json_response)
 
 
-def text_result(text: str, meta: dict[str, Any] | None = None) -> dict[str, Any]:
-    result: dict[str, Any] = {"content": [{"type": "text", "text": text}], "isError": False}
-    if meta is not None:
-        result["_meta"] = meta
-    return result
+def text_result(text: str) -> dict[str, Any]:
+    return {"content": [{"type": "text", "text": text}], "isError": False}
+
+
+def modern(result: dict[str, Any]) -> dict[str, Any]:
+    """The result as 2026-07-28 serves it: with resultType and serverInfo in _meta."""
+    return {**result, "resultType": "complete", "_meta": {**result.get("_meta", {}), **SERVER_INFO_META}}
+
+
+CACHE_HINTS = {"ttlMs": 0, "cacheScope": "private"}
 
 
 async def post(
@@ -93,26 +104,28 @@ async def post(
 @pytest.mark.parametrize(
     ("method", "params", "expected"),
     [
-        pytest.param("ping", {}, {"_meta": SERVER_INFO_META}, id="ping"),
+        pytest.param("ping", {}, modern({}), id="ping"),
         pytest.param(
             "tools/call",
             {"name": "echo", "arguments": {"message": "hi"}},
-            text_result("hi", SERVER_INFO_META),
+            modern(text_result("hi")),
             id="tools-call",
         ),
         pytest.param(
             "tools/call",
             {"name": "served_version", "arguments": {}},
-            text_result(MODERN, SERVER_INFO_META),
+            modern(text_result(MODERN)),
             id="served-version",
         ),
         pytest.param(
             "prompts/get",
             {"name": "tagged"},
-            {
-                "_meta": dict(SERVER_INFO_META, tag="x"),
-                "messages": [{"role": "user", "content": {"type": "text", "text": "hi"}}],
-            },
+            modern(
+                {
+                    "_meta": {"tag": "x"},
+                    "messages": [{"role": "user", "content": {"type": "text", "text": "hi"}}],
+                }
+            ),
             id="result-meta-kept",
         ),
     ],
@@ -187,12 +200,12 @@ async def test_per_request_version_does_not_change_the_session() -> None:
 
     async with TestClient(TestServer(build_app(stateless=False, json_response=True))) as http:
         session_id = await initialize_session(http, "2025-11-25")
-        modern = await post(http, "tools/call", {**call, **request_meta(MODERN)}, MODERN, session_id)
+        modern_call = await post(http, "tools/call", {**call, **request_meta(MODERN)}, MODERN, session_id)
         after_modern = await post(http, "tools/call", call, "2025-11-25", session_id)
         legacy_meta = await post(http, "tools/call", {**call, **request_meta("2025-03-26")}, "2025-03-26", session_id)
 
-    assert [modern, after_modern, legacy_meta] == [
-        (HTTPStatus.OK, {"jsonrpc": "2.0", "id": 7, "result": text_result(MODERN, SERVER_INFO_META)}),
+    assert [modern_call, after_modern, legacy_meta] == [
+        (HTTPStatus.OK, {"jsonrpc": "2.0", "id": 7, "result": modern(text_result(MODERN))}),
         (HTTPStatus.OK, {"jsonrpc": "2.0", "id": 7, "result": text_result("2025-11-25")}),
         (HTTPStatus.OK, {"jsonrpc": "2.0", "id": 7, "result": text_result("2025-11-25")}),
     ]
@@ -239,4 +252,73 @@ async def test_resource_reading_another_unknown_uri_is_internal_error(
     assert response == (
         HTTPStatus.OK,
         {"jsonrpc": "2.0", "id": 7, "error": {"code": -32603, "message": "Unknown resource: missing://inner"}},
+    )
+
+
+@pytest.mark.parametrize("json_response", [True, False])
+@pytest.mark.parametrize(
+    ("method", "params", "payload_key"),
+    [
+        pytest.param("tools/list", {}, "tools", id="tools-list"),
+        pytest.param("prompts/list", {}, "prompts", id="prompts-list"),
+        pytest.param("resources/list", {}, "resources", id="resources-list"),
+        pytest.param("resources/templates/list", {}, "resourceTemplates", id="resource-templates-list"),
+        pytest.param("resources/read", {"uri": "static://greeting"}, "contents", id="resources-read"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("protocol_version", "expected"),
+    [
+        pytest.param(MODERN, modern(CACHE_HINTS), id="2026-07-28"),
+        pytest.param("2025-11-25", {}, id="2025-11-25"),
+    ],
+)
+async def test_cacheable_result_carries_cache_hints_at_2026(
+    json_response: bool,
+    method: str,
+    params: dict[str, Any],
+    payload_key: str,
+    protocol_version: str,
+    expected: dict[str, Any],
+) -> None:
+    async with TestClient(TestServer(build_app(stateless=True, json_response=json_response))) as http:
+        status, body = await post(http, method, rpc_params(protocol_version, params), protocol_version)
+
+    result = body["result"]
+    result.pop(payload_key)
+    assert (status, result) == (HTTPStatus.OK, expected)
+
+
+@pytest.mark.parametrize("json_response", [True, False])
+@pytest.mark.parametrize(
+    ("instructions", "expected_instructions"),
+    [
+        pytest.param("Use the echo tool", {"instructions": "Use the echo tool"}, id="instructions"),
+        pytest.param(None, {}, id="no-instructions"),
+    ],
+)
+async def test_discover_returns_versions_capabilities_and_identity(
+    json_response: bool, instructions: str | None, expected_instructions: dict[str, Any]
+) -> None:
+    app = build_app(stateless=True, json_response=json_response, instructions=instructions)
+    async with TestClient(TestServer(app)) as http:
+        response = await post(http, "server/discover", request_meta(MODERN), MODERN)
+
+    expected = {
+        "supportedVersions": ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"],
+        "capabilities": {"prompts": {}, "resources": {}, "tools": {}},
+        **expected_instructions,
+        **CACHE_HINTS,
+    }
+    assert response == (HTTPStatus.OK, {"jsonrpc": "2.0", "id": 7, "result": modern(expected)})
+
+
+@pytest.mark.parametrize("protocol_version", [None, "2025-03-26", "2025-06-18", "2025-11-25"])
+async def test_discover_is_not_found_before_2026(protocol_version: str | None) -> None:
+    async with TestClient(TestServer(build_app(stateless=True, json_response=True))) as http:
+        response = await post(http, "server/discover", {}, protocol_version)
+
+    assert response == (
+        HTTPStatus.OK,
+        {"jsonrpc": "2.0", "id": 7, "error": {"code": -32601, "message": "Method not found: server/discover"}},
     )
