@@ -15,7 +15,7 @@ Implements the MCP protocol natively — no heavy SDK dependencies. Only 3 runti
 
 ## Features
 
-- Native MCP protocol implementation (supports specs 2025-11-25, 2025-06-18, 2025-03-26)
+- Native MCP protocol implementation (supports specs 2025-11-25, 2025-06-18, 2025-03-26, and requests without `initialize` from 2026-07-28 in stateless mode; the rest of 2026-07-28 is tracked in [#104](https://github.com/kulapard/aiohttp-mcp/issues/104))
 - Streamable HTTP transport with SSE streaming
 - Easy integration with aiohttp web applications
 - Tool, Resource, and Prompt support with decorator-based registration
@@ -174,6 +174,7 @@ async def my_tool(query: str, ctx: Context) -> str:
 - `ctx.request` — aiohttp `Request` (headers, cookies, client IP)
 - `ctx.app` — aiohttp `Application` for shared state (`ctx.app["db_pool"]`)
 - `ctx.request_id` — JSON-RPC request ID
+- `ctx.protocol_version` — MCP protocol version the request is served at
 - `await ctx.info(msg)` / `debug()` / `warning()` / `error()` — send log to client
 - `await ctx.report_progress(progress, total)` — report progress
 - `await ctx.read_resource(uri)` — read a registered resource

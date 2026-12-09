@@ -23,7 +23,7 @@ from aiohttp_mcp.protocol.models import (
 from aiohttp_mcp.protocol.server import MCPServer
 from aiohttp_mcp.protocol.versions import dump_for_version
 
-ALL_VERSIONS = ["2025-03-26", "2025-06-18", "2025-11-25"]
+ALL_VERSIONS = ["2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"]
 
 INPUT_SCHEMA = {"type": "object", "properties": {"x": {"type": "string"}}}
 OUTPUT_SCHEMA = {"type": "object", "properties": {"y": {"type": "number"}}}
@@ -293,6 +293,34 @@ class TestPassthroughModels:
 
 
 # ---------------------------------------------------------------------------
+# 2026-07-28 version tests (issue #93)
+# ---------------------------------------------------------------------------
+
+
+class Test20260728Versions:
+    def test_tool_drops_execution(self, full_tool: Tool) -> None:
+        expected = dump_for_version(full_tool, "2025-11-25")
+        del expected["execution"]
+        assert dump_for_version(full_tool, "2026-07-28") == expected
+
+    def test_implementation_matches_latest_shape(self, full_implementation: Implementation) -> None:
+        assert dump_for_version(full_implementation, "2026-07-28") == dump_for_version(
+            full_implementation, "2025-11-25"
+        )
+
+    def test_resource_matches_latest_shape(self, full_resource: Resource) -> None:
+        assert dump_for_version(full_resource, "2026-07-28") == dump_for_version(full_resource, "2025-11-25")
+
+    def test_resource_template_matches_latest_shape(self, full_resource_template: ResourceTemplate) -> None:
+        assert dump_for_version(full_resource_template, "2026-07-28") == dump_for_version(
+            full_resource_template, "2025-11-25"
+        )
+
+    def test_prompt_matches_latest_shape(self, full_prompt: Prompt) -> None:
+        assert dump_for_version(full_prompt, "2026-07-28") == dump_for_version(full_prompt, "2025-11-25")
+
+
+# ---------------------------------------------------------------------------
 # Initialize handshake version negotiation
 # ---------------------------------------------------------------------------
 
@@ -318,6 +346,12 @@ class TestInitializeVersionNegotiation:
         assert version == "2025-11-25"
         assert result["protocolVersion"] == "2025-11-25"
         assert result["serverInfo"] == {"name": "test", "version": "1.0.0"}
+
+    def test_client_requests_2026_07_28_gets_latest_handshake_version(self) -> None:
+        server = MCPServer(name="test")
+        result, version = server._handle_initialize({"protocolVersion": "2026-07-28"})
+        assert version == "2025-11-25"
+        assert result["protocolVersion"] == "2025-11-25"
 
     def test_client_requests_unsupported_version(self) -> None:
         server = MCPServer(name="test")

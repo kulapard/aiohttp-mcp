@@ -12,6 +12,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from enum import StrEnum
 from http import HTTPStatus
+from typing import Any
 
 from aiohttp import web
 from aiohttp_sse import sse_response
@@ -19,13 +20,18 @@ from pydantic import ValidationError
 
 from .protocol.messages import EventMessage, EventStore, ServerMessageMetadata, SessionMessage
 from .protocol.models import (
+    CLIENT_CAPABILITIES_META_KEY,
     DEFAULT_NEGOTIATED_VERSION,
+    HEADER_MISMATCH,
     INTERNAL_ERROR,
     INVALID_PARAMS,
     INVALID_REQUEST,
     MCP_PROTOCOL_VERSION_HEADER,
+    MODERN_PROTOCOL_VERSIONS,
     PARSE_ERROR,
+    PROTOCOL_VERSION_META_KEY,
     SUPPORTED_PROTOCOL_VERSIONS,
+    UNSUPPORTED_PROTOCOL_VERSION,
     ErrorData,
     JSONRPCError,
     JSONRPCMessage,
@@ -109,6 +115,7 @@ class StreamableHTTPServerTransport:
         error_code: int = INVALID_REQUEST,
         headers: dict[str, str] | None = None,
         request_id: RequestId = "server-error",
+        data: Any = None,
     ) -> web.Response:
         response_headers = {"Content-Type": CONTENT_TYPE_JSON}
         if headers:
@@ -119,7 +126,7 @@ class StreamableHTTPServerTransport:
         error_response = JSONRPCError(
             jsonrpc="2.0",
             id=request_id,
-            error=ErrorData(code=error_code, message=error_message),
+            error=ErrorData(code=error_code, message=error_message, data=data),
         )
         return web.Response(
             body=error_response.model_dump_json(by_alias=True, exclude_none=True),
@@ -243,6 +250,11 @@ class StreamableHTTPServerTransport:
                 error_response = await self._validate_request_headers(request, rpc_id)
             if error_response is not None:
                 return error_response
+
+            if isinstance(message.root, JSONRPCRequest):
+                error_response = self._validate_request_meta(request, message.root)
+                if error_response is not None:
+                    return error_response
 
             # For notifications and responses only, return 202 Accepted
             if not isinstance(message.root, JSONRPCRequest):
@@ -489,7 +501,41 @@ class StreamableHTTPServerTransport:
                 f"Bad Request: Unsupported protocol version: {protocol_version}. "
                 + f"Supported versions: {supported_versions}",
                 HTTPStatus.BAD_REQUEST,
+                UNSUPPORTED_PROTOCOL_VERSION,
                 request_id="server-error" if request_id is None else request_id,
+                data={"supported": SUPPORTED_PROTOCOL_VERSIONS, "requested": protocol_version},
+            )
+        return None
+
+    def _validate_request_meta(self, request: web.Request, rpc_request: JSONRPCRequest) -> web.Response | None:
+        """Check the params["_meta"] fields that every 2026-07-28 request must carry.
+
+        A request is a 2026-07-28 one when its header names that revision or
+        its params["_meta"] carries a protocol version. A rejection must have
+        status 400, so the check runs here, before the response is started.
+        """
+        header_version = request.headers.get(MCP_PROTOCOL_VERSION_HEADER)
+        meta = (rpc_request.params or {}).get("_meta")
+        if not isinstance(meta, dict):
+            meta = {}
+        meta_version = meta.get(PROTOCOL_VERSION_META_KEY)
+        if header_version not in MODERN_PROTOCOL_VERSIONS and meta_version is None:
+            return None
+
+        missing = [key for key in (PROTOCOL_VERSION_META_KEY, CLIENT_CAPABILITIES_META_KEY) if key not in meta]
+        if missing:
+            return self._create_error_response(
+                f"Invalid params: params._meta is missing {', '.join(missing)}",
+                HTTPStatus.BAD_REQUEST,
+                INVALID_PARAMS,
+                request_id=rpc_request.id,
+            )
+        if header_version != meta_version:
+            return self._create_error_response(
+                "Bad Request: MCP-Protocol-Version header does not match the params._meta protocol version",
+                HTTPStatus.BAD_REQUEST,
+                HEADER_MISMATCH,
+                request_id=rpc_request.id,
             )
         return None
 

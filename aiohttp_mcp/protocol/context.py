@@ -24,6 +24,9 @@ class RequestContext:
 
     request_id: str | int | None = None
     request: Request | None = None
+    # The version this request is served at: per request for 2026-07-28,
+    # else the session's negotiated version or the MCP-Protocol-Version header.
+    protocol_version: str | None = None
 
 
 class Context:
@@ -58,6 +61,11 @@ class Context:
     def request_id(self) -> str | int | None:
         """The JSON-RPC request ID for the current call."""
         return self._request_context.request_id
+
+    @property
+    def protocol_version(self) -> str | None:
+        """The protocol version the current request is served at; None outside a server request."""
+        return self._request_context.protocol_version
 
     @property
     def app(self) -> Any:
