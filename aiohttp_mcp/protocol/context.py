@@ -24,12 +24,9 @@ class RequestContext:
 
     request_id: str | int | None = None
     request: Request | None = None
-    # 2026-07-28 per-request context, carried in params["_meta"].
-    # None for handshake-era (2025-xx) requests, which negotiate the
-    # version once in initialize instead.
+    # The version this request is served at: per request for 2026-07-28,
+    # else the session's negotiated version or the MCP-Protocol-Version header.
     protocol_version: str | None = None
-    client_capabilities: dict[str, Any] | None = None
-    client_info: dict[str, Any] | None = None
 
 
 class Context:
@@ -67,18 +64,8 @@ class Context:
 
     @property
     def protocol_version(self) -> str | None:
-        """The protocol version for the current request, if known."""
+        """The protocol version the current request is served at; None outside a server request."""
         return self._request_context.protocol_version
-
-    @property
-    def client_capabilities(self) -> dict[str, Any] | None:
-        """The 2026-07-28 client capabilities for the current request, if sent."""
-        return self._request_context.client_capabilities
-
-    @property
-    def client_info(self) -> dict[str, Any] | None:
-        """The 2026-07-28 client info for the current request, if sent."""
-        return self._request_context.client_info
 
     @property
     def app(self) -> Any:

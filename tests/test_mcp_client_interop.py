@@ -23,7 +23,8 @@ from aiohttp_mcp.protocol.models import MCP_PROTOCOL_VERSION_HEADER, JSONRPCMess
 from aiohttp_mcp.streamable_http import GET_STREAM_KEY, StreamableHTTPServerTransport
 from aiohttp_mcp.streamable_http_manager import DEFAULT_SESSION_IDLE_TIMEOUT, StreamableHTTPSessionManager
 
-PATH = "/mcp"
+from .utils import PATH, initialize_session, rpc_headers, rpc_params
+
 USER_SCHEMA = {
     "properties": {"name": {"title": "Name", "type": "string"}, "age": {"title": "Age", "type": "integer"}},
     "required": ["name", "age"],
@@ -198,13 +199,6 @@ async def test_official_client_leaves_no_server_tasks_or_sessions(stateless: boo
         assert await wait_until_idle(app_builder)
 
 
-def rpc_headers(protocol_version: str | None) -> dict[str, str]:
-    headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
-    if protocol_version is not None:
-        headers[MCP_PROTOCOL_VERSION_HEADER] = protocol_version
-    return headers
-
-
 @pytest.mark.parametrize(
     ("protocol_version", "expected_tool"),
     [
@@ -231,7 +225,9 @@ async def test_stateless_response_shape_follows_protocol_version_header(
 
     async with TestClient(TestServer(app_builder.build())) as http:
         list_response = await http.post(
-            PATH, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, headers=rpc_headers(protocol_version)
+            PATH,
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": rpc_params(protocol_version, {})},
+            headers=rpc_headers(protocol_version),
         )
         call_response = await http.post(
             PATH,
@@ -239,7 +235,7 @@ async def test_stateless_response_shape_follows_protocol_version_header(
                 "jsonrpc": "2.0",
                 "id": 2,
                 "method": "tools/call",
-                "params": {"name": "get_user", "arguments": {"name": "Ann"}},
+                "params": rpc_params(protocol_version, {"name": "get_user", "arguments": {"name": "Ann"}}),
             },
             headers=rpc_headers(protocol_version),
         )
@@ -271,11 +267,15 @@ async def test_unsupported_protocol_version_header_is_rejected(stateless: bool, 
             "jsonrpc": "2.0",
             "id": 42,
             "error": {
-                "code": -32600,
+                "code": -32022,
                 "message": (
                     "Bad Request: Unsupported protocol version: 2099-01-01. "
                     "Supported versions: 2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26"
                 ),
+                "data": {
+                    "supported": ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"],
+                    "requested": "2099-01-01",
+                },
             },
         },
     )
@@ -350,24 +350,6 @@ async def test_stateless_standalone_get_is_not_allowed() -> None:
         idle = await wait_until_idle(app_builder)
 
     assert (response.status, idle) == (HTTPStatus.METHOD_NOT_ALLOWED, True)
-
-
-async def initialize_session(http: TestClient[Any, Any], protocol_version: str) -> str:
-    response = await http.post(
-        PATH,
-        json={
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": protocol_version,
-                "capabilities": {},
-                "clientInfo": {"name": "test", "version": "1"},
-            },
-        },
-        headers=rpc_headers(None),
-    )
-    return response.headers["mcp-session-id"]
 
 
 async def test_header_cannot_change_version_of_established_session() -> None:

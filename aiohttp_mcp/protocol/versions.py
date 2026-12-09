@@ -20,7 +20,6 @@ from .models import (
     ResourceTemplate,
     Tool,
     ToolAnnotations,
-    ToolExecution,
 )
 
 # ============================================================================
@@ -144,8 +143,8 @@ class Prompt_2025_06_18(BaseModel):
 
 # ============================================================================
 # 2026-07-28 response models
-# Same shape as the full (2025-11-25) models: this revision adds no
-# field removals to Tool/Implementation/Resource/ResourceTemplate/Prompt.
+# Same shape as the full (2025-11-25) models, except that Tool has no
+# execution field in this revision.
 # The 2026-07-28 additions (resultType, ttlMs/cacheScope, ...) are handled
 # by later issues (#95, #96, #101); this registry entry is where they land.
 # ============================================================================
@@ -162,7 +161,6 @@ class Tool_2026_07_28(BaseModel):
     icons: list[Icon] | None = None
     annotations: ToolAnnotations | None = None
     meta: dict[str, Any] | None = Field(default=None, alias="_meta")
-    execution: ToolExecution | None = None
 
 
 class Implementation_2026_07_28(BaseModel):

@@ -1,237 +1,193 @@
-"""Tests for MCP 2026-07-28 requests without the initialize handshake.
+"""MCP 2026-07-28 requests without the initialize handshake, over HTTP (issue #93).
 
-Issue #93: a client pinned to 2026-07-28 carries its protocol version,
-client capabilities and client info per request in ``params["_meta"]``,
-and the server answers with its ``serverInfo`` in each result's ``_meta``.
-A version mismatch on this path is ``UnsupportedProtocolVersionError``
-(-32022). The 2025-xx handshake is unchanged.
+A 2026-07-28 request carries its protocol version and client capabilities in
+``params["_meta"]``, and the version must equal the MCP-Protocol-Version
+header. A rejection is HTTP 400 in both response modes, and each result
+carries the server's ``serverInfo`` in its ``_meta``.
 """
 
-import asyncio
-from types import SimpleNamespace
+import json
+from http import HTTPStatus
 from typing import Any
 
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
 
-from aiohttp_mcp.protocol.context import Context
-from aiohttp_mcp.protocol.messages import ServerMessageMetadata, SessionMessage
-from aiohttp_mcp.protocol.models import (
-    UNSUPPORTED_PROTOCOL_VERSION,
-    Implementation,
-    JSONRPCError,
-    JSONRPCMessage,
-    JSONRPCRequest,
-    JSONRPCResponse,
-    Tool,
-)
-from aiohttp_mcp.protocol.registry import Registry
-from aiohttp_mcp.protocol.server import MCPServer, _UnsupportedProtocolVersionError
-from aiohttp_mcp.protocol.streams import create_memory_stream
-from aiohttp_mcp.protocol.versions import dump_for_version
+from aiohttp_mcp import AiohttpMCP, build_mcp_app, get_current_context
+from aiohttp_mcp.protocol.models import GetPromptResult, PromptMessage, TextContent
 
-SERVER_INFO = {"name": "test-server", "version": "1.0.0"}
+from .utils import PATH, initialize_session, request_meta, rpc_headers
+
+MODERN = "2026-07-28"
+PROTOCOL_VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
+CLIENT_CAPABILITIES_KEY = "io.modelcontextprotocol/clientCapabilities"
+SERVER_INFO_META: dict[str, Any] = {"io.modelcontextprotocol/serverInfo": {"name": "test-server", "version": "1.0.0"}}
+HEADER_MISMATCH_ERROR = {
+    "code": -32020,
+    "message": "Bad Request: MCP-Protocol-Version header does not match the params._meta protocol version",
+}
 
 
-def _meta_2026() -> dict[str, Any]:
-    return {
-        "_meta": {
-            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-            "io.modelcontextprotocol/clientCapabilities": {},
-            "io.modelcontextprotocol/clientInfo": {"name": "test-client", "version": "1.0"},
-        }
-    }
+def build_app(*, stateless: bool, json_response: bool) -> web.Application:
+    mcp = AiohttpMCP(name="test-server")
+
+    @mcp.tool()
+    async def echo(message: str) -> str:
+        """Echo a message"""
+        return message
+
+    @mcp.tool()
+    async def served_version() -> str:
+        """Report the protocol version this request is served at"""
+        return str(get_current_context().protocol_version)
+
+    @mcp.prompt()
+    async def tagged() -> GetPromptResult:
+        """A prompt whose result carries its own _meta"""
+        return GetPromptResult(
+            messages=[PromptMessage(role="user", content=TextContent(type="text", text="hi"))],
+            _meta={"tag": "x"},
+        )
+
+    return build_mcp_app(mcp, path=PATH, stateless=stateless, json_response=json_response)
 
 
-async def _run_request(server: MCPServer, request: JSONRPCRequest, http_request: Any = None) -> dict[str, Any]:
-    """Send one request through a fresh server run and return its result/error."""
-    read_writer, read_reader = create_memory_stream(0)  # type: ignore[var-annotated]
-    write_writer, write_reader = create_memory_stream(0)  # type: ignore[var-annotated]
-
-    metadata = ServerMessageMetadata(request=http_request) if http_request is not None else None
-    await read_writer.send(SessionMessage(message=JSONRPCMessage(root=request), metadata=metadata))
-    await read_writer.aclose()
-
-    server_task = asyncio.create_task(server.run(read_reader, write_writer))
-    result: dict[str, Any] = {}
-    try:
-        async with asyncio.timeout(5.0):
-            async for session_msg in write_reader:
-                root = session_msg.message.root
-                if isinstance(root, JSONRPCResponse):
-                    result = root.result
-                    break
-                if isinstance(root, JSONRPCError):
-                    result = {"_error": root.error.model_dump()}
-                    break
-    finally:
-        server_task.cancel()
-        try:
-            await server_task
-        except asyncio.CancelledError:
-            pass
+def text_result(text: str, meta: dict[str, Any] | None = None) -> dict[str, Any]:
+    result: dict[str, Any] = {"content": [{"type": "text", "text": text}], "isError": False}
+    if meta is not None:
+        result["_meta"] = meta
     return result
 
 
-async def _run_requests(server: MCPServer, requests: list[JSONRPCRequest]) -> list[dict[str, Any]]:
-    """Send several requests over one server run, in order, and return each result."""
-    read_writer, read_reader = create_memory_stream(0)  # type: ignore[var-annotated]
-    write_writer, write_reader = create_memory_stream(0)  # type: ignore[var-annotated]
-
-    for request in requests:
-        await read_writer.send(SessionMessage(message=JSONRPCMessage(root=request)))
-    await read_writer.aclose()
-
-    server_task = asyncio.create_task(server.run(read_reader, write_writer))
-    results: list[dict[str, Any]] = []
-    try:
-        async with asyncio.timeout(5.0):
-            async for session_msg in write_reader:
-                root = session_msg.message.root
-                if isinstance(root, JSONRPCResponse):
-                    results.append(root.result)
-                elif isinstance(root, JSONRPCError):
-                    results.append({"_error": root.error.model_dump()})
-                if len(results) == len(requests):
-                    break
-    finally:
-        server_task.cancel()
-        try:
-            await server_task
-        except asyncio.CancelledError:
-            pass
-    return results
+async def post(
+    http: TestClient[Any, Any],
+    method: str,
+    params: dict[str, Any],
+    protocol_version: str | None,
+    session_id: str | None = None,
+) -> tuple[int, dict[str, Any]]:
+    response = await http.post(
+        PATH,
+        json={"jsonrpc": "2.0", "id": 7, "method": method, "params": params},
+        headers=rpc_headers(protocol_version, session_id),
+    )
+    if response.content_type == "text/event-stream":
+        data = [
+            line.removeprefix("data:").strip()
+            for line in (await response.text()).splitlines()
+            if line.startswith("data:")
+        ]
+        body: dict[str, Any] = json.loads(data[-1])
+    else:
+        body = await response.json()
+    return response.status, body
 
 
-@pytest.fixture
-def server() -> MCPServer:
-    reg = Registry()
+@pytest.mark.parametrize("json_response", [True, False])
+@pytest.mark.parametrize(
+    ("method", "params", "expected"),
+    [
+        pytest.param("ping", {}, {"_meta": SERVER_INFO_META}, id="ping"),
+        pytest.param(
+            "tools/call",
+            {"name": "echo", "arguments": {"message": "hi"}},
+            text_result("hi", SERVER_INFO_META),
+            id="tools-call",
+        ),
+        pytest.param(
+            "tools/call",
+            {"name": "served_version", "arguments": {}},
+            text_result(MODERN, SERVER_INFO_META),
+            id="served-version",
+        ),
+        pytest.param(
+            "prompts/get",
+            {"name": "tagged"},
+            {
+                "_meta": dict(SERVER_INFO_META, tag="x"),
+                "messages": [{"role": "user", "content": {"type": "text", "text": "hi"}}],
+            },
+            id="result-meta-kept",
+        ),
+    ],
+)
+async def test_request_without_initialize_is_served(
+    json_response: bool, method: str, params: dict[str, Any], expected: dict[str, Any]
+) -> None:
+    async with TestClient(TestServer(build_app(stateless=True, json_response=json_response))) as http:
+        response = await post(http, method, {**params, **request_meta(MODERN)}, MODERN)
 
-    def echo_tool(message: str) -> str:
-        """Echo a message back."""
-        return f"Echo: {message}"
-
-    async def version_tool(ctx: Context) -> str:
-        """A tool that reports the per-request version and client info."""
-        return f"version={ctx.protocol_version} client={ctx.client_info}"
-
-    reg.register_tool(echo_tool)
-    reg.register_tool(version_tool)
-    return MCPServer(name="test-server", version="1.0.0", registry=reg)
-
-
-class TestInitialize2026:
-    def test_initialize_with_2026_07_28(self) -> None:
-        server = MCPServer(name="test")
-        result, version = server._handle_initialize({"protocolVersion": "2026-07-28"})
-        assert version == "2026-07-28"
-        assert result["protocolVersion"] == "2026-07-28"
-        assert result["serverInfo"] == {"name": "test", "version": "1.0.0"}
-
-    def test_dump_for_version_2026_matches_latest_shape(self) -> None:
-        tool = Tool(
-            name="t",
-            title="T",
-            description="d",
-            inputSchema={"type": "object"},
-            outputSchema={"type": "object"},
-        )
-        assert dump_for_version(tool, "2026-07-28") == dump_for_version(tool, "2025-11-25")
-        impl = Implementation(name="s", title="S", version="1.0.0", websiteUrl="https://example.com")
-        assert dump_for_version(impl, "2026-07-28") == dump_for_version(impl, "2025-11-25")
-
-
-class TestNoInitialize2026:
-    async def test_tools_list_without_initialize(self, server: MCPServer) -> None:
-        result = await _run_request(
-            server,
-            JSONRPCRequest(id=1, method="tools/list", params=_meta_2026()),
-        )
-        assert {t["name"] for t in result["tools"]} == {"echo_tool", "version_tool"}
-        assert result["_meta"]["io.modelcontextprotocol/serverInfo"] == SERVER_INFO
-
-    async def test_tools_call_without_initialize(self, server: MCPServer) -> None:
-        result = await _run_request(
-            server,
-            JSONRPCRequest(
-                id=1,
-                method="tools/call",
-                params={"name": "echo_tool", "arguments": {"message": "hi"}, **_meta_2026()},
-            ),
-        )
-        assert result["isError"] is False
-        assert result["content"][0]["text"] == "Echo: hi"
-        assert result["_meta"]["io.modelcontextprotocol/serverInfo"] == SERVER_INFO
-
-    async def test_ping_without_initialize(self, server: MCPServer) -> None:
-        result = await _run_request(
-            server,
-            JSONRPCRequest(id=1, method="ping", params=_meta_2026()),
-        )
-        assert result["_meta"]["io.modelcontextprotocol/serverInfo"] == SERVER_INFO
-
-    async def test_client_context_from_meta(self, server: MCPServer) -> None:
-        result = await _run_request(
-            server,
-            JSONRPCRequest(
-                id=1,
-                method="tools/call",
-                params={"name": "version_tool", "arguments": {}, **_meta_2026()},
-            ),
-        )
-        assert result["content"][0]["text"] == ("version=2026-07-28 client={'name': 'test-client', 'version': '1.0'}")
+    assert response == (HTTPStatus.OK, {"jsonrpc": "2.0", "id": 7, "result": expected})
 
 
-class TestPerRequestVersionDoesNotLeak:
-    async def test_version_resolved_per_request(self, server: MCPServer) -> None:
-        results = await _run_requests(
-            server,
-            [
-                JSONRPCRequest(id=1, method="initialize", params={"protocolVersion": "2025-03-26"}),
-                JSONRPCRequest(
-                    id=2,
-                    method="tools/call",
-                    params={"name": "version_tool", "arguments": {}, **_meta_2026()},
+@pytest.mark.parametrize("json_response", [True, False])
+@pytest.mark.parametrize(
+    ("protocol_version", "params", "error"),
+    [
+        pytest.param(
+            MODERN,
+            {},
+            {
+                "code": -32602,
+                "message": f"Invalid params: params._meta is missing {PROTOCOL_VERSION_KEY}, {CLIENT_CAPABILITIES_KEY}",
+            },
+            id="no-meta",
+        ),
+        pytest.param(
+            MODERN,
+            {"_meta": {PROTOCOL_VERSION_KEY: MODERN}},
+            {"code": -32602, "message": f"Invalid params: params._meta is missing {CLIENT_CAPABILITIES_KEY}"},
+            id="no-client-capabilities",
+        ),
+        pytest.param(
+            "2025-11-25",
+            {"_meta": {PROTOCOL_VERSION_KEY: "2025-11-25"}},
+            {"code": -32602, "message": f"Invalid params: params._meta is missing {CLIENT_CAPABILITIES_KEY}"},
+            id="meta-2025-no-client-capabilities",
+        ),
+        pytest.param("2025-11-25", request_meta(MODERN), HEADER_MISMATCH_ERROR, id="header-2025"),
+        pytest.param(None, request_meta(MODERN), HEADER_MISMATCH_ERROR, id="no-header"),
+        pytest.param(MODERN, request_meta("2025-11-25"), HEADER_MISMATCH_ERROR, id="meta-2025"),
+        pytest.param(MODERN, request_meta(True), HEADER_MISMATCH_ERROR, id="non-string-version"),
+        pytest.param(
+            "2099-01-01",
+            request_meta("2099-01-01"),
+            {
+                "code": -32022,
+                "message": (
+                    "Bad Request: Unsupported protocol version: 2099-01-01. "
+                    "Supported versions: 2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26"
                 ),
-                JSONRPCRequest(id=3, method="tools/call", params={"name": "version_tool", "arguments": {}}),
-            ],
-        )
-        assert results[0]["protocolVersion"] == "2025-03-26"
-        # The 2026-07-28 request uses its _meta version, with serverInfo.
-        assert "version=2026-07-28" in results[1]["content"][0]["text"]
-        assert results[1]["_meta"]["io.modelcontextprotocol/serverInfo"] == SERVER_INFO
-        # The next request without _meta falls back to the negotiated 2025-03-26.
-        assert "version=2025-03-26" in results[2]["content"][0]["text"]
-        assert "_meta" not in results[2]
+                "data": {
+                    "supported": ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"],
+                    "requested": "2099-01-01",
+                },
+            },
+            id="unsupported-version",
+        ),
+    ],
+)
+async def test_invalid_request_is_rejected_with_400(
+    json_response: bool, protocol_version: str | None, params: dict[str, Any], error: dict[str, Any]
+) -> None:
+    async with TestClient(TestServer(build_app(stateless=True, json_response=json_response))) as http:
+        response = await post(http, "tools/list", params, protocol_version)
 
-    async def test_server_info_not_added_for_2025(self, server: MCPServer) -> None:
-        result = await _run_request(server, JSONRPCRequest(id=1, method="tools/list"))
-        assert "_meta" not in result
+    assert response == (HTTPStatus.BAD_REQUEST, {"jsonrpc": "2.0", "id": 7, "error": error})
 
 
-class TestUnsupportedVersion:
-    async def test_unsupported_meta_version_returns_32022(self, server: MCPServer) -> None:
-        result = await _run_request(
-            server,
-            JSONRPCRequest(
-                id=1,
-                method="tools/list",
-                params={"_meta": {"io.modelcontextprotocol/protocolVersion": "2099-01-01"}},
-            ),
-        )
-        assert result["_error"]["code"] == UNSUPPORTED_PROTOCOL_VERSION
-        assert result["_error"]["code"] == -32022
-        assert "2099-01-01" in result["_error"]["message"]
+async def test_per_request_version_does_not_change_the_session() -> None:
+    call = {"name": "served_version", "arguments": {}}
 
-    def test_resolve_rejects_header_meta_mismatch(self) -> None:
-        server = MCPServer(name="test")
-        with pytest.raises(_UnsupportedProtocolVersionError):
-            server._resolve_request_version(_meta_2026(), None, "2025-11-25")
+    async with TestClient(TestServer(build_app(stateless=False, json_response=True))) as http:
+        session_id = await initialize_session(http, "2025-11-25")
+        modern = await post(http, "tools/call", {**call, **request_meta(MODERN)}, MODERN, session_id)
+        after_modern = await post(http, "tools/call", call, "2025-11-25", session_id)
+        legacy_meta = await post(http, "tools/call", {**call, **request_meta("2025-03-26")}, "2025-03-26", session_id)
 
-    async def test_header_meta_mismatch_returns_32022(self, server: MCPServer) -> None:
-        http_request = SimpleNamespace(headers={"mcp-protocol-version": "2025-11-25"})
-        result = await _run_request(
-            server,
-            JSONRPCRequest(id=1, method="tools/list", params=_meta_2026()),
-            http_request=http_request,
-        )
-        assert result["_error"]["code"] == -32022
+    assert [modern, after_modern, legacy_meta] == [
+        (HTTPStatus.OK, {"jsonrpc": "2.0", "id": 7, "result": text_result(MODERN, SERVER_INFO_META)}),
+        (HTTPStatus.OK, {"jsonrpc": "2.0", "id": 7, "result": text_result("2025-11-25")}),
+        (HTTPStatus.OK, {"jsonrpc": "2.0", "id": 7, "result": text_result("2025-11-25")}),
+    ]
