@@ -207,7 +207,7 @@ class MCPServer:
             except _ResourceNotFoundError as e:
                 await send_error(
                     request_id,
-                    RESOURCE_NOT_FOUND,
+                    e.code,
                     str(e),
                     metadata=response_metadata,
                     data={"uri": e.uri},
@@ -347,7 +347,9 @@ class MCPServer:
             # A resource function that reads another unknown URI is a server error, not a missing resource
             if e.uri != uri:
                 raise
-            raise _ResourceNotFoundError(e.uri) from e
+            # 2026-07-28 retired -32002 for -32602 (SEP-2164); 2025-xx clients keep -32002
+            code = INVALID_PARAMS if version in MODERN_PROTOCOL_VERSIONS else RESOURCE_NOT_FOUND
+            raise _ResourceNotFoundError(e.uri, code) from e
         return {
             "contents": [dump_for_version(c, version) for c in contents],
         }
@@ -391,6 +393,7 @@ class _InvalidParamsError(Exception):
 class _ResourceNotFoundError(Exception):
     """Internal error for a resources/read URI that matches no resource."""
 
-    def __init__(self, uri: str) -> None:
+    def __init__(self, uri: str, code: int) -> None:
         super().__init__(f"Unknown resource: {uri}")
         self.uri = uri
+        self.code = code
