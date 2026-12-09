@@ -218,6 +218,10 @@ def rpc_headers(protocol_version: str | None) -> dict[str, str]:
             "2025-11-25",
             {"name": "get_user", "title": "Get user", "description": "Get a user", "outputSchema": USER_SCHEMA},
         ),
+        (
+            "2026-07-28",
+            {"name": "get_user", "title": "Get user", "description": "Get a user", "outputSchema": USER_SCHEMA},
+        ),
     ],
 )
 async def test_stateless_response_shape_follows_protocol_version_header(
@@ -256,7 +260,7 @@ async def test_unsupported_protocol_version_header_is_rejected(stateless: bool, 
         response = await http.post(
             PATH,
             json={"jsonrpc": "2.0", "id": 42, "method": method, "params": {"protocolVersion": "2025-11-25"}},
-            headers=rpc_headers("2026-07-28"),
+            headers=rpc_headers("2099-01-01"),
         )
         body = await response.json()
         idle = await wait_until_idle(app_builder)
@@ -269,8 +273,8 @@ async def test_unsupported_protocol_version_header_is_rejected(stateless: bool, 
             "error": {
                 "code": -32600,
                 "message": (
-                    "Bad Request: Unsupported protocol version: 2026-07-28. "
-                    "Supported versions: 2025-11-25, 2025-06-18, 2025-03-26"
+                    "Bad Request: Unsupported protocol version: 2099-01-01. "
+                    "Supported versions: 2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26"
                 ),
             },
         },
