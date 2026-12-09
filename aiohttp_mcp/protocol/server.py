@@ -11,14 +11,19 @@ from typing import Any
 from .context import Context, RequestContext, set_current_context
 from .messages import ServerMessageMetadata, SessionMessage
 from .models import (
+    CLIENT_CAPABILITIES_META_KEY,
+    CLIENT_INFO_META_KEY,
     DEFAULT_NEGOTIATED_VERSION,
     INTERNAL_ERROR,
     INVALID_PARAMS,
     LATEST_PROTOCOL_VERSION,
     MCP_PROTOCOL_VERSION_HEADER,
     METHOD_NOT_FOUND,
+    PROTOCOL_VERSION_META_KEY,
     RESOURCE_NOT_FOUND,
+    SERVER_INFO_META_KEY,
     SUPPORTED_PROTOCOL_VERSIONS,
+    UNSUPPORTED_PROTOCOL_VERSION,
     ErrorData,
     Implementation,
     InitializeResult,
@@ -143,9 +148,17 @@ class MCPServer:
                     )
                     return
 
+                header_version = http_request.headers.get(MCP_PROTOCOL_VERSION_HEADER) if http_request else None
+                version, meta_version, client_capabilities, client_info = self._resolve_request_version(
+                    params, negotiated_version, header_version
+                )
+
                 if method == "ping":
                     await send_response(
-                        JSONRPCResponse(id=request_id, result={}),
+                        JSONRPCResponse(
+                            id=request_id,
+                            result=self._with_server_info({}, version),
+                        ),
                         metadata=response_metadata,
                     )
                     return
@@ -163,6 +176,9 @@ class MCPServer:
                     RequestContext(
                         request_id=request_id,
                         request=http_request,
+                        protocol_version=meta_version or version,
+                        client_capabilities=client_capabilities,
+                        client_info=client_info,
                     ),
                     send_notification=_send_notification,
                     read_resource=self.registry.read_resource,
@@ -170,21 +186,21 @@ class MCPServer:
                 set_current_context(ctx)
 
                 try:
-                    header_version = http_request.headers.get(MCP_PROTOCOL_VERSION_HEADER) if http_request else None
-                    if negotiated_version is not None:
-                        version = negotiated_version
-                    elif header_version in SUPPORTED_PROTOCOL_VERSIONS:
-                        version = header_version
-                    else:
-                        version = DEFAULT_NEGOTIATED_VERSION
-
                     result = await self._dispatch(method, params, version)
                     await send_response(
-                        JSONRPCResponse(id=request_id, result=result),
+                        JSONRPCResponse(id=request_id, result=self._with_server_info(result, version)),
                         metadata=response_metadata,
                     )
                 finally:
                     set_current_context(None)
+
+            except _UnsupportedProtocolVersionError as e:
+                await send_error(
+                    request_id,
+                    UNSUPPORTED_PROTOCOL_VERSION,
+                    str(e),
+                    metadata=response_metadata,
+                )
 
             except _MethodNotFoundError as e:
                 await send_error(
@@ -232,6 +248,68 @@ class MCPServer:
                     continue
 
                 tg.create_task(handle_message(message))
+
+    def _server_info_dict(self, version: str) -> dict[str, Any]:
+        """Server identity, serialized for the given protocol version."""
+        return dump_for_version(Implementation(name=self.name, version=self.version), version)
+
+    def _resolve_request_version(
+        self,
+        params: dict[str, Any],
+        negotiated_version: str | None,
+        header_version: str | None,
+    ) -> tuple[str, str | None, dict[str, Any] | None, dict[str, Any] | None]:
+        """Resolve the protocol version for one request.
+
+        Returns (version, meta_version, client_capabilities, client_info).
+
+        2026-07-28 has no initialize handshake: the version is carried
+        per request in ``params["_meta"]`` and takes precedence over any
+        session-negotiated version, but it is not stored back into the
+        session, so a later request without ``_meta`` falls back to the
+        negotiated/header version. A ``_meta`` version that is not
+        supported, or that disagrees with the ``Mcp-Protocol-Version``
+        header, raises ``_UnsupportedProtocolVersionError`` (-32022).
+        """
+        meta = params.get("_meta")
+        meta_dict = meta if isinstance(meta, dict) else {}
+        meta_version = meta_dict.get(PROTOCOL_VERSION_META_KEY)
+        client_capabilities = meta_dict.get(CLIENT_CAPABILITIES_META_KEY)
+        client_info = meta_dict.get(CLIENT_INFO_META_KEY)
+        if not isinstance(client_capabilities, dict):
+            client_capabilities = None
+        if not isinstance(client_info, dict):
+            client_info = None
+
+        if meta_version is not None:
+            if not isinstance(meta_version, str) or meta_version not in SUPPORTED_PROTOCOL_VERSIONS:
+                raise _UnsupportedProtocolVersionError(meta_version)
+            if header_version is not None and header_version != meta_version:
+                raise _UnsupportedProtocolVersionError(meta_version)
+            return meta_version, meta_version, client_capabilities, client_info
+
+        if negotiated_version is not None:
+            version = negotiated_version
+        elif header_version in SUPPORTED_PROTOCOL_VERSIONS:
+            version = header_version
+        else:
+            version = DEFAULT_NEGOTIATED_VERSION
+        return version, None, client_capabilities, client_info
+
+    def _with_server_info(self, result: dict[str, Any], version: str) -> dict[str, Any]:
+        """Add ``serverInfo`` to a 2026-07-28 result's ``_meta`` (SHOULD).
+
+        2025-xx results are left untouched so their exact shape is
+        preserved for existing clients and tests.
+        """
+        if version != "2026-07-28":
+            return result
+        meta = result.get("_meta")
+        if not isinstance(meta, dict):
+            meta = {}
+            result["_meta"] = meta
+        meta.setdefault(SERVER_INFO_META_KEY, self._server_info_dict(version))
+        return result
 
     def _handle_initialize(self, params: dict[str, Any]) -> tuple[dict[str, Any], str]:
         """Handle the initialize request. Returns (result_dict, negotiated_version)."""
@@ -339,6 +417,17 @@ class MCPServer:
                 "content": [{"type": "text", "text": str(e)}],
                 "isError": True,
             }
+
+
+class _UnsupportedProtocolVersionError(Exception):
+    """A 2026-07-28 per-request version that is not supported, or that
+    disagrees with the Mcp-Protocol-Version header."""
+
+    def __init__(self, version: object) -> None:
+        super().__init__(
+            f"Unsupported protocol version: {version}. Supported versions: {', '.join(SUPPORTED_PROTOCOL_VERSIONS)}"
+        )
+        self.version = version
 
 
 class _MethodNotFoundError(Exception):
