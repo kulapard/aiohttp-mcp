@@ -23,7 +23,7 @@ from aiohttp_mcp.protocol.models import (
 from aiohttp_mcp.protocol.server import MCPServer
 from aiohttp_mcp.protocol.versions import dump_for_version
 
-ALL_VERSIONS = ["2025-03-26", "2025-06-18", "2025-11-25"]
+ALL_VERSIONS = ["2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"]
 
 INPUT_SCHEMA = {"type": "object", "properties": {"x": {"type": "string"}}}
 OUTPUT_SCHEMA = {"type": "object", "properties": {"y": {"type": "number"}}}
@@ -290,6 +290,27 @@ class TestPassthroughModels:
         content = TextContent(text="hello")
         for version in ALL_VERSIONS:
             assert dump_for_version(content, version) == {"type": "text", "text": "hello"}
+
+
+# ---------------------------------------------------------------------------
+# 2026-07-28 version tests (issue #93)
+# ---------------------------------------------------------------------------
+
+
+class Test20260728Versions:
+    def test_tool_matches_latest_shape(self, full_tool: Tool) -> None:
+        assert dump_for_version(full_tool, "2026-07-28") == dump_for_version(full_tool, "2025-11-25")
+
+    def test_implementation_matches_latest_shape(self, full_implementation: Implementation) -> None:
+        assert dump_for_version(full_implementation, "2026-07-28") == dump_for_version(
+            full_implementation, "2025-11-25"
+        )
+
+    def test_resource_matches_latest_shape(self, full_resource: Resource) -> None:
+        assert dump_for_version(full_resource, "2026-07-28") == dump_for_version(full_resource, "2025-11-25")
+
+    def test_prompt_matches_latest_shape(self, full_prompt: Prompt) -> None:
+        assert dump_for_version(full_prompt, "2026-07-28") == dump_for_version(full_prompt, "2025-11-25")
 
 
 # ---------------------------------------------------------------------------
