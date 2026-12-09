@@ -18,6 +18,7 @@ INVALID_REQUEST: int = -32600
 METHOD_NOT_FOUND: int = -32601
 INVALID_PARAMS: int = -32602
 INTERNAL_ERROR: int = -32603
+# 2025-xx only: 2026-07-28 answers an unknown resource with INVALID_PARAMS
 RESOURCE_NOT_FOUND: int = -32002
 # 2026-07-28 error codes; UnsupportedProtocolVersion was renumbered from -32004
 # (see https://modelcontextprotocol.io/specification/2026-07-28/changelog)

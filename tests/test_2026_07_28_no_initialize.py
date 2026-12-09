@@ -17,7 +17,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from aiohttp_mcp import AiohttpMCP, build_mcp_app, get_current_context
 from aiohttp_mcp.protocol.models import GetPromptResult, PromptMessage, TextContent
 
-from .utils import PATH, initialize_session, request_meta, rpc_headers
+from .utils import PATH, initialize_session, request_meta, rpc_headers, rpc_params
 
 MODERN = "2026-07-28"
 PROTOCOL_VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
@@ -191,3 +191,31 @@ async def test_per_request_version_does_not_change_the_session() -> None:
         (HTTPStatus.OK, {"jsonrpc": "2.0", "id": 7, "result": text_result("2025-11-25")}),
         (HTTPStatus.OK, {"jsonrpc": "2.0", "id": 7, "result": text_result("2025-11-25")}),
     ]
+
+
+@pytest.mark.parametrize("json_response", [True, False])
+@pytest.mark.parametrize(
+    ("protocol_version", "code"),
+    [
+        pytest.param(MODERN, -32602, id="2026-07-28"),
+        pytest.param("2025-11-25", -32002, id="2025-11-25"),
+        pytest.param("2025-06-18", -32002, id="2025-06-18"),
+        pytest.param("2025-03-26", -32002, id="2025-03-26"),
+    ],
+)
+async def test_unknown_resource_error_code_follows_the_version(
+    json_response: bool, protocol_version: str, code: int
+) -> None:
+    async with TestClient(TestServer(build_app(stateless=True, json_response=json_response))) as http:
+        response = await post(
+            http, "resources/read", rpc_params(protocol_version, {"uri": "missing://x"}), protocol_version
+        )
+
+    assert response == (
+        HTTPStatus.OK,
+        {
+            "jsonrpc": "2.0",
+            "id": 7,
+            "error": {"code": code, "message": "Unknown resource: missing://x", "data": {"uri": "missing://x"}},
+        },
+    )
