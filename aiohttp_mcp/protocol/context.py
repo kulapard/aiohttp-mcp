@@ -24,6 +24,12 @@ class RequestContext:
 
     request_id: str | int | None = None
     request: Request | None = None
+    # 2026-07-28 per-request context, carried in params["_meta"].
+    # None for handshake-era (2025-xx) requests, which negotiate the
+    # version once in initialize instead.
+    protocol_version: str | None = None
+    client_capabilities: dict[str, Any] | None = None
+    client_info: dict[str, Any] | None = None
 
 
 class Context:
@@ -58,6 +64,21 @@ class Context:
     def request_id(self) -> str | int | None:
         """The JSON-RPC request ID for the current call."""
         return self._request_context.request_id
+
+    @property
+    def protocol_version(self) -> str | None:
+        """The protocol version for the current request, if known."""
+        return self._request_context.protocol_version
+
+    @property
+    def client_capabilities(self) -> dict[str, Any] | None:
+        """The 2026-07-28 client capabilities for the current request, if sent."""
+        return self._request_context.client_capabilities
+
+    @property
+    def client_info(self) -> dict[str, Any] | None:
+        """The 2026-07-28 client info for the current request, if sent."""
+        return self._request_context.client_info
 
     @property
     def app(self) -> Any:

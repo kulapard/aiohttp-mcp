@@ -19,6 +19,9 @@ METHOD_NOT_FOUND: int = -32601
 INVALID_PARAMS: int = -32602
 INTERNAL_ERROR: int = -32603
 RESOURCE_NOT_FOUND: int = -32002
+# 2026-07-28: UnsupportedProtocolVersionError, renumbered from -32004
+# (see https://modelcontextprotocol.io/specification/2026-07-28/changelog)
+UNSUPPORTED_PROTOCOL_VERSION: int = -32022
 
 
 # ---------------------------------------------------------------------------
@@ -26,10 +29,17 @@ RESOURCE_NOT_FOUND: int = -32002
 # ---------------------------------------------------------------------------
 LATEST_PROTOCOL_VERSION: str = "2025-11-25"
 SUPPORTED_PROTOCOL_VERSIONS: list[str] = [
+    "2026-07-28",
     "2025-11-25",
     "2025-06-18",
     "2025-03-26",
 ]
+# 2026-07-28 request context, carried per request in params["_meta"].
+# There is no initialize handshake for this revision (issue #93).
+PROTOCOL_VERSION_META_KEY: str = "io.modelcontextprotocol/protocolVersion"
+CLIENT_CAPABILITIES_META_KEY: str = "io.modelcontextprotocol/clientCapabilities"
+CLIENT_INFO_META_KEY: str = "io.modelcontextprotocol/clientInfo"
+SERVER_INFO_META_KEY: str = "io.modelcontextprotocol/serverInfo"
 # Assumed when a request carries no MCP-Protocol-Version header and no handshake preceded it
 DEFAULT_NEGOTIATED_VERSION: str = "2025-03-26"
 MCP_PROTOCOL_VERSION_HEADER: str = "mcp-protocol-version"
