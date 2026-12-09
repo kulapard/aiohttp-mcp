@@ -42,6 +42,11 @@ def build_app(*, stateless: bool, json_response: bool) -> web.Application:
         """Report the protocol version this request is served at"""
         return str(get_current_context().protocol_version)
 
+    @mcp.resource("nested://resource")
+    async def nested() -> str:
+        """A resource that reads another, unknown resource"""
+        return str(await get_current_context().read_resource("missing://inner"))
+
     @mcp.prompt()
     async def tagged() -> GetPromptResult:
         """A prompt whose result carries its own _meta"""
@@ -218,4 +223,20 @@ async def test_unknown_resource_error_code_follows_the_version(
             "id": 7,
             "error": {"code": code, "message": "Unknown resource: missing://x", "data": {"uri": "missing://x"}},
         },
+    )
+
+
+@pytest.mark.parametrize("json_response", [True, False])
+@pytest.mark.parametrize("protocol_version", [MODERN, "2025-11-25"])
+async def test_resource_reading_another_unknown_uri_is_internal_error(
+    json_response: bool, protocol_version: str
+) -> None:
+    async with TestClient(TestServer(build_app(stateless=True, json_response=json_response))) as http:
+        response = await post(
+            http, "resources/read", rpc_params(protocol_version, {"uri": "nested://resource"}), protocol_version
+        )
+
+    assert response == (
+        HTTPStatus.OK,
+        {"jsonrpc": "2.0", "id": 7, "error": {"code": -32603, "message": "Unknown resource: missing://inner"}},
     )
