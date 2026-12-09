@@ -1,4 +1,54 @@
+from typing import Any
+
+from aiohttp.test_utils import TestClient
+
 from aiohttp_mcp import AiohttpMCP
+from aiohttp_mcp.protocol.models import (
+    CLIENT_CAPABILITIES_META_KEY,
+    MCP_PROTOCOL_VERSION_HEADER,
+    MODERN_PROTOCOL_VERSIONS,
+    PROTOCOL_VERSION_META_KEY,
+)
+
+PATH = "/mcp"
+
+
+def rpc_headers(protocol_version: str | None, session_id: str | None = None) -> dict[str, str]:
+    headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
+    if protocol_version is not None:
+        headers[MCP_PROTOCOL_VERSION_HEADER] = protocol_version
+    if session_id is not None:
+        headers["mcp-session-id"] = session_id
+    return headers
+
+
+def request_meta(protocol_version: Any) -> dict[str, Any]:
+    """The params["_meta"] fields every 2026-07-28 request carries."""
+    return {"_meta": {PROTOCOL_VERSION_META_KEY: protocol_version, CLIENT_CAPABILITIES_META_KEY: {}}}
+
+
+def rpc_params(protocol_version: str | None, params: dict[str, Any]) -> dict[str, Any]:
+    if protocol_version not in MODERN_PROTOCOL_VERSIONS:
+        return params
+    return {**params, **request_meta(protocol_version)}
+
+
+async def initialize_session(http: TestClient[Any, Any], protocol_version: str) -> str:
+    response = await http.post(
+        PATH,
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": protocol_version,
+                "capabilities": {},
+                "clientInfo": {"name": "test", "version": "1"},
+            },
+        },
+        headers=rpc_headers(None),
+    )
+    return response.headers["mcp-session-id"]
 
 
 def register_mcp_resources(mcp: AiohttpMCP) -> None:

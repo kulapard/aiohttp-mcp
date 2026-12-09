@@ -12,6 +12,7 @@ from pydantic import AnyUrl, BaseModel, ConfigDict, Field
 from .models import (
     LATEST_PROTOCOL_VERSION,
     Annotations,
+    Icon,
     Implementation,
     Prompt,
     PromptArgument,
@@ -141,6 +142,76 @@ class Prompt_2025_06_18(BaseModel):
 
 
 # ============================================================================
+# 2026-07-28 response models
+# Same shape as the full (2025-11-25) models, except that Tool has no
+# execution field in this revision.
+# The 2026-07-28 additions (resultType, ttlMs/cacheScope, ...) are handled
+# by later issues (#95, #96, #101); this registry entry is where they land.
+# ============================================================================
+
+
+class Tool_2026_07_28(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    name: str
+    title: str | None = None
+    description: str | None = None
+    inputSchema: dict[str, Any]
+    outputSchema: dict[str, Any] | None = None
+    icons: list[Icon] | None = None
+    annotations: ToolAnnotations | None = None
+    meta: dict[str, Any] | None = Field(default=None, alias="_meta")
+
+
+class Implementation_2026_07_28(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    name: str
+    title: str | None = None
+    version: str
+    websiteUrl: str | None = None
+    icons: list[Icon] | None = None
+
+
+class Resource_2026_07_28(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    name: str
+    title: str | None = None
+    uri: AnyUrl
+    description: str | None = None
+    mimeType: str | None = None
+    size: int | None = None
+    icons: list[Icon] | None = None
+    annotations: Annotations | None = None
+    meta: dict[str, Any] | None = Field(default=None, alias="_meta")
+
+
+class ResourceTemplate_2026_07_28(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    name: str
+    title: str | None = None
+    uriTemplate: str
+    description: str | None = None
+    mimeType: str | None = None
+    icons: list[Icon] | None = None
+    annotations: Annotations | None = None
+    meta: dict[str, Any] | None = Field(default=None, alias="_meta")
+
+
+class Prompt_2026_07_28(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    name: str
+    title: str | None = None
+    description: str | None = None
+    arguments: list[PromptArgument] | None = None
+    icons: list[Icon] | None = None
+    meta: dict[str, Any] | None = Field(default=None, alias="_meta")
+
+
+# ============================================================================
 # Version model registry
 # ============================================================================
 
@@ -158,6 +229,12 @@ _VERSION_MODELS: dict[tuple[type[BaseModel], str], type[BaseModel]] = {
     (Resource, "2025-06-18"): Resource_2025_06_18,
     (ResourceTemplate, "2025-06-18"): ResourceTemplate_2025_06_18,
     (Prompt, "2025-06-18"): Prompt_2025_06_18,
+    # 2026-07-28
+    (Tool, "2026-07-28"): Tool_2026_07_28,
+    (Implementation, "2026-07-28"): Implementation_2026_07_28,
+    (Resource, "2026-07-28"): Resource_2026_07_28,
+    (ResourceTemplate, "2026-07-28"): ResourceTemplate_2026_07_28,
+    (Prompt, "2026-07-28"): Prompt_2026_07_28,
 }
 
 

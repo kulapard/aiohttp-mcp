@@ -12,12 +12,15 @@ from .context import Context, RequestContext, set_current_context
 from .messages import ServerMessageMetadata, SessionMessage
 from .models import (
     DEFAULT_NEGOTIATED_VERSION,
+    HANDSHAKE_PROTOCOL_VERSIONS,
     INTERNAL_ERROR,
     INVALID_PARAMS,
     LATEST_PROTOCOL_VERSION,
     MCP_PROTOCOL_VERSION_HEADER,
     METHOD_NOT_FOUND,
+    MODERN_PROTOCOL_VERSIONS,
     RESOURCE_NOT_FOUND,
+    SERVER_INFO_META_KEY,
     SUPPORTED_PROTOCOL_VERSIONS,
     ErrorData,
     Implementation,
@@ -143,9 +146,15 @@ class MCPServer:
                     )
                     return
 
+                header_version = http_request.headers.get(MCP_PROTOCOL_VERSION_HEADER) if http_request else None
+                version = self._resolve_request_version(negotiated_version, header_version)
+
                 if method == "ping":
                     await send_response(
-                        JSONRPCResponse(id=request_id, result={}),
+                        JSONRPCResponse(
+                            id=request_id,
+                            result=self._with_server_info({}, version),
+                        ),
                         metadata=response_metadata,
                     )
                     return
@@ -163,6 +172,7 @@ class MCPServer:
                     RequestContext(
                         request_id=request_id,
                         request=http_request,
+                        protocol_version=version,
                     ),
                     send_notification=_send_notification,
                     read_resource=self.registry.read_resource,
@@ -170,17 +180,9 @@ class MCPServer:
                 set_current_context(ctx)
 
                 try:
-                    header_version = http_request.headers.get(MCP_PROTOCOL_VERSION_HEADER) if http_request else None
-                    if negotiated_version is not None:
-                        version = negotiated_version
-                    elif header_version in SUPPORTED_PROTOCOL_VERSIONS:
-                        version = header_version
-                    else:
-                        version = DEFAULT_NEGOTIATED_VERSION
-
                     result = await self._dispatch(method, params, version)
                     await send_response(
-                        JSONRPCResponse(id=request_id, result=result),
+                        JSONRPCResponse(id=request_id, result=self._with_server_info(result, version)),
                         metadata=response_metadata,
                     )
                 finally:
@@ -233,12 +235,47 @@ class MCPServer:
 
                 tg.create_task(handle_message(message))
 
+    def _server_info_dict(self, version: str) -> dict[str, Any]:
+        """Server identity, serialized for the given protocol version."""
+        return dump_for_version(Implementation(name=self.name, version=self.version), version)
+
+    def _resolve_request_version(self, negotiated_version: str | None, header_version: str | None) -> str:
+        """Resolve the protocol version a request is served at.
+
+        A 2026-07-28 request has no handshake. The transport has already
+        checked that its ``params["_meta"]`` version equals the header, so
+        the header wins over a session's negotiated version for this request
+        only, and a later 2025-xx request keeps the negotiated version.
+        """
+        if header_version in MODERN_PROTOCOL_VERSIONS:
+            return header_version
+        if negotiated_version is not None:
+            return negotiated_version
+        if header_version in SUPPORTED_PROTOCOL_VERSIONS:
+            return header_version
+        return DEFAULT_NEGOTIATED_VERSION
+
+    def _with_server_info(self, result: dict[str, Any], version: str) -> dict[str, Any]:
+        """Add ``serverInfo`` to a 2026-07-28 result's ``_meta`` (SHOULD).
+
+        2025-xx results are left untouched so their exact shape is
+        preserved for existing clients and tests.
+        """
+        if version not in MODERN_PROTOCOL_VERSIONS:
+            return result
+        meta = result.get("_meta")
+        if not isinstance(meta, dict):
+            meta = {}
+            result["_meta"] = meta
+        meta.setdefault(SERVER_INFO_META_KEY, self._server_info_dict(version))
+        return result
+
     def _handle_initialize(self, params: dict[str, Any]) -> tuple[dict[str, Any], str]:
         """Handle the initialize request. Returns (result_dict, negotiated_version)."""
         client_version = params.get("protocolVersion", LATEST_PROTOCOL_VERSION)
 
-        # Negotiate version: use client's version if supported, else our latest
-        if client_version in SUPPORTED_PROTOCOL_VERSIONS:
+        # initialize selects only handshake-era versions: 2026-07-28 has no handshake
+        if client_version in HANDSHAKE_PROTOCOL_VERSIONS:
             negotiated_version = client_version
         else:
             negotiated_version = LATEST_PROTOCOL_VERSION

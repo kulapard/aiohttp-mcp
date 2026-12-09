@@ -129,6 +129,7 @@ async def my_tool(query: str, ctx: Context) -> str:
 All approaches give access to the same `Context` object:
 
 - `ctx.request_id` — JSON-RPC request ID
+- `ctx.protocol_version` — MCP protocol version the request is served at
 - `ctx.app` — aiohttp `Application` for shared state (`ctx.app["db_pool"]`)
 - `ctx.request` — aiohttp `Request` (headers, cookies, IP)
 - `await ctx.info(msg)` / `debug()` / `warning()` / `error()` — send log to client
@@ -264,7 +265,7 @@ See `examples/server_context.py` for a complete example showing shared state via
 - Test utilities are in `tests/utils.py`
 - Run individual test files: `uv run pytest tests/test_<module>.py`
 - `mcp` package (>= 2.3) is a dev dependency used only as a client: `tests/test_mcp_client_interop.py` drives the server with `mcp.Client` over real HTTP, and `examples/client.py` uses it
-- The server speaks the handshake-era revisions only (2025-11-25, 2025-06-18, 2025-03-26); a request with `MCP-Protocol-Version: 2026-07-28` gets HTTP 400 and the official client falls back to `initialize`
+- The server speaks the handshake-era revisions (2025-11-25, 2025-06-18, 2025-03-26) and 2026-07-28 without the initialize handshake (issue #93): a 2026-07-28 request carries its protocol version and client capabilities in `params._meta`, `StreamableHTTPServerTransport._validate_request_meta` checks them against the `MCP-Protocol-Version` header before the response starts (HTTP 400 with `-32602` for a missing field, `-32020` for a mismatch; an unsupported header gets `-32022`), and each result carries `serverInfo` in its `_meta`. `initialize` negotiates only 2025-xx versions. In stateful mode a 2026-07-28 request without a session ID still gets 400 (#99). The official client in `auto` mode sends `server/discover`, gets `-32601` and falls back to `initialize`. Other 2026-07-28 features (`server/discover`, `resultType`, `ttlMs`/`cacheScope`, subscriptions, no sessions/ping) are separate issues (#94-#102, #104)
 
 ## Documentation Policy
 
