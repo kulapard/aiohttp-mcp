@@ -71,7 +71,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from aiohttp import HttpVersion, web
+from aiohttp import ClientSession, HttpVersion, web
 
 from aiohttp_mcp import AiohttpMCP, AppBuilder, build_mcp_app
 from aiohttp_mcp.protocol.messages import EventMessage, EventStore, SessionMessage
@@ -868,3 +868,66 @@ class TestSessionManagerEdgeCases:
         async with manager.run():
             response = await manager.handle_request(request)
             assert response.status == HTTPStatus.NOT_FOUND
+
+
+@pytest.mark.parametrize("protocol_version", ["2026-07-28", "2025-11-25"])
+async def test_tool_runs_to_completion_after_client_closes_its_sse_stream(
+    protocol_version: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A 2026-07-28 client closes the response stream to cancel a request, e.g. on its read timeout."""
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    finished = asyncio.Event()
+    requests: list[web.Request] = []
+    mcp = AiohttpMCP()
+
+    @mcp.tool()
+    async def slow() -> str:
+        """Notify and finish once released"""
+        ctx = mcp.get_context()
+        assert ctx.request is not None
+        requests.append(ctx.request)
+        entered.set()
+        await release.wait()
+        await ctx.info("still working")
+        finished.set()
+        return "done"
+
+    app_builder = AppBuilder(mcp=mcp, path=TEST_PATH, stateless=True, json_response=False)
+    # aiohttp's default runner keeps the handler running after a disconnect; its TestServer cancels it
+    runner = web.AppRunner(app_builder.build())
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    host, port = runner.addresses[0][:2]
+    params: dict[str, Any] = {"name": "slow", "arguments": {}}
+    if protocol_version == "2026-07-28":
+        params["_meta"] = {
+            "io.modelcontextprotocol/protocolVersion": protocol_version,
+            "io.modelcontextprotocol/clientCapabilities": {},
+        }
+    try:
+        async with ClientSession() as session:
+            response = await session.post(
+                f"http://{host}:{port}{TEST_PATH}",
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params},
+                headers={
+                    "Accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}",
+                    MCP_PROTOCOL_VERSION_HEADER: protocol_version,
+                },
+            )
+            assert response.status == HTTPStatus.OK
+            await entered.wait()
+            response.close()
+
+        async with asyncio.timeout(5.0):
+            while requests[0].transport is not None:
+                await asyncio.sleep(0.01)
+            release.set()
+            await finished.wait()
+            while app_builder._session_manager._tasks:
+                await asyncio.sleep(0.01)
+    finally:
+        await runner.cleanup()
+
+    assert [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING] == []

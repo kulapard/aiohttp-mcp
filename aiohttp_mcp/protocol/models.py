@@ -1,4 +1,4 @@
-"""MCP protocol Pydantic models (2025-11-25 spec).
+"""MCP protocol Pydantic models (2025-11-25 spec, plus the 2026-07-28 additions).
 
 Defines all JSON-RPC and MCP entity types needed for the protocol,
 replacing imports from the `mcp` package.

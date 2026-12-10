@@ -212,8 +212,9 @@ async def test_official_client_adopts_the_discover_result() -> None:
     )
 
 
+@pytest.mark.parametrize("mode", ["auto", "legacy"])
 @pytest.mark.parametrize("stateless", [True, False])
-async def test_official_client_receives_tool_notifications_over_sse(stateless: bool) -> None:
+async def test_official_client_receives_tool_notifications_over_sse(stateless: bool, mode: str) -> None:
     app_builder = build_app_builder(stateless=stateless, json_response=False)
     logs: list[Any] = []
     seen_progress: list[tuple[float, float | None]] = []
@@ -225,18 +226,21 @@ async def test_official_client_receives_tool_notifications_over_sse(stateless: b
         seen_progress.append((progress, total))
 
     async with run_server(app_builder) as url:
-        async with Client(url, logging_callback=on_log) as client:
+        async with Client(url, mode=mode, logging_callback=on_log) as client:
             await client.call_tool("add", {"a": 1, "b": 2}, progress_callback=on_progress)
 
     assert (logs, seen_progress) == (["adding"], [(1.0, 2.0)])
 
 
+@pytest.mark.parametrize("mode", ["auto", "legacy"])
 @pytest.mark.parametrize(("stateless", "json_response"), SERVER_MODES)
-async def test_official_client_leaves_no_server_tasks_or_sessions(stateless: bool, json_response: bool) -> None:
+async def test_official_client_leaves_no_server_tasks_or_sessions(
+    stateless: bool, json_response: bool, mode: str
+) -> None:
     app_builder = build_app_builder(stateless=stateless, json_response=json_response)
 
     async with run_server(app_builder) as url:
-        async with Client(url) as client:
+        async with Client(url, mode=mode) as client:
             await client.call_tool("add", {"a": 1, "b": 2})
 
         assert await wait_until_idle(app_builder)

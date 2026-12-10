@@ -168,7 +168,11 @@ class MCPServer:
                         message=JSONRPCMessage(root=notif),
                         metadata=ServerMessageMetadata(related_request_id=request_id),
                     )
-                    await write_stream.send(msg)
+                    try:
+                        await write_stream.send(msg)
+                    except ClosedStreamError:
+                        # An ended session closes the stream while its tools run on: the tool must not fail for it
+                        logger.debug("Client disconnected before %s for id=%s was sent", method_name, request_id)
 
                 ctx: Context = Context(
                     RequestContext(
