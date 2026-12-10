@@ -327,7 +327,14 @@ class StreamableHTTPServerTransport:
                                 logger.debug("Starting SSE stream processor")
                                 async for event in sse_stream_reader:
                                     logger.debug("Sending event via SSE: %s", event)
-                                    await sse_resp.send(data=event.data, event=event.event_type, id=event.event_id)
+                                    try:
+                                        await sse_resp.send(data=event.data, event=event.event_type, id=event.event_id)
+                                    except ConnectionResetError:
+                                        # A closed stream ends the handler, not the request: the tool runs on, and
+                                        # with the stream unregistered a Last-Event-ID resume can follow it live
+                                        logger.debug("Client closed the SSE stream for request id=%s", request_id)
+                                        await self._clean_up_memory_streams(request_id)
+                                        return
                                     logger.debug("Sent event via SSE: %s", event)
 
                             tg.create_task(_process_response_inner())

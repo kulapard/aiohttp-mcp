@@ -15,7 +15,7 @@ Implements the MCP protocol natively — no heavy SDK dependencies. Only 3 runti
 
 ## Features
 
-- Native MCP protocol implementation (supports specs 2025-11-25, 2025-06-18, 2025-03-26, and requests without `initialize` from 2026-07-28 in stateless mode; the rest of 2026-07-28 is tracked in [#104](https://github.com/kulapard/aiohttp-mcp/issues/104))
+- Native MCP protocol implementation (supports specs 2025-11-25, 2025-06-18, 2025-03-26, and 2026-07-28 in stateless mode: `server/discover` and requests without `initialize`; the rest of 2026-07-28 is tracked in [#104](https://github.com/kulapard/aiohttp-mcp/issues/104))
 - Streamable HTTP transport with SSE streaming
 - Easy integration with aiohttp web applications
 - Tool, Resource, and Prompt support with decorator-based registration
@@ -104,7 +104,7 @@ web.run_app(app)
 
 ### Stateful Mode & Resumability
 
-By default, the server runs in **stateless mode** — each request creates a fresh transport, making it safe for load-balanced and multi-instance deployments. Tool notifications (`ctx.info()`) work inline via SSE POST responses.
+By default, the server runs in **stateless mode** — each request creates a fresh transport, making it safe for load-balanced and multi-instance deployments (upgrade all instances at once: see [Protocol 2026-07-28](#protocol-2026-07-28)). Tool notifications (`ctx.info()`) work inline via SSE POST responses.
 
 For single-instance deployments that need server-initiated push (via GET SSE stream) or SSE resumability, enable **stateful mode**. Session state and events are stored in-process memory — this is not suitable for multi-instance deployments without sticky sessions.
 
@@ -126,6 +126,14 @@ A stateful session ends when the client sends `DELETE`, when the server stops, o
 A resume with an unknown `Last-Event-ID` gets `400 Bad Request`, and an event store error gets `500 Internal Server Error`. A custom `EventStore.replay_events_after` must return the stream ID for any known event ID, even when nothing follows it, and `None` only for an unknown one. Stream IDs passed to the store are scoped by session: a session cannot replay another session's events, and a `Last-Event-ID` from another session gets `400`.
 
 > **Note:** MCP spec [2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/changelog) removes SSE resumability and the `Last-Event-ID` header. `event_store` and `InMemoryEventStore` apply only to clients on earlier protocol versions and will go away once those are no longer supported; see [#99](https://github.com/kulapard/aiohttp-mcp/issues/99).
+
+### Protocol 2026-07-28
+
+The official `mcp` client in its default `auto` mode asks a stateless server for `server/discover` and, when it answers, uses 2026-07-28 for the whole connection. This affects deployments in three ways:
+
+- **Upgrades:** replace every instance of a multi-instance deployment at once. During a rolling upgrade, a client that reached an upgraded instance first fails on the instances still running an earlier release, which reject 2026-07-28. After a rollback, connected clients fail until they reconnect. Clients created with `mode="legacy"` are not affected.
+- **Cancellation:** a 2026-07-28 client cancels a request by closing its SSE stream, for example when its read timeout expires. The server then sends nothing more for that request, but the tool still runs to completion: the server cannot cancel a running tool yet.
+- **Long resource URIs:** the client copies the URI of `resources/read` into the `Mcp-Name` header, and aiohttp rejects a header longer than 8190 bytes with `400 Bad Request`. A non-ASCII URI is Base64-encoded and reaches the limit at about 6 KB. To raise it, pass `max_field_size` to `web.AppRunner(app, max_field_size=32768)`, or to `web.run_app` on aiohttp 3.13.1 and later. Under the Gunicorn worker, which takes neither, create the application yourself as `web.Application(handler_args={"max_field_size": 32768})` and add MCP with `setup_mcp_subapp()`. A reverse proxy in front may have its own header limit.
 
 ### Context Access
 

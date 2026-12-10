@@ -67,7 +67,14 @@ async def test_progress_carries_the_request_token_at_2026_07_28() -> None:
 
     assert response == (
         HTTPStatus.OK,
-        [progress("tok-abc"), {"jsonrpc": "2.0", "id": 7, "result": {**TOOL_RESULT, "_meta": SERVER_INFO_META}}],
+        [
+            progress("tok-abc"),
+            {
+                "jsonrpc": "2.0",
+                "id": 7,
+                "result": {**TOOL_RESULT, "_meta": SERVER_INFO_META, "resultType": "complete"},
+            },
+        ],
     )
 
 

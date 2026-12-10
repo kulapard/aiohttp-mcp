@@ -5,6 +5,7 @@ native MCP protocol implementation.
 """
 
 import asyncio
+import logging
 from typing import Any
 
 import pytest
@@ -565,3 +566,41 @@ class TestContextNotifications:
         assert notifications[0].params["progress"] == 75
         assert "total" not in notifications[0].params
         assert "message" not in notifications[0].params
+
+    async def test_tool_runs_to_completion_after_its_write_stream_closes(
+        self, server: MCPServer, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Ending a session (DELETE, idle timeout) closes the write stream while its tools still run."""
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        finished: list[str] = []
+
+        async def notifying_tool(ctx: Context) -> str:
+            entered.set()
+            await release.wait()
+            await ctx.info("still working")
+            await ctx.report_progress(1, 2)
+            finished.append("notifying_tool")
+            return "done"
+
+        server.registry.register_tool(notifying_tool)
+
+        read_writer, read_reader = create_memory_stream(0)  # type: ignore[var-annotated]
+        write_writer, _write_reader = create_memory_stream(0)  # type: ignore[var-annotated]
+        server_task = asyncio.create_task(server.run(read_reader, write_writer))
+        await read_writer.send(
+            SessionMessage(
+                message=JSONRPCMessage(
+                    root=JSONRPCRequest(id=1, method="tools/call", params={"name": "notifying_tool", "arguments": {}})
+                )
+            )
+        )
+        await entered.wait()
+        await write_writer.aclose()
+        release.set()
+        await read_writer.aclose()
+        async with asyncio.timeout(5.0):
+            await server_task
+
+        warnings = [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING]
+        assert (finished, warnings) == (["notifying_tool"], [])

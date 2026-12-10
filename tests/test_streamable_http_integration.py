@@ -63,6 +63,7 @@ Related Test Files:
 """
 
 import asyncio
+import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -71,9 +72,9 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from aiohttp import HttpVersion, web
+from aiohttp import ClientSession, HttpVersion, web
 
-from aiohttp_mcp import AiohttpMCP, AppBuilder, build_mcp_app
+from aiohttp_mcp import AiohttpMCP, AppBuilder, InMemoryEventStore, build_mcp_app
 from aiohttp_mcp.protocol.messages import EventMessage, EventStore, SessionMessage
 from aiohttp_mcp.protocol.models import (
     MCP_PROTOCOL_VERSION_HEADER,
@@ -868,3 +869,177 @@ class TestSessionManagerEdgeCases:
         async with manager.run():
             response = await manager.handle_request(request)
             assert response.status == HTTPStatus.NOT_FOUND
+
+
+@asynccontextmanager
+async def run_on_default_runner(app: web.Application) -> AsyncIterator[str]:
+    """Serve like production: aiohttp's default runner keeps a handler running after its client disconnects.
+
+    aiohttp's TestServer cancels the handler instead, which hides what a disconnect does to the transport.
+    """
+    # A failing test can leave a handler waiting on its tool: do not wait the default 60 s for it at cleanup
+    runner = web.AppRunner(app, shutdown_timeout=1.0)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    host, port = runner.addresses[0][:2]
+    try:
+        yield f"http://{host}:{port}{TEST_PATH}"
+    finally:
+        await runner.cleanup()
+
+
+async def wait_for_disconnect(request: web.Request) -> None:
+    while request.transport is not None:
+        await asyncio.sleep(0.01)
+
+
+def sse_messages(body: str) -> list[dict[str, Any]]:
+    return [json.loads(line.removeprefix("data: ")) for line in body.splitlines() if line.startswith("data: ")]
+
+
+def log_message(text: str) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "method": "notifications/message", "params": {"level": "info", "data": text}}
+
+
+@pytest.mark.parametrize("protocol_version", ["2026-07-28", "2025-11-25"])
+async def test_tool_runs_to_completion_after_client_closes_its_sse_stream(
+    protocol_version: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A 2026-07-28 client closes the response stream to cancel a request, e.g. on its read timeout."""
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    handled = asyncio.Event()
+    finished = asyncio.Event()
+    requests: list[web.Request] = []
+    mcp = AiohttpMCP()
+
+    @web.middleware
+    async def mark_handled(
+        request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
+    ) -> web.StreamResponse:
+        try:
+            return await handler(request)
+        finally:
+            handled.set()
+
+    @mcp.tool()
+    async def slow() -> str:
+        """Notify and finish once released"""
+        ctx = mcp.get_context()
+        assert ctx.request is not None
+        requests.append(ctx.request)
+        entered.set()
+        await release.wait()
+        await ctx.info("still working")
+        # Writing to the closed stream ends the handler; the tool goes on notifying after that
+        await handled.wait()
+        await ctx.info("almost done")
+        finished.set()
+        return "done"
+
+    app_builder = AppBuilder(mcp=mcp, path=TEST_PATH, stateless=True, json_response=False)
+    params: dict[str, Any] = {"name": "slow", "arguments": {}}
+    if protocol_version == "2026-07-28":
+        params["_meta"] = {
+            "io.modelcontextprotocol/protocolVersion": protocol_version,
+            "io.modelcontextprotocol/clientCapabilities": {},
+        }
+    app = app_builder.build()
+    app.middlewares.append(mark_handled)
+    async with run_on_default_runner(app) as url, ClientSession() as session:
+        response = await session.post(
+            url,
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params},
+            headers={
+                "Accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}",
+                MCP_PROTOCOL_VERSION_HEADER: protocol_version,
+            },
+        )
+        assert response.status == HTTPStatus.OK
+        await entered.wait()
+        response.close()
+
+        async with asyncio.timeout(5.0):
+            await wait_for_disconnect(requests[0])
+            release.set()
+            await finished.wait()
+            while app_builder._session_manager._tasks:
+                await asyncio.sleep(0.01)
+
+    assert [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING] == []
+
+
+async def test_resume_after_client_closes_its_sse_stream_continues_live(caplog: pytest.LogCaptureFixture) -> None:
+    """A stateful client that dropped a request stream resumes it with Last-Event-ID and gets the rest live."""
+    sent_second = asyncio.Event()
+    release = asyncio.Event()
+    requests: list[web.Request] = []
+    mcp = AiohttpMCP(event_store=InMemoryEventStore())
+
+    @mcp.tool()
+    async def chatty() -> str:
+        """Notify in steps"""
+        ctx = mcp.get_context()
+        assert ctx.request is not None
+        requests.append(ctx.request)
+        await ctx.info("one")
+        await wait_for_disconnect(requests[0])
+        await ctx.info("two")
+        sent_second.set()
+        await release.wait()
+        await ctx.info("three")
+        return "done"
+
+    app_builder = AppBuilder(mcp=mcp, path=TEST_PATH, stateless=False, json_response=False)
+    headers = {"Accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}", MCP_PROTOCOL_VERSION_HEADER: "2025-11-25"}
+    async with run_on_default_runner(app_builder.build()) as url, ClientSession() as session:
+        init = await session.post(
+            url,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": {"name": "t", "version": "1"},
+                },
+            },
+            headers=headers,
+        )
+        headers[MCP_SESSION_ID_HEADER] = init.headers[MCP_SESSION_ID_HEADER]
+        await init.read()
+        call = await session.post(
+            url,
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "chatty", "arguments": {}}},
+            headers=headers,
+        )
+        first_event_id = None
+        async for raw_line in call.content:
+            line = raw_line.decode().strip()
+            if line.startswith("id: "):
+                first_event_id = line.removeprefix("id: ")
+                break
+        assert first_event_id is not None
+        call.close()
+
+        async with asyncio.timeout(5.0):
+            await sent_second.wait()
+            # The server notices the disconnect only when it writes "two" to the closed stream
+            transport = next(iter(app_builder._session_manager._server_instances.values()))
+            while "2" in transport._request_streams:
+                await asyncio.sleep(0.01)
+            resumed = await session.get(url, headers={**headers, "Last-Event-ID": first_event_id})
+            assert resumed.status == HTTPStatus.OK
+            release.set()
+            body = await resumed.text()
+
+    assert (sse_messages(body), [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]) == (
+        [
+            log_message("two"),
+            log_message("three"),
+            {"jsonrpc": "2.0", "id": 2, "result": {"content": [{"type": "text", "text": "done"}], "isError": False}},
+        ],
+        [],
+    )
