@@ -176,7 +176,7 @@ async def my_tool(query: str, ctx: Context) -> str:
 - `ctx.request_id` — JSON-RPC request ID
 - `ctx.protocol_version` — MCP protocol version the request is served at
 - `await ctx.info(msg)` / `debug()` / `warning()` / `error()` — send log to client
-- `await ctx.report_progress(progress, total)` — report progress
+- `await ctx.report_progress(progress, total)` — report progress; a no-op unless the request gave a `progressToken` in `params._meta`
 - `await ctx.read_resource(uri)` — read a registered resource
 
 **Shared state via `ctx.app`:**

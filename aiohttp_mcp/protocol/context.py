@@ -27,6 +27,8 @@ class RequestContext:
     # The version this request is served at: per request for 2026-07-28,
     # else the session's negotiated version or the MCP-Protocol-Version header.
     protocol_version: str | None = None
+    # params._meta.progressToken; None when the request asks for no progress.
+    progress_token: str | int | None = None
 
 
 class Context:
@@ -126,17 +128,21 @@ class Context:
         total: float | None = None,
         message: str | None = None,
     ) -> None:
-        """Report progress for the current operation."""
+        """Report progress for the current operation.
+
+        A no-op unless the request gave a progress token in ``params._meta``:
+        the client asks for progress by sending one, and each notification
+        carries it back.
+        """
         sender = self._send_notification
-        if sender is None:
+        token = self._request_context.progress_token
+        if sender is None or token is None:
             return
-        params: dict[str, Any] = {"progress": progress}
+        params: dict[str, Any] = {"progressToken": token, "progress": progress}
         if total is not None:
             params["total"] = total
         if message is not None:
             params["message"] = message
-        if self._request_context.request_id is not None:
-            params["progressToken"] = self._request_context.request_id
         await sender("notifications/progress", params)
 
     # -- Resource reading --

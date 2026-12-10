@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - MCPServer dispatch loop tests (18 tests, 87% server.py coverage)
 
 ### Fixed
+- `ctx.report_progress()` sent the JSON-RPC request id as `progressToken` and sent progress even when the request asked for none. It now sends the token the request gave in `params._meta.progressToken` (a string or an integer) and sends nothing when the request has no valid token (issue #125)
 - `resources/read` for a URI that matches no resource answers `-32002` (resource not found) with the URI in `data`, as MCP 2025-03-26 to 2025-11-25 define, instead of `-32603` (internal error). A request served at 2026-07-28 gets `-32602` (invalid params) with the same `data`, since that revision retires `-32002` (SEP-2164, issue #126)
 - `resources/read` without a string `uri` answers `-32602` (invalid params) instead of looking up `""` or `"None"`
 - A request stream resumed with `Last-Event-ID` stayed open after it delivered the response, until the client disconnected; it now ends once the response is sent, replayed or live, as the spec recommends
