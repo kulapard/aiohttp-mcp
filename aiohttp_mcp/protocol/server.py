@@ -179,6 +179,7 @@ class MCPServer:
                         request_id=request_id,
                         request=http_request,
                         protocol_version=version,
+                        progress_token=_progress_token(params),
                     ),
                     send_notification=_send_notification,
                     read_resource=self.registry.read_resource,
@@ -430,3 +431,14 @@ class _ResourceNotFoundError(Exception):
         super().__init__(f"Unknown resource: {uri}")
         self.uri = uri
         self.code = code
+
+
+def _progress_token(params: dict[str, Any]) -> str | int | None:
+    """The request's ``params._meta.progressToken``, or None if absent or not a string or integer.
+
+    ``bool`` is rejected because it subclasses ``int``: ``true`` would alias token ``1``.
+    """
+    match params:
+        case {"_meta": {"progressToken": str() | int() as token}} if not isinstance(token, bool):
+            return token
+    return None

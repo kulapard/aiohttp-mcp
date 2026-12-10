@@ -499,15 +499,49 @@ class TestContextNotifications:
 
         _, notifications = await _run_request_with_notifications(
             server,
-            JSONRPCRequest(id=1, method="tools/call", params={"name": "progress_tool", "arguments": {}}),
+            JSONRPCRequest(
+                id=7,
+                method="tools/call",
+                params={"name": "progress_tool", "arguments": {}, "_meta": {"progressToken": "tok-abc"}},
+            ),
         )
-        assert len(notifications) == 1
-        assert notifications[0].method == "notifications/progress"
-        assert notifications[0].params is not None
-        assert notifications[0].params["progress"] == 50
-        assert notifications[0].params["total"] == 100
-        assert notifications[0].params["message"] == "Halfway"
-        assert notifications[0].params["progressToken"] == 1  # request_id
+        assert [(n.method, n.params) for n in notifications] == [
+            ("notifications/progress", {"progressToken": "tok-abc", "progress": 50, "total": 100, "message": "Halfway"})
+        ]
+
+    @pytest.mark.parametrize(
+        "meta",
+        [
+            pytest.param(None, id="no-meta"),
+            pytest.param({}, id="no-token"),
+            pytest.param({"progressToken": None}, id="null"),
+            pytest.param({"progressToken": True}, id="bool"),
+            pytest.param({"progressToken": 1.5}, id="float"),
+            pytest.param({"progressToken": {"id": 1}}, id="object"),
+            pytest.param(["progressToken"], id="meta-not-object"),
+        ],
+    )
+    async def test_report_progress_without_valid_token_sends_nothing(self, server: MCPServer, meta: Any) -> None:
+        """Without a string or integer progress token the client asked for no progress."""
+        registry = server.registry
+
+        async def progress_tool(ctx: Context) -> str:
+            await ctx.report_progress(50, total=100)
+            return "ok"
+
+        registry.register_tool(progress_tool)
+
+        params: dict[str, Any] = {"name": "progress_tool", "arguments": {}}
+        if meta is not None:
+            params["_meta"] = meta
+        result, notifications = await _run_request_with_notifications(
+            server, JSONRPCRequest(id=1, method="tools/call", params=params)
+        )
+        assert (result["content"], result["isError"], notifications) == (
+            [{"type": "text", "text": "ok"}],
+            False,
+            [],
+        )
 
     async def test_report_progress_minimal(self, server: MCPServer) -> None:
         """ctx.report_progress() with only progress value."""
@@ -521,7 +555,11 @@ class TestContextNotifications:
 
         _, notifications = await _run_request_with_notifications(
             server,
-            JSONRPCRequest(id=1, method="tools/call", params={"name": "minimal_progress_tool", "arguments": {}}),
+            JSONRPCRequest(
+                id=1,
+                method="tools/call",
+                params={"name": "minimal_progress_tool", "arguments": {}, "_meta": {"progressToken": 1}},
+            ),
         )
         assert len(notifications) == 1
         assert notifications[0].params is not None

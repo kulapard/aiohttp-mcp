@@ -133,7 +133,7 @@ All approaches give access to the same `Context` object:
 - `ctx.app` — aiohttp `Application` for shared state (`ctx.app["db_pool"]`)
 - `ctx.request` — aiohttp `Request` (headers, cookies, IP)
 - `await ctx.info(msg)` / `debug()` / `warning()` / `error()` — send log to client
-- `await ctx.report_progress(progress, total)` — report progress to client
+- `await ctx.report_progress(progress, total)` — report progress to client; a no-op unless the request gave a `progressToken` in `params._meta`
 - `await ctx.read_resource(uri)` — read a registered resource
 
 ### Resource Composition (Tool → Resource)

@@ -73,24 +73,22 @@ async def test_report_progress_no_sender() -> None:
     await ctx.report_progress(0.5)
 
 
-async def test_report_progress_with_total_and_message() -> None:
+@pytest.mark.parametrize("token", ["tok-1", 0, ""])
+async def test_report_progress_sends_progress_token(token: str | int) -> None:
+    sender = AsyncMock()
+    ctx = Context(RequestContext(request_id="req-1", progress_token=token), send_notification=sender)
+    await ctx.report_progress(0.5, total=1.0, message="halfway")
+    sender.assert_called_once_with(
+        "notifications/progress",
+        {"progressToken": token, "progress": 0.5, "total": 1.0, "message": "halfway"},
+    )
+
+
+async def test_report_progress_without_progress_token() -> None:
     sender = AsyncMock()
     ctx = Context(RequestContext(request_id="req-1"), send_notification=sender)
-    await ctx.report_progress(0.5, total=1.0, message="halfway")
-    sender.assert_called_once()
-    params = sender.call_args[0][1]
-    assert params["progress"] == 0.5
-    assert params["total"] == 1.0
-    assert params["message"] == "halfway"
-    assert params["progressToken"] == "req-1"
-
-
-async def test_report_progress_without_request_id() -> None:
-    sender = AsyncMock()
-    ctx = Context(send_notification=sender)
     await ctx.report_progress(0.3)
-    params = sender.call_args[0][1]
-    assert "progressToken" not in params
+    sender.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
