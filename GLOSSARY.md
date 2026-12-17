@@ -17,9 +17,9 @@ _Avoid_: handshake-era version, 2025-xx
 ### Serving
 
 **Stateless mode**:
-The application setting under which the server keeps no session between requests. It serves modern and legacy versions.
+The application setting under which the server keeps no session between requests.
 _Avoid_: using "stateless" for how a single request is served
 
 **Stateful mode**:
-The application setting under which the server keeps a session for each client. It serves legacy versions only.
+The application setting under which the server keeps a session for each client.
 _Avoid_: session mode
