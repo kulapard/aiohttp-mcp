@@ -277,3 +277,17 @@ When making meaningful code changes (new features, API changes, bug fixes, depen
 - **`CLAUDE.md`** — Update if the change affects development workflow, architecture, or project conventions
 
 Do not defer documentation to a follow-up task. Code and docs ship together.
+
+## Agent skills
+
+### Issue tracker
+
+Issues and specs live in GitHub Issues for `kulapard/aiohttp-mcp`, via the `gh` CLI. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+The five default labels: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.
