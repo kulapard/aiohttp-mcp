@@ -32,7 +32,7 @@ from aiohttp_mcp.protocol.models import MCP_PROTOCOL_VERSION_HEADER, JSONRPCMess
 from aiohttp_mcp.streamable_http import GET_STREAM_KEY, StreamableHTTPServerTransport
 from aiohttp_mcp.streamable_http_manager import DEFAULT_SESSION_IDLE_TIMEOUT, StreamableHTTPSessionManager
 
-from .utils import PATH, initialize_session, rpc_headers, rpc_params
+from .utils import PATH, initialize_session, rpc_headers, rpc_params, run_on_default_runner
 
 USER_SCHEMA = {
     "properties": {"name": {"title": "Name", "type": "string"}, "age": {"title": "Age", "type": "integer"}},
@@ -142,7 +142,7 @@ async def run_server(app_builder: AppBuilder) -> AsyncIterator[str]:
     [
         pytest.param("auto", True, False, "2026-07-28", id="auto-stateless-sse"),
         pytest.param("auto", True, True, "2026-07-28", id="auto-stateless-json"),
-        # A sessionless 2026-07-28 request gets 400 in stateful mode (#99), so auto falls back to initialize
+        # Stateful mode refuses 2026-07-28 and lists only legacy versions, so auto falls back to initialize
         pytest.param("auto", False, False, "2025-11-25", id="auto-stateful-sse"),
         pytest.param("auto", False, True, "2025-11-25", id="auto-stateful-json"),
         pytest.param("legacy", True, False, "2025-11-25", id="legacy-stateless-sse"),
@@ -294,9 +294,17 @@ async def test_stateless_response_shape_follows_protocol_version_header(
     assert ("structuredContent" in call_result) == ("outputSchema" in expected_tool)
 
 
-@pytest.mark.parametrize("stateless", [True, False])
+@pytest.mark.parametrize(
+    ("stateless", "supported"),
+    [
+        pytest.param(True, ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"], id="stateless"),
+        pytest.param(False, ["2025-11-25", "2025-06-18", "2025-03-26"], id="stateful"),
+    ],
+)
 @pytest.mark.parametrize("method", ["server/discover", "initialize"])
-async def test_unsupported_protocol_version_header_is_rejected(stateless: bool, method: str) -> None:
+async def test_unsupported_protocol_version_header_is_rejected(
+    stateless: bool, supported: list[str], method: str
+) -> None:
     app_builder = build_app_builder(stateless=stateless, json_response=True)
 
     async with TestClient(TestServer(app_builder.build())) as http:
@@ -316,16 +324,13 @@ async def test_unsupported_protocol_version_header_is_rejected(stateless: bool, 
             "error": {
                 "code": -32022,
                 "message": (
-                    "Bad Request: Unsupported protocol version: 2099-01-01. "
-                    "Supported versions: 2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26"
+                    f"Bad Request: Unsupported protocol version: 2099-01-01. Supported versions: {', '.join(supported)}"
                 ),
-                "data": {
-                    "supported": ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"],
-                    "requested": "2099-01-01",
-                },
+                "data": {"supported": supported, "requested": "2099-01-01"},
             },
         },
     )
+    assert "mcp-session-id" not in response.headers
     assert idle
 
 
@@ -627,6 +632,35 @@ async def test_reconnect_with_last_event_id_replays_missed_events() -> None:
     assert [message for _, message in filter(None, replayed)] == CHATTY_TAIL
     assert len({first_id, *(event_id for event_id, _ in filter(None, replayed))}) == 4
     assert streams_left == []
+
+
+async def test_official_client_in_auto_mode_resumes_a_dropped_stream() -> None:
+    logs: list[Any] = []
+    first_log_received = asyncio.Event()
+    mcp = AiohttpMCP(event_store=InMemoryEventStore())
+
+    @mcp.tool()
+    async def dropped() -> str:
+        """Log, drop the connection, log again"""
+        ctx = get_current_context()
+        assert ctx.request is not None and ctx.request.transport is not None
+        await ctx.info("before the drop")
+        await first_log_received.wait()
+        ctx.request.transport.close()
+        await ctx.info("after the drop")
+        return "done"
+
+    async def on_log(params: LoggingMessageNotificationParams) -> None:
+        logs.append(params.data)
+        first_log_received.set()
+
+    async with run_on_default_runner(build_mcp_app(mcp, path=PATH, stateless=False), PATH) as url:
+        async with Client(url, mode="auto", logging_callback=on_log) as client:
+            result = await asyncio.wait_for(client.call_tool("dropped", {}), 10)
+            version = client.protocol_version
+
+    assert (version, logs) == ("2025-11-25", ["before the drop", "after the drop"])
+    assert (result.is_error, result.content) == (False, [TextContent(type="text", text="done")])
 
 
 async def test_resumed_stream_forwards_events_sent_after_reconnect() -> None:

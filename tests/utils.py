@@ -1,5 +1,8 @@
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 
+from aiohttp import web
 from aiohttp.test_utils import TestClient
 
 from aiohttp_mcp import AiohttpMCP
@@ -49,6 +52,24 @@ async def initialize_session(http: TestClient[Any, Any], protocol_version: str) 
         headers=rpc_headers(None),
     )
     return response.headers["mcp-session-id"]
+
+
+@asynccontextmanager
+async def run_on_default_runner(app: web.Application, path: str) -> AsyncIterator[str]:
+    """Serve like production: aiohttp's default runner keeps a handler running after its client disconnects.
+
+    aiohttp's TestServer cancels the handler instead, which hides what a disconnect does to the transport.
+    """
+    # A failing test can leave a handler waiting on its tool: do not wait the default 60 s for it at cleanup
+    runner = web.AppRunner(app, shutdown_timeout=1.0)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    host, port = runner.addresses[0][:2]
+    try:
+        yield f"http://{host}:{port}{path}"
+    finally:
+        await runner.cleanup()
 
 
 def register_mcp_resources(mcp: AiohttpMCP) -> None:

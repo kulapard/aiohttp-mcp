@@ -7,6 +7,7 @@ carries ``resultType`` (issue #95) and the server's ``serverInfo`` in its
 ``_meta``. ``server/discover`` replaces ``initialize`` for these clients.
 """
 
+import asyncio
 import json
 from http import HTTPStatus
 from typing import Any
@@ -27,6 +28,14 @@ SERVER_INFO_META: dict[str, Any] = {"io.modelcontextprotocol/serverInfo": {"name
 HEADER_MISMATCH_ERROR = {
     "code": -32020,
     "message": "Bad Request: MCP-Protocol-Version header does not match the params._meta protocol version",
+}
+
+STATEFUL_REFUSAL = {
+    "code": -32022,
+    "message": (
+        "Bad Request: Unsupported protocol version: 2026-07-28. Supported versions: 2025-11-25, 2025-06-18, 2025-03-26"
+    ),
+    "data": {"supported": ["2025-11-25", "2025-06-18", "2025-03-26"], "requested": "2026-07-28"},
 }
 
 
@@ -195,17 +204,39 @@ async def test_invalid_request_is_rejected_with_400(
     assert response == (HTTPStatus.BAD_REQUEST, {"jsonrpc": "2.0", "id": 7, "error": error})
 
 
-async def test_per_request_version_does_not_change_the_session() -> None:
+@pytest.mark.parametrize("json_response", [True, False])
+async def test_stateful_mode_refuses_a_modern_request(json_response: bool) -> None:
+    async with TestClient(TestServer(build_app(stateless=False, json_response=json_response))) as http:
+        response = await http.post(
+            PATH,
+            json={"jsonrpc": "2.0", "id": 7, "method": "server/discover", "params": request_meta(MODERN)},
+            headers=rpc_headers(MODERN),
+        )
+        body = await response.json()
+
+    assert (response.status, body) == (HTTPStatus.BAD_REQUEST, {"jsonrpc": "2.0", "id": 7, "error": STATEFUL_REFUSAL})
+    assert "mcp-session-id" not in response.headers
+
+
+@pytest.mark.parametrize("http_method", ["POST", "GET", "DELETE"])
+async def test_per_request_version_does_not_change_the_session(http_method: str) -> None:
     call = {"name": "served_version", "arguments": {}}
 
     async with TestClient(TestServer(build_app(stateless=False, json_response=True))) as http:
         session_id = await initialize_session(http, "2025-11-25")
-        modern_call = await post(http, "tools/call", {**call, **request_meta(MODERN)}, MODERN, session_id)
-        after_modern = await post(http, "tools/call", call, "2025-11-25", session_id)
+        refusal = await http.request(
+            http_method,
+            PATH,
+            json={"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {**call, **request_meta(MODERN)}},
+            headers=rpc_headers(MODERN, session_id),
+        )
+        refusal_body = await asyncio.wait_for(refusal.json(), 5)
+        after_refusal = await post(http, "tools/call", call, "2025-11-25", session_id)
         legacy_meta = await post(http, "tools/call", {**call, **request_meta("2025-03-26")}, "2025-03-26", session_id)
 
-    assert [modern_call, after_modern, legacy_meta] == [
-        (HTTPStatus.OK, {"jsonrpc": "2.0", "id": 7, "result": modern(text_result(MODERN))}),
+    assert (refusal.status, refusal_body["error"]) == (HTTPStatus.BAD_REQUEST, STATEFUL_REFUSAL)
+    assert "mcp-session-id" not in refusal.headers
+    assert [after_refusal, legacy_meta] == [
         (HTTPStatus.OK, {"jsonrpc": "2.0", "id": 7, "result": text_result("2025-11-25")}),
         (HTTPStatus.OK, {"jsonrpc": "2.0", "id": 7, "result": text_result("2025-11-25")}),
     ]

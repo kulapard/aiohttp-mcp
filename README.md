@@ -125,9 +125,11 @@ A stateful session ends when the client sends `DELETE`, when the server stops, o
 
 A resume with an unknown `Last-Event-ID` gets `400 Bad Request`, and an event store error gets `500 Internal Server Error`. A custom `EventStore.replay_events_after` must return the stream ID for any known event ID, even when nothing follows it, and `None` only for an unknown one. Stream IDs passed to the store are scoped by session: a session cannot replay another session's events, and a `Last-Event-ID` from another session gets `400`.
 
-> **Note:** MCP spec [2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/changelog) removes SSE resumability and the `Last-Event-ID` header. `event_store` and `InMemoryEventStore` apply only to clients on earlier protocol versions and will go away once those are no longer supported; see [#99](https://github.com/kulapard/aiohttp-mcp/issues/99).
+> **Note:** MCP spec [2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/changelog) removes sessions, SSE resumability and the `Last-Event-ID` header, so stateful mode serves only earlier protocol versions: see [Protocol 2026-07-28](#protocol-2026-07-28). `event_store` and `InMemoryEventStore` will go away once those versions are no longer supported.
 
 ### Protocol 2026-07-28
+
+Only stateless mode serves 2026-07-28. A stateful server refuses it with `400 Bad Request` and a `-32022` error that lists the versions it does serve: 2025-11-25, 2025-06-18 and 2025-03-26. The official `mcp` client in its default `auto` mode then falls back to `initialize` and gets a session. A client that speaks only 2026-07-28, or is pinned to it, needs a stateless server.
 
 The official `mcp` client in its default `auto` mode asks a stateless server for `server/discover` and, when it answers, uses 2026-07-28 for the whole connection. This affects deployments in three ways:
 

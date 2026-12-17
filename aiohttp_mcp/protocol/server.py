@@ -249,13 +249,9 @@ class MCPServer:
     def _resolve_request_version(self, negotiated_version: str | None, header_version: str | None) -> str:
         """Resolve the protocol version a request is served at.
 
-        A 2026-07-28 request has no handshake. The transport has already
-        checked that its ``params["_meta"]`` version equals the header, so
-        the header wins over a session's negotiated version for this request
-        only, and a later 2025-xx request keeps the negotiated version.
+        A session keeps the version its ``initialize`` negotiated, whatever
+        the header says. Without a session the header selects the version.
         """
-        if header_version in MODERN_PROTOCOL_VERSIONS:
-            return header_version
         if negotiated_version is not None:
             return negotiated_version
         if header_version in SUPPORTED_PROTOCOL_VERSIONS:
