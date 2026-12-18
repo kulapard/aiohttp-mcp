@@ -115,9 +115,11 @@ jobs:
           enable-cache: true
           cache-dependency-glob: "pyproject.toml"
           python-version: ${{ env.MIN_PYTHON_VERSION }}
+          # The 3.11 jobs above share the key without the suffix, and their cache lacks these versions
+          cache-suffix: floors
           activate-environment: true
       - name: Install the lowest allowed runtime dependencies
-        # -c keeps the test tools from lifting any pinned version
+        # -c pins every runtime dependency to floors.txt, so no test tool can lift one
         run: |
           uv pip compile pyproject.toml --resolution lowest-direct -o "$RUNNER_TEMP/floors.txt"
           uv pip install -e . -c "$RUNNER_TEMP/floors.txt" pytest pytest-asyncio pytest-cov
