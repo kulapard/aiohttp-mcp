@@ -518,7 +518,7 @@ def _build_output_adapter(
     # Before TypeAdapter: up to Python 3.13 a forward reference keeps the first value it resolves to
     return_type = _resolved_return_type(fn, annotation)
     # structuredContent would only repeat the text the tool returns
-    if return_type in _TEXT_LIKE_TYPES:
+    if _read_through(return_type) in _TEXT_LIKE_TYPES:
         return None, None, None
 
     try:
@@ -594,16 +594,33 @@ def _returns_content_blocks(return_type: Any, core_schema: Mapping[str, Any]) ->
     return core_schema["type"] == "model" and issubclass(core_schema["cls"], _CONTENT_TYPES)
 
 
+def _read_through(tp: Any) -> Any:
+    """A type with ``Annotated`` and type aliases (``type X = ...``) read through.
+
+    Stops at an alias that refers to itself or to a name that does not exist (``type X = X``, ``type X = Missing``).
+    """
+    seen: set[int] = set()
+    while id(tp) not in seen:
+        seen.add(id(tp))
+        if sys.version_info >= (3, 12) and isinstance(tp, typing.TypeAliasType):
+            try:
+                tp = tp.__value__
+            except NameError:
+                return tp
+        elif get_origin(tp) is Annotated:
+            tp = get_args(tp)[0]
+        else:
+            return tp
+    return tp
+
+
 def _holds_content_block(tp: Any) -> bool:
     """Whether a type is a content block, or a list, sequence or union that holds one.
 
     Reads through ``Annotated`` and type aliases.
     """
-    if sys.version_info >= (3, 12) and isinstance(tp, typing.TypeAliasType):
-        return _holds_content_block(tp.__value__)
+    tp = _read_through(tp)
     origin = get_origin(tp)
-    if origin is Annotated:
-        return _holds_content_block(get_args(tp)[0])
     if origin is Union or origin is types.UnionType:
         return any(_holds_content_block(arg) for arg in get_args(tp))
     if origin in (list, Sequence, Iterable):

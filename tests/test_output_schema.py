@@ -713,17 +713,19 @@ async def test_recursive_model_is_structured_only_at_2026_07_28() -> None:
     }
 
 
-@pytest.mark.parametrize(
-    ("annotation", "value", "text"),
-    [
-        pytest.param(str, "hi", "hi", id="str"),
-        pytest.param(Annotated[str, "note"], "hi", "hi", id="annotated-str"),
-        pytest.param(bytes, b"hi", "b'hi'", id="bytes"),
-        pytest.param(None, None, "None", id="none"),
-        pytest.param(type(None), None, "None", id="none-type"),
-        pytest.param(Any, 3, "3", id="any"),
-    ],
-)
+TEXT_LIKE_RETURNS = [
+    pytest.param(str, "hi", "hi", id="str"),
+    pytest.param(Annotated[str, "note"], "hi", "hi", id="annotated-str"),
+    pytest.param(bytes, b"hi", "b'hi'", id="bytes"),
+    pytest.param(None, None, "None", id="none"),
+    pytest.param(type(None), None, "None", id="none-type"),
+    pytest.param(Any, 3, "3", id="any"),
+]
+if sys.version_info >= (3, 12):
+    TEXT_LIKE_RETURNS += [pytest.param(TypeAliasType("Text", Annotated[str, "note"]), "hi", "hi", id="type-alias")]
+
+
+@pytest.mark.parametrize(("annotation", "value", "text"), TEXT_LIKE_RETURNS)
 async def test_text_like_return_has_no_structured_content_at_2026_07_28(annotation: Any, value: Any, text: str) -> None:
     async def tool_fn() -> Any:
         return value
