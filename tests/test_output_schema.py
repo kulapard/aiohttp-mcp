@@ -17,7 +17,7 @@ from aiohttp_mcp.protocol.registry import Registry, ToolError, _build_output_ada
 from .utils import CONTENT_BLOCKS, content_block_tool
 
 if sys.version_info >= (3, 12):
-    from typing import TypeAliasType
+    from typing import TypeAliasType, TypeVar
 
 # -- Test models --
 
@@ -501,7 +501,12 @@ TEXT_CONTENT_ANNOTATIONS = [
     pytest.param(CheckedText, id="subclass-with-validator"),
 ]
 if sys.version_info >= (3, 12):
-    TEXT_CONTENT_ANNOTATIONS.append(pytest.param(TypeAliasType("Block", TextContent), id="type-alias"))
+    T = TypeVar("T")
+    TEXT_CONTENT_ANNOTATIONS += [
+        pytest.param(TypeAliasType("Block", TextContent), id="type-alias"),
+        pytest.param(TypeAliasType("Block", Annotated["TextContent", "note"]), id="type-alias-forward-ref"),
+        pytest.param(TypeAliasType("Noted", Annotated[T, "note"], type_params=(T,))[TextContent], id="generic-alias"),
+    ]
 
 
 @pytest.mark.parametrize("annotation", TEXT_CONTENT_ANNOTATIONS)
@@ -516,6 +521,24 @@ async def test_content_block_annotated_otherwise_goes_to_content_unchanged(annot
     tools = await registry.list_tools()
     assert tools[0].outputSchema is None
     assert await registry.call_tool_structured("block", {}) == ([TextContent(text="hi")], None)
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="type statement needs Python 3.12")
+@pytest.mark.parametrize("statement", ["type Alias = Alias", "type Alias = MissingName"], ids=["cyclic", "unresolved"])
+async def test_alias_pydantic_cannot_resolve_registers_without_output_schema(statement: str) -> None:
+    namespace: dict[str, Any] = {}
+    exec(statement, namespace)
+
+    async def tool_fn() -> Any:
+        return "hi"
+
+    tool_fn.__annotations__["return"] = namespace["Alias"]
+    registry = Registry()
+    registry.register_tool(tool_fn, name="alias")
+
+    tools = await registry.list_tools()
+    assert tools[0].outputSchema is None
+    assert await registry.call_tool_structured("alias", {}) == ([TextContent(text="hi")], None)
 
 
 def test_structured_content_must_be_an_object() -> None:

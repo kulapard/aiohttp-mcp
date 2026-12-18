@@ -10,9 +10,8 @@ import inspect
 import json as _json_module
 import logging
 import re
-import sys
 import warnings
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Annotated, Any, get_args, get_origin, get_type_hints
 
@@ -40,9 +39,6 @@ from .models import (
     ToolAnnotations,
 )
 from .typedefs import get_fn_name
-
-if sys.version_info >= (3, 12):
-    from typing import TypeAliasType
 
 logger = logging.getLogger(__name__)
 
@@ -505,10 +501,6 @@ def _build_output_adapter(
     if annotation is inspect.Parameter.empty or annotation is Any:
         return None, None, None
 
-    # A content block is the tool's content, not a value to describe with a schema
-    if _is_content_block(fn, annotation):
-        return None, None, None
-
     try:
         adapter = TypeAdapter(annotation)
         schema = adapter.json_schema(mode="serialization")
@@ -519,6 +511,10 @@ def _build_output_adapter(
             annotation,
             exc_info=True,
         )
+        return None, None, None
+
+    # A content block is the tool's content, not a value to describe with a schema
+    if _is_content_block(fn, annotation, adapter.core_schema):
         return None, None, None
 
     # Only use adapter for serialization of structured types (BaseModel, dataclass).
@@ -533,22 +529,21 @@ def _build_output_adapter(
     return schema, serialization_adapter, adapter
 
 
-def _is_content_block(fn: Callable[..., Any], annotation: Any) -> bool:
+def _is_content_block(fn: Callable[..., Any], annotation: Any, core_schema: Mapping[str, Any]) -> bool:
     """Whether a return annotation is a content block, however it is spelled.
 
-    Forward references resolve in the tool's own module. ``Annotated`` metadata and type
-    aliases are looked through: neither changes what the tool returns. pydantic's core
-    schema is no guide here: validators and older pydantic releases wrap a model's schema.
+    Two views, since each misses what the other sees. The annotation, with forward references
+    resolved in the tool's module and ``Annotated`` looked through, holds when a validator or
+    a pydantic release before 2.4 wraps the model in its core schema. pydantic's core schema
+    resolves type aliases, generic ones and forward references inside them included.
     """
     with contextlib.suppress(Exception):  # a callable or a name get_type_hints cannot read
         annotation = get_type_hints(fn, include_extras=True).get("return", annotation)
-    while True:
-        if get_origin(annotation) is Annotated:
-            annotation = get_args(annotation)[0]
-        elif sys.version_info >= (3, 12) and isinstance(annotation, TypeAliasType):
-            annotation = annotation.__value__
-        else:
-            return isinstance(annotation, type) and issubclass(annotation, _CONTENT_TYPES)
+    if get_origin(annotation) is Annotated:
+        annotation = get_args(annotation)[0]
+    if isinstance(annotation, type) and issubclass(annotation, _CONTENT_TYPES):
+        return True
+    return core_schema["type"] == "model" and issubclass(core_schema["cls"], _CONTENT_TYPES)
 
 
 def _build_content(td: ToolDef, result: Any) -> list[Content]:
