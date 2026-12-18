@@ -15,7 +15,7 @@ from pydantic import AnyUrl
 from aiohttp_mcp import AiohttpMCP, AppBuilder, TransportMode, build_mcp_app, setup_mcp_subapp
 from aiohttp_mcp.types import TextContent, TextResourceContents
 
-from .utils import register_mcp_resources, running_tasks_once_settled
+from .utils import InMemoryEventStore, read_body_until, register_mcp_resources, running_tasks_once_settled
 
 logger = logging.getLogger(__name__)
 
@@ -409,3 +409,119 @@ async def test_stateful_server_keeps_serving_after_session_deleted_mid_call() ->
             next_status = response.status
 
     assert (delete_status, next_status) == (200, 200)
+
+
+INITIALIZE = {
+    "jsonrpc": "2.0",
+    "id": 0,
+    "method": "initialize",
+    "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}},
+}
+
+
+def build_resumable_app(event_store: InMemoryEventStore) -> web.Application:
+    """Stateful app with JSON responses and an event store, whose `notify` tool writes to the standalone stream."""
+    mcp = AiohttpMCP(event_store=event_store)
+
+    @mcp.tool()
+    async def notify(text: str) -> str:
+        # A log message that belongs to no request goes to the session's standalone GET stream
+        await mcp.get_context().session.send_log_message(level="info", data=text)
+        return "sent"
+
+    return build_mcp_app(
+        mcp, path=TEST_PATH, transport_mode=TransportMode.STREAMABLE_HTTP, stateless=False, json_response=True
+    )
+
+
+async def open_session(client: TestClient[web.Request, web.Application]) -> dict[str, str]:
+    async with client.post(TEST_PATH, json=INITIALIZE, headers=POST_HEADERS) as response:
+        session_headers = {**POST_HEADERS, "mcp-session-id": response.headers["mcp-session-id"]}
+    initialized = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+    async with client.post(TEST_PATH, json=initialized, headers=session_headers):
+        pass
+    return session_headers
+
+
+async def notify(client: TestClient[web.Request, web.Application], session_headers: dict[str, str], text: str) -> None:
+    # Every session uses request id 1, as clients commonly do
+    call = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "notify", "arguments": {"text": text}},
+    }
+    async with client.post(TEST_PATH, json=call, headers=session_headers) as response:
+        await response.read()
+
+
+def resume_headers(session_headers: dict[str, str], last_event_id: str) -> dict[str, str]:
+    return {**session_headers, "Accept": "text/event-stream", "Last-Event-ID": last_event_id}
+
+
+async def test_resumed_stream_replays_only_own_session_events() -> None:
+    """A session resuming its stream does not receive other sessions' messages (GHSA-cfh4-cr8j-v48j)."""
+    store = InMemoryEventStore()
+    async with TestClient(TestServer(build_resumable_app(store))) as client:
+        alice, bob = await open_session(client), await open_session(client)
+        await notify(client, bob, "bob-1")
+        await notify(client, alice, "alice-secret")
+        await notify(client, bob, "bob-2")
+        async with client.get(TEST_PATH, headers=resume_headers(bob, store.event_id_with("bob-1"))) as response:
+            body = await read_body_until(response, "bob-2")
+
+    assert ("alice-secret" in body, "bob-2" in body) == (False, True)
+
+
+async def test_last_event_id_of_another_session_is_rejected() -> None:
+    store = InMemoryEventStore()
+    async with TestClient(TestServer(build_resumable_app(store))) as client:
+        alice, bob = await open_session(client), await open_session(client)
+        await notify(client, alice, "alice-1")
+        await notify(client, alice, "alice-2")
+        async with client.get(TEST_PATH, headers=resume_headers(bob, store.event_id_with("alice-1"))) as response:
+            status = response.status
+            body = await read_body_until(response, "alice-2", timeout=0.5)
+
+    assert (status, "alice-2" in body) == (400, False)
+
+
+async def test_unknown_last_event_id_is_rejected() -> None:
+    store = InMemoryEventStore()
+    async with TestClient(TestServer(build_resumable_app(store))) as client:
+        bob = await open_session(client)
+        async with client.get(TEST_PATH, headers=resume_headers(bob, "no-such-event")) as response:
+            status = response.status
+
+    assert status == 400
+
+
+async def test_resumed_stream_replays_own_events_then_follows_live() -> None:
+    store = InMemoryEventStore()
+    async with TestClient(TestServer(build_resumable_app(store))) as client:
+        bob = await open_session(client)
+        await notify(client, bob, "bob-1")
+        await notify(client, bob, "bob-2")
+        async with client.get(TEST_PATH, headers=resume_headers(bob, store.event_id_with("bob-1"))) as response:
+            body = await read_body_until(response, "bob-2")
+            # The stream follows live once the replay is sent; messages sent before that are only stored
+            for attempt in range(20):
+                await notify(client, bob, f"bob-live-{attempt}")
+                body += await read_body_until(response, "bob-live", timeout=0.1)
+                if "bob-live" in body:
+                    break
+
+    assert ("bob-2" in body, "bob-live" in body) == (True, True)
+
+
+async def test_event_store_streams_are_scoped_by_session() -> None:
+    store = InMemoryEventStore()
+    async with TestClient(TestServer(build_resumable_app(store))) as client:
+        alice, bob = await open_session(client), await open_session(client)
+        await notify(client, alice, "alice-1")
+        await notify(client, bob, "bob-1")
+
+    assert (store.stream_id_with("alice-1"), store.stream_id_with("bob-1")) == (
+        f"{alice['mcp-session-id']}/_GET_stream",
+        f"{bob['mcp-session-id']}/_GET_stream",
+    )
