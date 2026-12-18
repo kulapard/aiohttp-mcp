@@ -35,7 +35,7 @@ from aiohttp_mcp.protocol.models import (
 from aiohttp_mcp.protocol.typedefs import RequestId
 from aiohttp_mcp.streamable_http import StreamableHTTPServerTransport
 
-from .utils import PATH, request_meta, rpc_headers
+from .utils import PATH, initialize_session, request_meta, rpc_headers
 
 MODERN = "2026-07-28"
 PROTOCOL_VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
@@ -93,6 +93,18 @@ def refused(
     # model_construct: a StartsWith message would not pass validation
     error = ErrorData.model_construct(code=code, message=message, data=data)
     return Refused(status=status, error=error, request_id=request_id)
+
+
+def unsupported_version(request_id: RequestId | None = None) -> Refused:
+    """The refusal of version 2099-01-01 by an application that serves all supported versions."""
+    return refused(
+        HTTPStatus.BAD_REQUEST,
+        UNSUPPORTED_PROTOCOL_VERSION,
+        "Bad Request: Unsupported protocol version: 2099-01-01. "
+        "Supported versions: 2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26",
+        data={"supported": ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"], "requested": "2099-01-01"},
+        request_id=request_id,
+    )
 
 
 class StartsWith:
@@ -159,14 +171,7 @@ class StartsWith:
         ),
         pytest.param(
             Case(headers=rpc_headers("2099-01-01"), body=TOOLS_LIST),
-            refused(
-                HTTPStatus.BAD_REQUEST,
-                UNSUPPORTED_PROTOCOL_VERSION,
-                "Bad Request: Unsupported protocol version: 2099-01-01. "
-                "Supported versions: 2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26",
-                data={"supported": ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"], "requested": "2099-01-01"},
-                request_id=7,
-            ),
+            unsupported_version(request_id=7),
             id="post-unsupported-version",
         ),
         pytest.param(
@@ -183,13 +188,7 @@ class StartsWith:
         ),
         pytest.param(
             Case(headers=rpc_headers("2099-01-01"), body=INITIALIZED),
-            refused(
-                HTTPStatus.BAD_REQUEST,
-                UNSUPPORTED_PROTOCOL_VERSION,
-                "Bad Request: Unsupported protocol version: 2099-01-01. "
-                "Supported versions: 2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26",
-                data={"supported": ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"], "requested": "2099-01-01"},
-            ),
+            unsupported_version(),
             id="post-notification-unsupported-version-has-no-id",
         ),
         pytest.param(
@@ -239,14 +238,7 @@ class StartsWith:
         ),
         pytest.param(
             Case(headers=rpc_headers("2099-01-01"), body=with_params(TOOLS_LIST, request_meta("2099-01-01"))),
-            refused(
-                HTTPStatus.BAD_REQUEST,
-                UNSUPPORTED_PROTOCOL_VERSION,
-                "Bad Request: Unsupported protocol version: 2099-01-01. "
-                "Supported versions: 2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26",
-                data={"supported": ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"], "requested": "2099-01-01"},
-                request_id=7,
-            ),
+            unsupported_version(request_id=7),
             id="post-version-checked-before-meta",
         ),
         pytest.param(
@@ -271,13 +263,7 @@ class StartsWith:
         ),
         pytest.param(
             Case(method="GET", headers=get_headers("2099-01-01")),
-            refused(
-                HTTPStatus.BAD_REQUEST,
-                UNSUPPORTED_PROTOCOL_VERSION,
-                "Bad Request: Unsupported protocol version: 2099-01-01. "
-                "Supported versions: 2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26",
-                data={"supported": ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"], "requested": "2099-01-01"},
-            ),
+            unsupported_version(),
             id="get-unsupported-version",
         ),
         pytest.param(
@@ -287,13 +273,7 @@ class StartsWith:
         ),
         pytest.param(
             Case(method="DELETE", headers={MCP_PROTOCOL_VERSION_HEADER: "2099-01-01"}),
-            refused(
-                HTTPStatus.BAD_REQUEST,
-                UNSUPPORTED_PROTOCOL_VERSION,
-                "Bad Request: Unsupported protocol version: 2099-01-01. "
-                "Supported versions: 2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26",
-                data={"supported": ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"], "requested": "2099-01-01"},
-            ),
+            unsupported_version(),
             id="delete-unsupported-version",
         ),
     ],
@@ -330,6 +310,23 @@ async def test_admission_refuses_before_the_session_check() -> None:
     )
 
 
+async def test_refusal_in_a_live_session_carries_its_session_id() -> None:
+    async with TestClient(TestServer(build_mcp_app(AiohttpMCP(), path=PATH, stateless=False))) as http:
+        session_id = await initialize_session(http, "2025-11-25")
+        response = await http.post(
+            PATH,
+            json=with_params(TOOLS_LIST, {"_meta": {PROTOCOL_VERSION_KEY: "2025-11-25"}}),
+            headers=rpc_headers("2025-11-25", session_id),
+        )
+        body = await response.json()
+
+    assert (response.status, body["error"]["code"], response.headers.get("mcp-session-id")) == (
+        HTTPStatus.BAD_REQUEST,
+        INVALID_PARAMS,
+        session_id,
+    )
+
+
 @pytest.mark.parametrize(
     ("protocol_version", "status", "code"),
     [
@@ -338,6 +335,7 @@ async def test_admission_refuses_before_the_session_check() -> None:
     ],
 )
 async def test_initialize_with_another_sessions_id(protocol_version: str, status: HTTPStatus, code: int) -> None:
+    """On a transport driven directly: through the session manager, a known ID reaches only its own transport."""
     transport = StreamableHTTPServerTransport(
         mcp_session_id="session-a", supported_versions=SUPPORTED_PROTOCOL_VERSIONS
     )

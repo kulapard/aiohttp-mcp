@@ -24,7 +24,8 @@ class ServerMessageMetadata:
     """Metadata attached to a message passed between the transport and the server.
 
     The transport sets ``served_version`` on a client message to the version admission
-    serves it at: the one the request names, or 2025-03-26 if it names none.
+    found: the one the request names, or 2025-03-26 if it names none. In a legacy
+    session the server serves the version agreed at ``initialize`` instead.
     """
 
     related_request_id: RequestId | None = None

@@ -554,30 +554,31 @@ class TestProtocolVersionValidation:
     """Test protocol version validation edge cases."""
 
     async def test_falsy_error_response_is_still_returned(
-        self, transport_stateless: StreamableHTTPServerTransport, monkeypatch: pytest.MonkeyPatch
+        self, transport_stateful: StreamableHTTPServerTransport, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """aiohttp < 3.10 responses are empty mappings, so an error response is falsy."""
+        """aiohttp < 3.10 responses are empty mappings, so a session check's error response is falsy."""
 
         class FalsyResponse(web.Response):
             def __bool__(self) -> bool:
                 return False
 
         monkeypatch.setattr(
-            transport_stateless,
+            transport_stateful,
             "_create_error_response",
             lambda message, status, *args, **kwargs: FalsyResponse(status=status),
         )
+        # Admitted, then refused by the session check for its missing session ID
         request = create_mock_request(
             method="POST",
             headers={
                 "accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}",
                 "content-type": CONTENT_TYPE_JSON,
-                MCP_PROTOCOL_VERSION_HEADER: "1999-01-01",
+                MCP_PROTOCOL_VERSION_HEADER: "2025-03-26",
             },
             body_text='{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}',
         )
-        async with transport_stateless.connect():
-            response = await asyncio.wait_for(transport_stateless.handle_request(request), 2)
+        async with transport_stateful.connect():
+            response = await asyncio.wait_for(transport_stateful.handle_request(request), 2)
             assert response.status == HTTPStatus.BAD_REQUEST
 
     async def test_unsupported_protocol_version(self, transport_stateless: StreamableHTTPServerTransport) -> None:

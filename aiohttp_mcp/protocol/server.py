@@ -149,8 +149,9 @@ class MCPServer:
                     )
                     return
 
-                # The version agreed at initialize wins in a legacy session (2025-11-25, Transports, Protocol Version
-                # Header); a message from outside a transport carries no served version
+                # In a legacy session the version agreed at initialize wins over the header: a project decision, as
+                # 2025-11-25 (Transports, Protocol Version Header) relies on it only when the header is missing. A
+                # message from outside a transport carries no served version
                 version = negotiated_version or served_version or DEFAULT_NEGOTIATED_VERSION
 
                 if method == "ping":

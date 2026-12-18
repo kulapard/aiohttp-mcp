@@ -65,7 +65,7 @@ async def admit(request: web.Request, supported_versions: list[str]) -> Admitted
     """
     if request.method == "POST":
         return await _admit_post(request, supported_versions)
-    if request.method == "GET" and not _accepted_types(request)[1]:
+    if request.method == "GET" and not _accepts_sse(request):
         return _refused(HTTPStatus.NOT_ACCEPTABLE, "Not Acceptable: Client must accept text/event-stream")
     served_version = _served_version(request, supported_versions, request_id=None)
     if isinstance(served_version, Refused):
@@ -74,8 +74,7 @@ async def admit(request: web.Request, supported_versions: list[str]) -> Admitted
 
 
 async def _admit_post(request: web.Request, supported_versions: list[str]) -> Admitted | Refused:
-    has_json, has_sse = _accepted_types(request)
-    if not (has_json and has_sse):
+    if not (_accepts_json(request) and _accepts_sse(request)):
         return _refused(
             HTTPStatus.NOT_ACCEPTABLE,
             "Not Acceptable: Client must accept both application/json and text/event-stream",
@@ -157,13 +156,16 @@ def _check_request_meta(request: web.Request, rpc_request: JSONRPCRequest) -> Re
     return None
 
 
-def _accepted_types(request: web.Request) -> tuple[bool, bool]:
-    """Whether the Accept header lists application/json and text/event-stream."""
-    accept_header = request.headers.get("accept", "")
-    accept_types = [media_type.strip() for media_type in accept_header.split(",")]
-    has_json = any(media_type.startswith(CONTENT_TYPE_JSON) for media_type in accept_types)
-    has_sse = any(media_type.startswith(CONTENT_TYPE_SSE) for media_type in accept_types)
-    return has_json, has_sse
+def _accepts_json(request: web.Request) -> bool:
+    return any(media_type.startswith(CONTENT_TYPE_JSON) for media_type in _accepted_types(request))
+
+
+def _accepts_sse(request: web.Request) -> bool:
+    return any(media_type.startswith(CONTENT_TYPE_SSE) for media_type in _accepted_types(request))
+
+
+def _accepted_types(request: web.Request) -> list[str]:
+    return [media_type.strip() for media_type in request.headers.get("accept", "").split(",")]
 
 
 def _is_json_content(request: web.Request) -> bool:
