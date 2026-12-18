@@ -221,20 +221,28 @@ class StreamableHTTPSessionManager:
             async with http_transport.connect() as streams:
                 read_stream, write_stream = streams
                 task_status.started()
-                await self.server.run(
-                    read_stream,
-                    write_stream,
-                    self.server.create_initialization_options(),
-                    stateless=True,
-                )
+                # The server task shares the manager's task group: an exception escaping it
+                # would cancel every other session and the task that runs the manager
+                try:
+                    await self.server.run(
+                        read_stream,
+                        write_stream,
+                        self.server.create_initialization_options(),
+                        stateless=True,
+                    )
+                except Exception:
+                    logger.exception("Stateless server task crashed")
 
         # Assert task group is not None for type checking
         assert self._task_group is not None
-        # Start the server task
-        await self._task_group.start(run_stateless_server)
-
-        # Handle the HTTP request and return the response
-        return await http_transport.handle_request(request)
+        # The server task ends only when the transport's streams close, so terminate the
+        # transport after every request, even one that failed or was cancelled
+        try:
+            await self._task_group.start(run_stateless_server)
+            return await http_transport.handle_request(request)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await http_transport._terminate_session()
 
     async def _handle_stateful_request(
         self,
@@ -296,23 +304,40 @@ class StreamableHTTPSessionManager:
                     async with http_transport.connect() as streams:
                         read_stream, write_stream = streams
                         task_status.started()
-                        await self.server.run(
-                            read_stream,
-                            write_stream,
-                            self.server.create_initialization_options(),
-                            stateless=False,  # Stateful mode
-                        )
+                        # An exception escaping the server task would cancel the manager's task group
+                        try:
+                            await self.server.run(
+                                read_stream,
+                                write_stream,
+                                self.server.create_initialization_options(),
+                                stateless=False,  # Stateful mode
+                            )
+                        except Exception:
+                            logger.exception("Session %s crashed", new_session_id)
 
                 # Assert task group is not None for type checking
                 assert self._task_group is not None
-                # Start the server task
-                await self._task_group.start(run_server)
-
-                # Handle the HTTP request and return the response
-                return await http_transport.handle_request(request)
+                # A request that opens no session (refused, failed or cancelled) must not
+                # leave the session and its server task behind
+                try:
+                    await self._task_group.start(run_server)
+                    response = await http_transport.handle_request(request)
+                except BaseException:
+                    await self._discard_session(http_transport)
+                    raise
+                if response.status >= HTTPStatus.BAD_REQUEST:
+                    await self._discard_session(http_transport)
+                return response
         else:
             # Invalid session ID
             return web.Response(
                 text="Bad Request: No valid session ID provided",
                 status=HTTPStatus.BAD_REQUEST,
             )
+
+    async def _discard_session(self, transport: StreamableHTTPServerTransport) -> None:
+        """Forget a session and close its transport's streams, which ends its server task."""
+        assert transport.mcp_session_id is not None
+        self._server_instances.pop(transport.mcp_session_id, None)
+        with anyio.CancelScope(shield=True):
+            await transport._terminate_session()

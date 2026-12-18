@@ -66,7 +66,7 @@ Related Test Files:
 import asyncio
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from http import HTTPStatus
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -95,7 +95,7 @@ from aiohttp_mcp.streamable_http import (
 from aiohttp_mcp.streamable_http_manager import StreamableHTTPSessionManager
 from aiohttp_mcp.transport import EventType
 
-from .utils import register_mcp_resources
+from .utils import register_mcp_resources, running_tasks_once_settled
 
 logger = logging.getLogger(__name__)
 
@@ -620,6 +620,34 @@ class TestStreamableHTTPSessionManager:
             # This should create a fresh transport for each request
             response = await session_manager_stateless.handle_request(request)
             assert isinstance(response, web.StreamResponse)
+
+    @pytest.mark.parametrize("stateless", [True, False])
+    async def test_cancelled_request_leaves_no_running_task(self, mcp_server: Server[Any], stateless: bool) -> None:
+        """A request cancelled before its response leaves no server task or session behind."""
+        manager = StreamableHTTPSessionManager(server=mcp_server, stateless=stateless)
+        reading_body = anyio.Event()
+
+        async def read_body_forever() -> str:
+            reading_body.set()
+            await anyio.sleep_forever()
+            return ""
+
+        request = create_mock_request(
+            method="POST",
+            headers={"accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}", "content-type": CONTENT_TYPE_JSON},
+        )
+        request.text = read_body_forever
+
+        async with manager.run():
+            tasks_before = len(asyncio.all_tasks())
+            request_task = asyncio.create_task(manager.handle_request(request))
+            await reading_body.wait()
+            request_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await request_task
+            tasks_after = await running_tasks_once_settled(tasks_before)
+
+        assert tasks_after == tasks_before
 
     async def test_stateful_new_session_creation(self, session_manager_stateful: StreamableHTTPSessionManager) -> None:
         """Test creation of new session in stateful mode."""

@@ -1,3 +1,5 @@
+import asyncio
+
 from aiohttp_mcp import AiohttpMCP
 
 
@@ -23,3 +25,12 @@ def register_mcp_resources(mcp: AiohttpMCP) -> None:
     def echo_prompt(message: str) -> str:
         """Create an echo prompt"""
         return f"Please process this message: {message}"
+
+
+async def running_tasks_once_settled(floor: int) -> int:
+    """Count running tasks, giving tasks that are ending a moment to finish."""
+    for _ in range(50):
+        if len(asyncio.all_tasks()) <= floor:
+            break
+        await asyncio.sleep(0.02)
+    return len(asyncio.all_tasks())

@@ -1,10 +1,12 @@
+import asyncio
 import logging
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
-from aiohttp import web
+from aiohttp import TCPConnector, web
 from aiohttp.test_utils import TestClient, TestServer
 from mcp import ClientSession
 from mcp.client.sse import sse_client
@@ -13,7 +15,7 @@ from pydantic import AnyUrl
 from aiohttp_mcp import AiohttpMCP, AppBuilder, TransportMode, build_mcp_app, setup_mcp_subapp
 from aiohttp_mcp.types import TextContent, TextResourceContents
 
-from .utils import register_mcp_resources
+from .utils import register_mcp_resources, running_tasks_once_settled
 
 logger = logging.getLogger(__name__)
 
@@ -277,3 +279,133 @@ async def test_setup_routes_with_empty_path() -> None:
     # Verify routes are set up with empty path
     assert has_route(app, "GET", "")
     assert has_route(app, "POST", "")
+
+
+POST_HEADERS = {"Accept": "application/json, text/event-stream", "MCP-Protocol-Version": "2025-06-18"}
+TOOLS_LIST = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+
+
+@pytest.mark.parametrize(
+    ("stateless", "method", "request_kwargs", "expected_status"),
+    [
+        pytest.param(True, "PUT", {}, 405, id="stateless-put"),
+        pytest.param(True, "POST", {"json": TOOLS_LIST}, 200, id="stateless-post"),
+        pytest.param(True, "DELETE", {}, 405, id="stateless-delete"),
+        pytest.param(False, "PUT", {}, 405, id="stateful-put-without-session"),
+        pytest.param(False, "POST", {"json": TOOLS_LIST}, 400, id="stateful-post-without-session"),
+        pytest.param(False, "DELETE", {}, 400, id="stateful-delete-without-session"),
+    ],
+)
+async def test_streamable_http_request_without_session_leaves_no_running_task(
+    stateless: bool,
+    method: str,
+    request_kwargs: dict[str, Any],
+    expected_status: int,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A Streamable HTTP request that establishes no session leaves no server task behind (GHSA-2xrh-jj4r-4wmm)."""
+    mcp = AiohttpMCP()
+    app = build_mcp_app(mcp, path=TEST_PATH, transport_mode=TransportMode.STREAMABLE_HTTP, stateless=stateless)
+    # A connection per request: its handler task ends with it, so only leaked tasks remain afterwards
+    async with TestClient(TestServer(app), connector=TCPConnector(force_close=True)) as client:
+        tasks_before = len(asyncio.all_tasks())
+        statuses = []
+        for _ in range(3):
+            async with client.request(method, TEST_PATH, headers=POST_HEADERS, **request_kwargs) as response:
+                await response.read()
+                statuses.append(response.status)
+        tasks_after = await running_tasks_once_settled(tasks_before)
+
+    errors = [record.getMessage() for record in caplog.records if record.levelno >= logging.ERROR]
+    assert (statuses, tasks_after, errors) == ([expected_status] * 3, tasks_before, [])
+
+
+@pytest.mark.parametrize("json_response", [False, True], ids=["sse", "json"])
+async def test_stateless_server_keeps_serving_after_client_leaves_mid_call(json_response: bool) -> None:
+    """Closing the transport of a request whose tool is still running does not stop the server."""
+    mcp = AiohttpMCP()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    @mcp.tool()
+    async def slow() -> str:
+        entered.set()
+        await release.wait()
+        await mcp.get_context().info("sent after the client left")
+        return "done"
+
+    app = build_mcp_app(
+        mcp, path=TEST_PATH, transport_mode=TransportMode.STREAMABLE_HTTP, stateless=True, json_response=json_response
+    )
+    call_slow = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "slow", "arguments": {}}}
+
+    async with TestClient(TestServer(app)) as client:
+        tasks_before = len(asyncio.all_tasks())
+
+        async def call() -> None:
+            async with client.post(TEST_PATH, json=call_slow, headers=POST_HEADERS) as response:
+                await response.read()
+
+        call_task = asyncio.create_task(call())
+        await asyncio.wait_for(entered.wait(), 5)
+        call_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await call_task
+        release.set()
+        tasks_after_call = await running_tasks_once_settled(tasks_before)
+
+        async with client.post(TEST_PATH, json=TOOLS_LIST, headers=POST_HEADERS) as response:
+            next_status = response.status
+            await response.read()
+
+    assert (tasks_after_call, next_status) == (tasks_before, 200)
+
+
+async def test_stateful_server_keeps_serving_after_session_deleted_mid_call() -> None:
+    """Deleting a session whose tool is still running does not stop the server."""
+    mcp = AiohttpMCP()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    @mcp.tool()
+    async def slow() -> str:
+        entered.set()
+        await release.wait()
+        await mcp.get_context().info("sent after the session ended")
+        return "done"
+
+    # JSON responses: in SSE mode the initialize response carries no session ID
+    app = build_mcp_app(mcp, path=TEST_PATH, transport_mode=TransportMode.STREAMABLE_HTTP, json_response=True)
+    initialize = {
+        "jsonrpc": "2.0",
+        "id": 0,
+        "method": "initialize",
+        "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}},
+    }
+    call_slow = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "slow", "arguments": {}}}
+
+    async with TestClient(TestServer(app)) as client:
+        async with client.post(TEST_PATH, json=initialize, headers=POST_HEADERS) as response:
+            session_headers = {**POST_HEADERS, "mcp-session-id": response.headers["mcp-session-id"]}
+        initialized = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+        async with client.post(TEST_PATH, json=initialized, headers=session_headers):
+            pass
+        tasks_before_call = len(asyncio.all_tasks())
+
+        async def call() -> None:
+            async with client.post(TEST_PATH, json=call_slow, headers=session_headers) as response:
+                await response.read()
+
+        call_task = asyncio.create_task(call())
+        await asyncio.wait_for(entered.wait(), 5)
+        async with client.delete(TEST_PATH, headers=session_headers) as response:
+            delete_status = response.status
+        release.set()
+        with suppress(asyncio.CancelledError):
+            await call_task
+        await running_tasks_once_settled(tasks_before_call)
+
+        async with client.post(TEST_PATH, json=initialize, headers=POST_HEADERS) as response:
+            next_status = response.status
+
+    assert (delete_status, next_status) == (200, 200)

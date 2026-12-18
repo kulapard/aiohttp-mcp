@@ -1001,7 +1001,7 @@ class StreamableHTTPServerTransport:
         # Start a task group for message routing
         async with anyio.create_task_group() as tg:
             # Create a message router that distributes messages to request streams
-            async def message_router() -> None:
+            async def message_router() -> None:  # noqa: C901
                 try:
                     async for session_message in write_stream_reader:
                         # Determine which request stream(s) should receive this message
@@ -1053,6 +1053,12 @@ class StreamableHTTPServerTransport:
                                 "Still processing message as the client might reconnect and replay.",
                                 request_stream_id,
                             )
+                except anyio.ClosedResourceError:
+                    # Terminating the transport closes the stream this router reads
+                    if self._terminated:
+                        logger.debug("Message router stopped: transport terminated")
+                    else:
+                        logger.exception("Unexpected closure of write stream in message router")
                 except Exception as e:
                     logger.exception("Error in message router: %s", e)
 
