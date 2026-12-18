@@ -532,17 +532,18 @@ def _build_output_adapter(
 def _is_content_block(fn: Callable[..., Any], annotation: Any, core_schema: Mapping[str, Any]) -> bool:
     """Whether a return annotation is a content block, however it is spelled.
 
-    Two views, since each misses what the other sees. The annotation, with forward references
-    resolved in the tool's module and ``Annotated`` looked through, holds when a validator or
-    a pydantic release before 2.4 wraps the model in its core schema. pydantic's core schema
-    resolves type aliases, generic ones and forward references inside them included.
+    The annotation decides when it resolves to a class: forward references are resolved in
+    the tool's module and ``Annotated`` is looked through. That holds when a validator or a
+    pydantic release before 2.4 wraps the model in its core schema, and when the tool's own
+    class shares a content block's name, which pydantic may resolve in this module instead.
+    Anything else, such as a type alias, generic or not, is settled by pydantic's core schema.
     """
     with contextlib.suppress(Exception):  # a callable or a name get_type_hints cannot read
         annotation = get_type_hints(fn, include_extras=True).get("return", annotation)
     if get_origin(annotation) is Annotated:
         annotation = get_args(annotation)[0]
-    if isinstance(annotation, type) and issubclass(annotation, _CONTENT_TYPES):
-        return True
+    if isinstance(annotation, type):
+        return issubclass(annotation, _CONTENT_TYPES)
     return core_schema["type"] == "model" and issubclass(core_schema["cls"], _CONTENT_TYPES)
 
 

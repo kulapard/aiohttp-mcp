@@ -5,7 +5,7 @@ import inspect
 import json
 import sys
 from collections.abc import Callable
-from typing import Annotated, Any
+from typing import Annotated, Any, TypedDict
 
 import pytest
 from pydantic import AfterValidator, BaseModel, TypeAdapter, model_validator
@@ -539,6 +539,25 @@ async def test_alias_pydantic_cannot_resolve_registers_without_output_schema(sta
     tools = await registry.list_tools()
     assert tools[0].outputSchema is None
     assert await registry.call_tool_structured("alias", {}) == ([TextContent(text="hi")], None)
+
+
+async def test_own_class_named_like_a_content_block_is_not_one() -> None:
+    # A tool module with its own TextContent, which registry.py's namespace must not override
+    namespace: dict[str, Any] = {"Annotated": Annotated, "TypedDict": TypedDict}
+    exec(
+        "class TextContent(TypedDict):\n"
+        "    text: str\n"
+        "\n"
+        "async def own() -> Annotated['TextContent', 'note']:\n"
+        "    return {'text': 'hi'}\n",
+        namespace,
+    )
+    registry = Registry()
+    registry.register_tool(namespace["own"])
+
+    tools = await registry.list_tools()
+    _, structured = await registry.call_tool_structured("own", {})
+    assert (tools[0].outputSchema is not None, structured is not None) == (True, True)
 
 
 def test_structured_content_must_be_an_object() -> None:
