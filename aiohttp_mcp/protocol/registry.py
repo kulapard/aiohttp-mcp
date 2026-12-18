@@ -242,6 +242,7 @@ class Registry:
         A tool that advertises an ``outputSchema`` at ``version`` returns its value as ``structuredContent`` and, as
         2026-07-28 (Tools, Structured Content) recommends, its serialized JSON as the one text block. Clients reject a
         result without it for such tools, so a return value that does not match the schema is a tool error.
+        A ``ResourceLink`` stays a block: only serialization for a 2025-03-26 client turns it into text.
         """
         _check_version(version)
         td, result = await self._call_tool(name, arguments)

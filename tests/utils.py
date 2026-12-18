@@ -23,7 +23,7 @@ from aiohttp_mcp.protocol.models import (
 
 PATH = "/mcp"
 
-# One block of each content type, keyed by test id, with the JSON a client gets for it
+# One block of each content type, keyed by test id, with the JSON a client gets for it at 2025-06-18 or later
 CONTENT_BLOCKS: dict[str, tuple[Content, dict[str, Any]]] = {
     "text": (TextContent(text="hi"), {"type": "text", "text": "hi"}),
     "image": (
@@ -43,6 +43,18 @@ CONTENT_BLOCKS: dict[str, tuple[Content, dict[str, Any]]] = {
         {"type": "resource_link", "name": "notes", "uri": "file:///notes.txt"},
     ),
 }
+# 2025-03-26 has no resource_link block: a client at that version gets the link as a text block (issue #152)
+RESOURCE_LINK_AS_TEXT = {"type": "text", "text": "notes: file:///notes.txt"}
+
+
+def content_block_wire(name: str, protocol_version: str | None) -> dict[str, Any]:
+    """The JSON a client at ``protocol_version`` gets for the ``CONTENT_BLOCKS`` entry ``name``.
+
+    ``None`` stands for a request without an ``MCP-Protocol-Version`` header, which is served at 2025-03-26.
+    """
+    if name == "resource-link" and protocol_version in (None, "2025-03-26"):
+        return RESOURCE_LINK_AS_TEXT
+    return CONTENT_BLOCKS[name][1]
 
 
 # A recursive model: its JSON Schema has a $ref at the root. No docstring, which would enter the schema

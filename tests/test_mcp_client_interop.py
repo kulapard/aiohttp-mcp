@@ -29,7 +29,13 @@ from pydantic import BaseModel, Field, TypeAdapter
 
 from aiohttp_mcp import AiohttpMCP, AppBuilder, InMemoryEventStore, build_mcp_app, get_current_context, setup_mcp_subapp
 from aiohttp_mcp.protocol.messages import EventMessage, EventStore, SessionMessage
-from aiohttp_mcp.protocol.models import MCP_PROTOCOL_VERSION_HEADER, JSONRPCMessage, JSONRPCResponse
+from aiohttp_mcp.protocol.models import (
+    MCP_PROTOCOL_VERSION_HEADER,
+    GetPromptResult,
+    JSONRPCMessage,
+    JSONRPCResponse,
+    PromptMessage,
+)
 from aiohttp_mcp.protocol.models import TextContent as ServerTextContent
 from aiohttp_mcp.streamable_http import GET_STREAM_KEY, StreamableHTTPServerTransport
 from aiohttp_mcp.streamable_http_manager import DEFAULT_SESSION_IDLE_TIMEOUT, StreamableHTTPSessionManager
@@ -41,6 +47,7 @@ from .utils import (
     PATH,
     Node,
     add_content_block_tools,
+    content_block_wire,
     initialize_session,
     rpc_headers,
     rpc_params,
@@ -577,7 +584,48 @@ async def test_content_block_tool_returns_the_block_over_http(protocol_version: 
             results.append((result["content"], result["isError"], "structuredContent" in result))
 
     assert [(t["name"], "outputSchema" in t) for t in tools] == [(name, False) for name in CONTENT_BLOCKS]
-    assert results == [([wire], False, False) for _, wire in CONTENT_BLOCKS.values()]
+    assert results == [([content_block_wire(name, protocol_version)], False, False) for name in CONTENT_BLOCKS]
+
+
+def build_resource_link_prompt_app() -> web.Application:
+    mcp = AiohttpMCP()
+    link, _ = CONTENT_BLOCKS["resource-link"]
+
+    @mcp.prompt()
+    async def notes() -> GetPromptResult:
+        return GetPromptResult(
+            description="Read the notes",
+            messages=[
+                PromptMessage(role="user", content=ServerTextContent(text="Summarize these notes")),
+                PromptMessage(role="assistant", content=link),
+            ],
+        )
+
+    return build_mcp_app(mcp, path=PATH, stateless=True, json_response=True)
+
+
+@pytest.mark.parametrize("protocol_version", [None, "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"])
+async def test_prompt_message_with_a_resource_link_over_http(protocol_version: str | None) -> None:
+    async with TestClient(TestServer(build_resource_link_prompt_app())) as http:
+        response = await http.post(
+            PATH,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "prompts/get",
+                "params": rpc_params(protocol_version, {"name": "notes"}),
+            },
+            headers=rpc_headers(protocol_version),
+        )
+        result = (await response.json())["result"]
+
+    assert {k: result[k] for k in ("description", "messages")} == {
+        "description": "Read the notes",
+        "messages": [
+            {"role": "user", "content": {"type": "text", "text": "Summarize these notes"}},
+            {"role": "assistant", "content": content_block_wire("resource-link", protocol_version)},
+        ],
+    }
 
 
 @pytest.mark.parametrize(("mode", "expected_version"), [("auto", "2026-07-28"), ("legacy", "2025-11-25")])

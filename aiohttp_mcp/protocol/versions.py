@@ -12,12 +12,15 @@ from pydantic import AnyUrl, BaseModel, ConfigDict, Field
 from .models import (
     LATEST_PROTOCOL_VERSION,
     Annotations,
+    GetPromptResult,
     Icon,
     Implementation,
     Prompt,
     PromptArgument,
     Resource,
+    ResourceLink,
     ResourceTemplate,
+    TextContent,
     Tool,
     ToolAnnotations,
 )
@@ -25,7 +28,8 @@ from .models import (
 # ============================================================================
 # 2025-03-26 response models
 # Original spec: no title/icons/outputSchema/execution on Tool,
-# no title/icons/websiteUrl/description on Implementation, etc.
+# no title/icons/websiteUrl/description on Implementation, no resource_link
+# content block (dump_for_version sends it as text), etc.
 # ============================================================================
 
 
@@ -240,12 +244,40 @@ _VERSION_MODELS: dict[tuple[type[BaseModel], str], type[BaseModel]] = {
 }
 
 
+def _resource_link_as_text(link: ResourceLink) -> TextContent:
+    """The block a 2025-03-26 client gets for ``link``: that revision has no resource_link content block.
+
+    The spec does not say what replaces it. A text block that names the link keeps it visible to the model,
+    where dropping it could leave a tool result with no content (issue #152).
+    """
+    return TextContent(text=f"{link.name}: {link.uri}")
+
+
+def _without_resource_links(obj: BaseModel) -> BaseModel:
+    """``obj`` with a resource_link block, alone or as a prompt message's content, replaced by a text block."""
+    if isinstance(obj, ResourceLink):
+        return _resource_link_as_text(obj)
+    if isinstance(obj, GetPromptResult):
+        messages = [
+            m.model_copy(update={"content": _resource_link_as_text(m.content)})
+            if isinstance(m.content, ResourceLink)
+            else m
+            for m in obj.messages
+        ]
+        return obj.model_copy(update={"messages": messages})
+    return obj
+
+
 def dump_for_version(obj: BaseModel, version: str) -> dict[str, Any]:
     """Serialize a pydantic model using the appropriate version-specific model.
 
     For the latest version, dumps directly. For older versions, validates the
     data through a version-specific model that only contains supported fields.
+    At 2025-03-26 a resource_link block, alone or in a prompt message, goes out
+    as a text block.
     """
+    if version == "2025-03-26":
+        obj = _without_resource_links(obj)
     if version == LATEST_PROTOCOL_VERSION:
         return obj.model_dump(mode="json", by_alias=True, exclude_none=True)
 
