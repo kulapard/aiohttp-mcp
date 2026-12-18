@@ -1,11 +1,13 @@
 """Tests for structured return types (BaseModel, dataclass) and outputSchema generation."""
 
 import dataclasses
+import datetime
+import enum
 import inspect
 import json
 import sys
 from collections.abc import Callable, Iterable, Sequence
-from typing import Annotated, Any, TypedDict
+from typing import Annotated, Any, Literal, TypedDict
 
 import pytest
 from pydantic import AfterValidator, BaseModel, TypeAdapter, model_validator
@@ -14,7 +16,7 @@ from aiohttp_mcp import AiohttpMCP, CallToolResult
 from aiohttp_mcp.protocol.models import Content, TextContent
 from aiohttp_mcp.protocol.registry import Registry, ToolError, _build_output_adapter, _build_structured_content
 
-from .utils import CONTENT_BLOCKS, content_block_tool
+from .utils import CONTENT_BLOCKS, MAYBE_COUNT_SCHEMA, NODE_SCHEMA, Node, content_block_tool
 
 if sys.version_info >= (3, 12):
     from typing import TypeAliasType, TypeVar
@@ -632,16 +634,45 @@ def flag() -> bool:
     return True
 
 
+def maybe_name(name: str | None = "hi") -> str | None:
+    return name
+
+
+def choice() -> Literal["a", "b"]:
+    return "a"
+
+
+class Color(enum.StrEnum):
+    RED = "red"
+
+
+def color() -> Color:
+    return Color.RED
+
+
+def day() -> datetime.date:
+    return datetime.date(2027, 1, 1)
+
+
 # Tool, arguments, outputSchema at 2026-07-28, legacy content, structuredContent and its JSON text at 2026-07-28
 NON_OBJECT_RESULTS = [
-    pytest.param(
-        maybe_count, {}, {"anyOf": [{"type": "integer"}, {"type": "null"}]}, ["None"], None, "null", id="none"
-    ),
-    pytest.param(maybe_count, {"n": 3}, {"anyOf": [{"type": "integer"}, {"type": "null"}]}, ["3"], 3, "3", id="int"),
+    pytest.param(maybe_count, {}, MAYBE_COUNT_SCHEMA, ["None"], None, "null", id="none"),
+    pytest.param(maybe_count, {"n": 3}, MAYBE_COUNT_SCHEMA, ["3"], 3, "3", id="int"),
     pytest.param(
         tags, {}, {"items": {"type": "string"}, "type": "array"}, ["a", "b"], ["a", "b"], '["a","b"]', id="list"
     ),
     pytest.param(flag, {}, {"type": "boolean"}, ["True"], True, "true", id="bool"),
+    # Only str itself is left without a schema: types whose value is a string get one, and quoted JSON text
+    pytest.param(
+        maybe_name, {}, {"anyOf": [{"type": "string"}, {"type": "null"}]}, ["hi"], "hi", '"hi"', id="optional-str"
+    ),
+    pytest.param(choice, {}, {"enum": ["a", "b"], "type": "string"}, ["a"], "a", '"a"', id="literal"),
+    pytest.param(
+        color, {}, {"enum": ["red"], "title": "Color", "type": "string"}, ["red"], "red", '"red"', id="str-enum"
+    ),
+    pytest.param(
+        day, {}, {"format": "date", "type": "string"}, ["2027-01-01"], "2027-01-01", '"2027-01-01"', id="date"
+    ),
 ]
 
 
@@ -659,27 +690,6 @@ async def test_non_object_return_is_structured_only_at_2026_07_28(
     assert schemas == [None, None, None, None, schema]
     assert legacy == [{"content": [TextContent(text=t) for t in legacy_text]}] * 3
     assert modern == {"content": [TextContent(text=text)], "structuredContent": structured}
-
-
-class Node(BaseModel):
-    value: int
-    children: list["Node"] = []
-
-
-NODE_SCHEMA = {
-    "$defs": {
-        "Node": {
-            "properties": {
-                "value": {"title": "Value", "type": "integer"},
-                "children": {"default": [], "items": {"$ref": "#/$defs/Node"}, "title": "Children", "type": "array"},
-            },
-            "required": ["value"],
-            "title": "Node",
-            "type": "object",
-        }
-    },
-    "$ref": "#/$defs/Node",
-}
 
 
 async def test_recursive_model_is_structured_only_at_2026_07_28() -> None:
@@ -777,7 +787,7 @@ async def test_value_not_matching_a_non_object_schema_is_a_tool_error_only_at_20
 
 
 @pytest.mark.parametrize("method", ["list_tools", "call_tool"])
-async def test_unsupported_version_is_rejected(method: str) -> None:
+async def test_unknown_version_is_rejected(method: str) -> None:
     mcp = AiohttpMCP()
 
     @mcp.tool()
@@ -785,10 +795,35 @@ async def test_unsupported_version_is_rejected(method: str) -> None:
         raise AssertionError("must not run")
 
     call = mcp.list_tools(version="2099-01-01") if method == "list_tools" else mcp.call_tool("count", {}, "2099-01-01")
-    with pytest.raises(
-        ValueError, match=r"Unsupported protocol version: 2099-01-01\. Supported versions: 2026-07-28, "
-    ):
+    with pytest.raises(ValueError, match=r"Unknown protocol version: 2099-01-01\. Known versions: 2026-07-28, "):
         await call
+
+
+class Note(BaseModel):
+    body: TextContent
+
+
+@pytest.mark.parametrize(
+    ("annotation", "value"),
+    [
+        pytest.param(dict[str, TextContent], {"note": HI}, id="dict"),
+        pytest.param(Note, Note(body=HI), id="model-field"),
+    ],
+)
+async def test_content_block_inside_an_object_keeps_its_object_schema(annotation: Any, value: Any) -> None:
+    async def tool_fn() -> Any:
+        return value
+
+    tool_fn.__annotations__["return"] = annotation
+    mcp = AiohttpMCP()
+    mcp.add_tool(tool_fn, name="tool")
+
+    versions = ["2025-06-18", "2025-11-25", "2026-07-28"]
+    schemas = [(await mcp.list_tools(version=v))[0].outputSchema for v in versions]
+    results = [await mcp.call_tool("tool", {}, version=v) for v in versions]
+
+    assert [schema and schema["type"] for schema in schemas] == ["object"] * 3
+    assert ["structuredContent" in result for result in results] == [True] * 3
 
 
 def test_structured_content_must_be_an_object() -> None:

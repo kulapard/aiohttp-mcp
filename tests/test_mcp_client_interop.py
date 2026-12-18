@@ -36,7 +36,10 @@ from aiohttp_mcp.streamable_http_manager import DEFAULT_SESSION_IDLE_TIMEOUT, St
 
 from .utils import (
     CONTENT_BLOCKS,
+    MAYBE_COUNT_SCHEMA,
+    NODE_SCHEMA,
     PATH,
+    Node,
     add_content_block_tools,
     initialize_session,
     rpc_headers,
@@ -403,28 +406,8 @@ async def test_output_made_invalid_after_construction_is_a_tool_error() -> None:
     assert (result.is_error, result.structured_content) == (True, None)
 
 
-class Node(BaseModel):
-    value: int
-    children: list["Node"] = []
-
-
 NODE = {"value": 1, "children": [{"value": 2, "children": []}]}
 NODE_TEXT = '{"value":1,"children":[{"value":2,"children":[]}]}'
-MAYBE_COUNT_SCHEMA = {"anyOf": [{"type": "integer"}, {"type": "null"}]}
-NODE_SCHEMA = {
-    "$defs": {
-        "Node": {
-            "properties": {
-                "value": {"title": "Value", "type": "integer"},
-                "children": {"default": [], "items": {"$ref": "#/$defs/Node"}, "title": "Children", "type": "array"},
-            },
-            "required": ["value"],
-            "title": "Node",
-            "type": "object",
-        }
-    },
-    "$ref": "#/$defs/Node",
-}
 
 
 def build_structured_app_builder(*, stateless: bool, json_response: bool) -> AppBuilder:

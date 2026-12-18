@@ -183,7 +183,7 @@ class AiohttpMCP:
         """List all available tools, each with the ``outputSchema`` a client at protocol ``version`` gets.
 
         Without a version a tool has the schema a legacy version gets: only one with ``type: "object"`` at the root.
-        An unsupported version raises ``ValueError``.
+        A version the library does not know raises ``ValueError``.
         """
         return await self._registry.list_tools(version)
 
@@ -200,7 +200,7 @@ class AiohttpMCP:
         return await self._registry.list_prompts()
 
     @overload
-    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Sequence[Content]: ...
+    async def call_tool(self, name: str, arguments: dict[str, Any], version: None = None) -> Sequence[Content]: ...
 
     @overload
     async def call_tool(self, name: str, arguments: dict[str, Any], version: str) -> CallToolResult: ...
@@ -211,8 +211,8 @@ class AiohttpMCP:
         """Call a tool by name with arguments.
 
         Without a version, returns the content a 2025-03-26 client gets. With a protocol ``version``, returns the
-        ``content`` and ``structuredContent`` a client at that version gets. An unsupported version raises
-        ``ValueError``.
+        ``content`` and ``structuredContent`` a client at that version gets. A version the library does not know
+        raises ``ValueError``.
         """
         if version is None:
             return await self._registry.call_tool(name, arguments)

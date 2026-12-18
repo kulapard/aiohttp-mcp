@@ -518,7 +518,7 @@ def _build_output_adapter(
     # Before TypeAdapter: up to Python 3.13 a forward reference keeps the first value it resolves to
     return_type = _resolved_return_type(fn, annotation)
     # structuredContent would only repeat the text the tool returns
-    if return_type in _TEXT_TYPES:
+    if return_type in _TEXT_LIKE_TYPES:
         return None, None, None
 
     try:
@@ -534,7 +534,7 @@ def _build_output_adapter(
         return None, None, None
 
     # Content blocks are the tool's content, not a value to describe with a schema
-    if _is_content_block(return_type, adapter.core_schema):
+    if _returns_content_blocks(return_type, adapter.core_schema):
         return None, None, None
 
     # Only use adapter for serialization of structured types (BaseModel, dataclass).
@@ -549,7 +549,7 @@ def _build_output_adapter(
 def _check_version(version: str) -> None:
     if version not in SUPPORTED_PROTOCOL_VERSIONS:
         raise ValueError(
-            f"Unsupported protocol version: {version}. Supported versions: {', '.join(SUPPORTED_PROTOCOL_VERSIONS)}"
+            f"Unknown protocol version: {version}. Known versions: {', '.join(SUPPORTED_PROTOCOL_VERSIONS)}"
         )
 
 
@@ -578,8 +578,8 @@ def _resolved_return_type(fn: Callable[..., Any], annotation: Any) -> Any:
     return get_args(annotation)[0] if get_origin(annotation) is Annotated else annotation
 
 
-def _is_content_block(return_type: Any, core_schema: Mapping[str, Any]) -> bool:
-    """Whether a tool's return type is a content block, or a list, sequence or union that holds one, however spelled.
+def _returns_content_blocks(return_type: Any, core_schema: Mapping[str, Any]) -> bool:
+    """Whether a tool's return type is a content block or holds one (``_holds_content_block``), however spelled.
 
     The resolved return type decides where it can be read, and a class always decides: that holds
     when a validator or a pydantic release before 2.4 wraps the model in its core schema, and when
@@ -641,7 +641,8 @@ def _build_structured_content(adapter: TypeAdapter[Any], result: Any, *, object_
 
 
 _CONTENT_TYPES = (TextContent, ImageContent, AudioContent, EmbeddedResource, ResourceLink)
-_TEXT_TYPES = (str, bytes, None, type(None), Any)
+# Return types whose structuredContent would only repeat the text: no outputSchema at any version
+_TEXT_LIKE_TYPES = (str, bytes, None, type(None), Any)
 
 
 def _convert_to_content(result: Any) -> list[Content]:

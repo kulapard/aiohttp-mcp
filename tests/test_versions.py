@@ -4,6 +4,7 @@ Verifies that responses to older MCP clients exclude fields
 that didn't exist in their protocol version.
 """
 
+from collections.abc import Awaitable, Callable
 from typing import Annotated, Any
 
 import pytest
@@ -26,7 +27,7 @@ from aiohttp_mcp.protocol.registry import Registry
 from aiohttp_mcp.protocol.server import MCPServer
 from aiohttp_mcp.protocol.versions import dump_for_version
 
-from .utils import CONTENT_BLOCKS, content_block_tool
+from .utils import CONTENT_BLOCKS, MAYBE_COUNT_SCHEMA, NODE_SCHEMA, Node, content_block_tool
 
 ALL_VERSIONS = ["2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"]
 
@@ -349,31 +350,64 @@ async def test_annotated_content_block_tool_returns_the_block_as_content(version
 # Structured results for any return type at 2026-07-28 (issue #101)
 # ---------------------------------------------------------------------------
 
-MAYBE_COUNT_SCHEMA = {"anyOf": [{"type": "integer"}, {"type": "null"}]}
+
+async def maybe_count() -> int | None:
+    return None
 
 
-@pytest.mark.parametrize(
-    ("version", "schema", "content", "structured"),
-    [
-        *[(v, None, "None", {}) for v in ALL_VERSIONS[:3]],
-        ("2026-07-28", MAYBE_COUNT_SCHEMA, "null", {"structuredContent": None}),
-    ],
-)
-async def test_optional_int_returning_none_is_null_structured_content_only_at_2026_07_28(
-    version: str, schema: dict[str, Any] | None, content: str, structured: dict[str, Any]
+async def count() -> int:
+    return 3
+
+
+async def tags() -> list[str]:
+    return ["a", "b"]
+
+
+async def tree() -> Node:
+    return Node(value=1)
+
+
+# Tool, outputSchema at 2026-07-28, legacy text, and the text and structuredContent at 2026-07-28
+NON_OBJECT_TOOLS = [
+    pytest.param(maybe_count, MAYBE_COUNT_SCHEMA, ["None"], ["null"], None, id="none"),
+    pytest.param(count, {"type": "integer"}, ["3"], ["3"], 3, id="int"),
+    pytest.param(
+        tags, {"items": {"type": "string"}, "type": "array"}, ["a", "b"], ['["a","b"]'], ["a", "b"], id="list"
+    ),
+    pytest.param(
+        tree,
+        NODE_SCHEMA,
+        ['{"value":1,"children":[]}'],
+        ['{"value":1,"children":[]}'],
+        {"value": 1, "children": []},
+        id="recursive-model",
+    ),
+]
+
+
+@pytest.mark.parametrize("version", ALL_VERSIONS)
+@pytest.mark.parametrize(("fn", "schema", "legacy_text", "modern_text", "structured"), NON_OBJECT_TOOLS)
+async def test_non_object_return_is_structured_content_only_at_2026_07_28(
+    fn: Callable[[], Awaitable[Any]],
+    schema: dict[str, Any],
+    legacy_text: list[str],
+    modern_text: list[str],
+    structured: Any,
+    version: str,
 ) -> None:
-    async def maybe_count() -> int | None:
-        return None
-
     registry = Registry()
-    registry.register_tool(maybe_count)
+    registry.register_tool(fn, name="tool")
     server = MCPServer(registry=registry)
 
     tools = await server._dispatch("tools/list", {}, version)
-    result = await server._dispatch("tools/call", {"name": "maybe_count", "arguments": {}}, version)
+    result = await server._dispatch("tools/call", {"name": "tool", "arguments": {}}, version)
 
-    assert tools["tools"][0].get("outputSchema") == schema
-    assert result == {"content": [{"type": "text", "text": content}], **structured, "isError": False}
+    if version == "2026-07-28":
+        expected = {"content": [{"type": "text", "text": t} for t in modern_text], "structuredContent": structured}
+        assert (tools["tools"][0].get("outputSchema"), result) == (schema, {**expected, "isError": False})
+    else:
+        expected = {"content": [{"type": "text", "text": t} for t in legacy_text], "isError": False}
+        assert (tools["tools"][0].get("outputSchema"), result) == (None, expected)
 
 
 # ---------------------------------------------------------------------------
