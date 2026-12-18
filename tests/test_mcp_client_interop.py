@@ -30,12 +30,16 @@ from pydantic import BaseModel, Field, TypeAdapter
 from aiohttp_mcp import AiohttpMCP, AppBuilder, InMemoryEventStore, build_mcp_app, get_current_context, setup_mcp_subapp
 from aiohttp_mcp.protocol.messages import EventMessage, EventStore, SessionMessage
 from aiohttp_mcp.protocol.models import MCP_PROTOCOL_VERSION_HEADER, JSONRPCMessage, JSONRPCResponse
+from aiohttp_mcp.protocol.models import TextContent as ServerTextContent
 from aiohttp_mcp.streamable_http import GET_STREAM_KEY, StreamableHTTPServerTransport
 from aiohttp_mcp.streamable_http_manager import DEFAULT_SESSION_IDLE_TIMEOUT, StreamableHTTPSessionManager
 
 from .utils import (
     CONTENT_BLOCKS,
+    MAYBE_COUNT_SCHEMA,
+    NODE_SCHEMA,
     PATH,
+    Node,
     add_content_block_tools,
     initialize_session,
     rpc_headers,
@@ -176,15 +180,17 @@ async def test_official_client_full_session(
             prompts = await client.list_prompts()
             prompt = await client.get_prompt("greet", {"name": "Ann"})
 
+            # 2026-07-28 gives a non-object return type a schema and structured content (issue #101)
+            add_schema, add_structured = ({"type": "integer"}, 3) if expected_version == "2026-07-28" else (None, None)
             assert client.protocol_version == expected_version
             assert [(t.name, t.title, t.output_schema) for t in tools.tools[:3]] == [
-                ("add", None, None),
+                ("add", None, add_schema),
                 ("get_user", "Get user", USER_SCHEMA),
                 ("broken_user", None, USER_SCHEMA),
             ]
             assert (add_result.content, add_result.structured_content, add_result.is_error) == (
                 [TextContent(type="text", text="3")],
-                None,
+                add_structured,
                 False,
             )
             assert (user_result.content, user_result.structured_content, user_result.is_error) == (
@@ -398,6 +404,146 @@ async def test_output_made_invalid_after_construction_is_a_tool_error() -> None:
             result = await client.call_tool("mutated_user", {})
 
     assert (result.is_error, result.structured_content) == (True, None)
+
+
+NODE = {"value": 1, "children": [{"value": 2, "children": []}]}
+NODE_TEXT = '{"value":1,"children":[{"value":2,"children":[]}]}'
+
+
+def build_structured_app_builder(*, stateless: bool, json_response: bool) -> AppBuilder:
+    """Tools whose return types are not JSON objects: structured only at 2026-07-28 (issue #101)."""
+    mcp = AiohttpMCP(event_store=None if stateless else InMemoryEventStore())
+
+    @mcp.tool()
+    async def count() -> int:
+        return 3
+
+    @mcp.tool()
+    async def tags() -> list[str]:
+        return ["a", "b"]
+
+    @mcp.tool()
+    async def maybe_count(n: int | None = None) -> int | None:
+        return n
+
+    @mcp.tool()
+    async def tree() -> Node:
+        return Node(value=1, children=[Node(value=2)])
+
+    @mcp.tool()
+    async def blocks() -> list[ServerTextContent]:
+        return [ServerTextContent(text="hi")]
+
+    @mcp.tool()
+    async def wrong_count() -> int:
+        return "many"  # type: ignore[return-value]
+
+    return AppBuilder(mcp=mcp, path=PATH, stateless=stateless, json_response=json_response)
+
+
+# Tool name, arguments, outputSchema at 2026-07-28, legacy text, 2026-07-28 text and structuredContent
+STRUCTURED_CALLS: list[tuple[str, dict[str, Any], dict[str, Any] | None, list[str], list[str], dict[str, Any]]] = [
+    ("count", {}, {"type": "integer"}, ["3"], ["3"], {"structuredContent": 3}),
+    (
+        "tags",
+        {},
+        {"items": {"type": "string"}, "type": "array"},
+        ["a", "b"],
+        ['["a","b"]'],
+        {"structuredContent": ["a", "b"]},
+    ),
+    ("maybe_count", {}, MAYBE_COUNT_SCHEMA, ["None"], ["null"], {"structuredContent": None}),
+    ("maybe_count", {"n": 3}, MAYBE_COUNT_SCHEMA, ["3"], ["3"], {"structuredContent": 3}),
+    ("tree", {}, NODE_SCHEMA, [NODE_TEXT], [NODE_TEXT], {"structuredContent": NODE}),
+    ("blocks", {}, None, ["hi"], ["hi"], {}),
+]
+
+
+@pytest.mark.parametrize("protocol_version", [None, "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"])
+async def test_non_object_return_is_structured_over_http_only_at_2026_07_28(protocol_version: str | None) -> None:
+    app = build_structured_app_builder(stateless=True, json_response=True).build()
+    modern = protocol_version == "2026-07-28"
+
+    async with TestClient(TestServer(app)) as http:
+        list_response = await http.post(
+            PATH,
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": rpc_params(protocol_version, {})},
+            headers=rpc_headers(protocol_version),
+        )
+        schemas = {t["name"]: t.get("outputSchema") for t in (await list_response.json())["result"]["tools"]}
+        results = []
+        for name, arguments, *_ in [*STRUCTURED_CALLS, ("wrong_count", {})]:
+            call_response = await http.post(
+                PATH,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": rpc_params(protocol_version, {"name": name, "arguments": arguments}),
+                },
+                headers=rpc_headers(protocol_version),
+            )
+            result = (await call_response.json())["result"]
+            results.append({k: result[k] for k in ("content", "structuredContent", "isError") if k in result})
+
+    def text(texts: list[str]) -> list[dict[str, str]]:
+        return [{"type": "text", "text": t} for t in texts]
+
+    expected_schemas = {name: schema if modern else None for name, _, schema, *_ in STRUCTURED_CALLS}
+    expected = [
+        {"content": text(modern_text), **structured, "isError": False}
+        if modern
+        else {"content": text(legacy_text), "isError": False}
+        for _, _, _, legacy_text, modern_text, structured in STRUCTURED_CALLS
+    ]
+    wrong_count = results.pop()
+    assert schemas == {**expected_schemas, "wrong_count": {"type": "integer"} if modern else None}
+    assert results == expected
+    if modern:
+        assert wrong_count["isError"] is True
+        assert wrong_count["content"][0]["text"].startswith("Tool output does not match its output schema:")
+    else:
+        assert wrong_count == {"content": text(["many"]), "isError": False}
+
+
+@pytest.mark.parametrize(
+    ("mode", "stateless", "json_response", "expected_version"),
+    [
+        pytest.param("auto", True, False, "2026-07-28", id="auto-stateless-sse"),
+        pytest.param("auto", True, True, "2026-07-28", id="auto-stateless-json"),
+        pytest.param("auto", False, False, "2025-11-25", id="auto-stateful-sse"),
+        pytest.param("legacy", True, False, "2025-11-25", id="legacy-stateless-sse"),
+    ],
+)
+async def test_official_client_accepts_structured_results_of_non_object_types(
+    mode: str, stateless: bool, json_response: bool, expected_version: str
+) -> None:
+    app_builder = build_structured_app_builder(stateless=stateless, json_response=json_response)
+
+    async with run_server(app_builder) as url:
+        async with Client(url, mode=mode) as client:
+            tools = await client.list_tools()
+            results = [await client.call_tool(name, arguments) for name, arguments, *_ in STRUCTURED_CALLS]
+            wrong_count = await client.call_tool("wrong_count", {})
+            protocol_version = client.protocol_version
+
+    modern = expected_version == "2026-07-28"
+    schemas = {name: schema if modern else None for name, _, schema, *_ in STRUCTURED_CALLS}
+    expected = [
+        (
+            [TextContent(type="text", text=t) for t in (modern_text if modern else legacy_text)],
+            "structuredContent" in structured if modern else False,
+            structured.get("structuredContent") if modern else None,
+            False,
+        )
+        for _, _, _, legacy_text, modern_text, structured in STRUCTURED_CALLS
+    ]
+    assert protocol_version == expected_version
+    assert {t.name: t.output_schema for t in tools.tools} == {**schemas, "wrong_count": schemas["count"]}
+    assert [
+        (r.content, "structured_content" in r.model_fields_set, r.structured_content, r.is_error) for r in results
+    ] == expected
+    assert (wrong_count.is_error, wrong_count.structured_content) == (modern, None)
 
 
 def build_content_block_app() -> web.Application:

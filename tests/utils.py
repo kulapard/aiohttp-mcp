@@ -4,7 +4,7 @@ from typing import Any
 
 from aiohttp import web
 from aiohttp.test_utils import TestClient
-from pydantic import AnyUrl
+from pydantic import AnyUrl, BaseModel
 
 from aiohttp_mcp import AiohttpMCP
 from aiohttp_mcp.protocol.models import (
@@ -43,6 +43,29 @@ CONTENT_BLOCKS: dict[str, tuple[Content, dict[str, Any]]] = {
         {"type": "resource_link", "name": "notes", "uri": "file:///notes.txt"},
     ),
 }
+
+
+# A recursive model: its JSON Schema has a $ref at the root. No docstring, which would enter the schema
+class Node(BaseModel):
+    value: int
+    children: list["Node"] = []
+
+
+NODE_SCHEMA: dict[str, Any] = {
+    "$defs": {
+        "Node": {
+            "properties": {
+                "value": {"title": "Value", "type": "integer"},
+                "children": {"default": [], "items": {"$ref": "#/$defs/Node"}, "title": "Children", "type": "array"},
+            },
+            "required": ["value"],
+            "title": "Node",
+            "type": "object",
+        }
+    },
+    "$ref": "#/$defs/Node",
+}
+MAYBE_COUNT_SCHEMA: dict[str, Any] = {"anyOf": [{"type": "integer"}, {"type": "null"}]}
 
 
 def content_block_tool(block: Content) -> Callable[[], Awaitable[Any]]:

@@ -4,7 +4,7 @@ Defines all JSON-RPC and MCP entity types needed for the protocol,
 replacing imports from the `mcp` package.
 """
 
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, NotRequired, TypedDict
 
 from pydantic import AnyUrl, BaseModel, ConfigDict, Field, RootModel
 
@@ -277,6 +277,17 @@ class ResourceLink(BaseModel):
 
 # Union of all content block types
 Content = TextContent | ImageContent | AudioContent | ResourceLink | EmbeddedResource
+
+
+class CallToolResult(TypedDict):
+    """A tool's ``content`` and ``structuredContent`` as a client at one protocol version gets them.
+
+    ``structuredContent`` is absent when the tool sends none at that version, and ``None`` when it sends JSON null:
+    a dict tells the two apart, which a pydantic model's ``==`` does not.
+    """
+
+    content: list[Content]
+    structuredContent: NotRequired[Any]
 
 
 # ---------------------------------------------------------------------------

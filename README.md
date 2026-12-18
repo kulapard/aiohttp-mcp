@@ -278,7 +278,14 @@ async def create_user(data: UserData) -> UserResult:
     return UserResult(id="123", name=data.name, email=data.email)
 ```
 
-Plain types (`str`, `dict`, `list`) continue to serialize as before. `outputSchema` is generated only when the JSON Schema of the return annotation has `type: "object"` at the root, as MCP up to 2025-11-25 requires: `BaseModel`, `dataclass`, `TypedDict`, `dict[str, ...]`. Scalars, lists, `Optional[...]` and recursive models (their schema root is a `$ref`) get no schema. A content block (`TextContent`, `ImageContent`, `AudioContent`, `EmbeddedResource`, `ResourceLink`) gets no schema either: the tool returns it in `content` unchanged, so an image reaches the client as an image. A tool with a schema also returns the value as `structuredContent` (protocol 2025-06-18+), and a return value that does not match the schema is reported as a tool error.
+Without an `outputSchema`, a tool's value becomes text as before: a `str` as is, a `dict` or model as JSON, a `list` as one block per item. `outputSchema` comes from the JSON Schema of the return annotation, and which tools get one depends on the protocol version a client uses:
+
+- **2025-06-18 and 2025-11-25:** only a schema with `type: "object"` at the root, as these versions require: `BaseModel`, `dataclass`, `TypedDict`, `dict[str, ...]`. Scalars, lists, `Optional[...]` and recursive models (their schema root is a `$ref`) get none. 2025-03-26 has no `outputSchema`.
+- **2026-07-28:** any return type, since this version allows any JSON value as `structuredContent`: `int`, `list[str]`, `int | None`, recursive models and the object types above. A tool declared `-> int | None` that returns `None` sends `"structuredContent": null`.
+
+At every version, `str`, `bytes`, `None` and `Any` get no schema, since `structuredContent` would only repeat the text. Content blocks (`TextContent`, `ImageContent`, `AudioContent`, `EmbeddedResource`, `ResourceLink`) get none either, alone or in a list, `Sequence`, `Iterable` or union (also through a type alias). A block, or a `list` of blocks, goes to `content` unchanged, so an image reaches the client as an image; another iterable of blocks, such as a tuple, becomes its text as before. A tool with a schema returns the value as `structuredContent` and its serialized JSON as the one text block (`["a","b"]` for a `list[str]`, `"hi"` with quotes for a `str | None`, where a client without the schema gets one block per item and `hi`), and a return value that does not match the schema is reported as a tool error.
+
+`mcp.list_tools(version=...)` and `mcp.call_tool(name, arguments, version=...)` show what a client at a given protocol version gets: the tools with that version's `outputSchema`, and a `CallToolResult` dict with `content` and, when the tool sends it, `structuredContent`. Without a version they return what they did before.
 
 ### Client Example
 

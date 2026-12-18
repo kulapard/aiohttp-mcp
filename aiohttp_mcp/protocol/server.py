@@ -328,7 +328,7 @@ class MCPServer:
             return self._handle_discover()
 
         if method == "tools/list":
-            tools = await self.registry.list_tools()
+            tools = await self.registry.list_tools(version)
             return {"tools": [dump_for_version(t, version) for t in tools]}
 
         elif method == "tools/call":
@@ -380,18 +380,12 @@ class MCPServer:
         arguments = params.get("arguments", {})
 
         try:
-            structured_content: dict[str, Any] | None = None
-            if version == "2025-03-26":
-                content = await self.registry.call_tool(name, arguments)
-            else:
-                content, structured_content = await self.registry.call_tool_structured(name, arguments)
-
-            call_result: dict[str, Any] = {
-                "content": [dump_for_version(c, version) for c in content],
-                "isError": False,
-            }
-            if structured_content is not None:
-                call_result["structuredContent"] = structured_content
+            result = await self.registry.call_tool_result(name, arguments, version)
+            call_result: dict[str, Any] = {"content": [dump_for_version(c, version) for c in result["content"]]}
+            # Absent and null differ: at 2026-07-28 a tool declared -> int | None returns "structuredContent": null
+            if "structuredContent" in result:
+                call_result["structuredContent"] = result["structuredContent"]
+            call_result["isError"] = False
             return call_result
         except ToolError as e:
             logger.warning("Tool '%s' execution error: %s", name, e)
