@@ -10,8 +10,10 @@ import pytest
 from pydantic import BaseModel, TypeAdapter
 
 from aiohttp_mcp import AiohttpMCP
-from aiohttp_mcp.protocol.models import TextContent
-from aiohttp_mcp.protocol.registry import ToolError, _build_output_adapter, _build_structured_content
+from aiohttp_mcp.protocol.models import Content, TextContent
+from aiohttp_mcp.protocol.registry import Registry, ToolError, _build_output_adapter, _build_structured_content
+
+from .utils import CONTENT_BLOCKS, content_block_tool
 
 # -- Test models --
 
@@ -466,6 +468,17 @@ class TestBackwardCompatibility:
         content = result[0]
         assert isinstance(content, TextContent)
         assert content.text == "custom"
+
+
+@pytest.mark.parametrize("block", [block for block, _ in CONTENT_BLOCKS.values()], ids=list(CONTENT_BLOCKS))
+async def test_content_block_return_goes_to_content_unchanged(block: Content) -> None:
+    registry = Registry()
+    registry.register_tool(content_block_tool(block), name="block")
+
+    tools = await registry.list_tools()
+    assert tools[0].outputSchema is None
+    assert await registry.call_tool_structured("block", {}) == ([block], None)
+    assert await registry.call_tool("block", {}) == [block]
 
 
 def test_structured_content_must_be_an_object() -> None:

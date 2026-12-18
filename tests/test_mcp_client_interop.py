@@ -15,6 +15,7 @@ from aiohttp import ClientResponse, web
 from aiohttp.test_utils import TestClient, TestServer
 from mcp import Client, MCPError
 from mcp.types import (
+    ContentBlock,
     DiscoverResult,
     LoggingMessageNotificationParams,
     PromptsCapability,
@@ -24,7 +25,7 @@ from mcp.types import (
     TextResourceContents,
     ToolsCapability,
 )
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, TypeAdapter
 
 from aiohttp_mcp import AiohttpMCP, AppBuilder, InMemoryEventStore, build_mcp_app, get_current_context, setup_mcp_subapp
 from aiohttp_mcp.protocol.messages import EventMessage, EventStore, SessionMessage
@@ -32,7 +33,15 @@ from aiohttp_mcp.protocol.models import MCP_PROTOCOL_VERSION_HEADER, JSONRPCMess
 from aiohttp_mcp.streamable_http import GET_STREAM_KEY, StreamableHTTPServerTransport
 from aiohttp_mcp.streamable_http_manager import DEFAULT_SESSION_IDLE_TIMEOUT, StreamableHTTPSessionManager
 
-from .utils import PATH, initialize_session, rpc_headers, rpc_params, run_on_default_runner
+from .utils import (
+    CONTENT_BLOCKS,
+    PATH,
+    add_content_block_tools,
+    initialize_session,
+    rpc_headers,
+    rpc_params,
+    run_on_default_runner,
+)
 
 USER_SCHEMA = {
     "properties": {"name": {"title": "Name", "type": "string"}, "age": {"title": "Age", "type": "integer"}},
@@ -389,6 +398,58 @@ async def test_output_made_invalid_after_construction_is_a_tool_error() -> None:
             result = await client.call_tool("mutated_user", {})
 
     assert (result.is_error, result.structured_content) == (True, None)
+
+
+def build_content_block_app() -> web.Application:
+    mcp = AiohttpMCP()
+    add_content_block_tools(mcp)
+    return build_mcp_app(mcp, path=PATH, stateless=True, json_response=True)
+
+
+@pytest.mark.parametrize("protocol_version", [None, "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"])
+async def test_content_block_tool_returns_the_block_over_http(protocol_version: str | None) -> None:
+    async with TestClient(TestServer(build_content_block_app())) as http:
+        list_response = await http.post(
+            PATH,
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": rpc_params(protocol_version, {})},
+            headers=rpc_headers(protocol_version),
+        )
+        tools = (await list_response.json())["result"]["tools"]
+        results = []
+        for name in CONTENT_BLOCKS:
+            call_response = await http.post(
+                PATH,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": rpc_params(protocol_version, {"name": name, "arguments": {}}),
+                },
+                headers=rpc_headers(protocol_version),
+            )
+            result = (await call_response.json())["result"]
+            results.append((result["content"], result["isError"], "structuredContent" in result))
+
+    assert [(t["name"], "outputSchema" in t) for t in tools] == [(name, False) for name in CONTENT_BLOCKS]
+    assert results == [([wire], False, False) for _, wire in CONTENT_BLOCKS.values()]
+
+
+@pytest.mark.parametrize(("mode", "expected_version"), [("auto", "2026-07-28"), ("legacy", "2025-11-25")])
+async def test_official_client_receives_a_content_block_tool_result_as_the_block(
+    mode: str, expected_version: str
+) -> None:
+    async with TestServer(build_content_block_app()) as server:
+        async with Client(str(server.make_url(PATH)), mode=mode) as client:
+            tools = await client.list_tools()
+            results = [await client.call_tool(name, {}) for name in CONTENT_BLOCKS]
+            protocol_version = client.protocol_version
+
+    block_adapter: TypeAdapter[ContentBlock] = TypeAdapter(ContentBlock)
+    assert protocol_version == expected_version
+    assert [(t.name, t.output_schema) for t in tools.tools] == [(name, None) for name in CONTENT_BLOCKS]
+    assert [(r.content, r.structured_content, r.is_error) for r in results] == [
+        ([block_adapter.validate_python(wire)], None, False) for _, wire in CONTENT_BLOCKS.values()
+    ]
 
 
 async def test_client_without_output_schema_gets_plain_content_for_mismatched_output() -> None:

@@ -480,7 +480,8 @@ def _build_output_adapter(
     Returns (output_schema, output_adapter, structured_adapter) where:
     - output_schema is set only when the return annotation maps to a JSON object
       (BaseModel, dataclass, TypedDict, dict[str, ...]): MCP up to 2025-11-25 requires
-      ``type: "object"`` at the root and clients reject the whole ``tools/list`` otherwise
+      ``type: "object"`` at the root and clients reject the whole ``tools/list`` otherwise.
+      A content block is an object but gets none: the tool returns it in ``content`` unchanged
     - output_adapter is only set for structured types (BaseModel, dataclass) that need
       special serialization via TypeAdapter.dump_json()
     - structured_adapter is set together with output_schema and produces ``structuredContent``
@@ -497,6 +498,10 @@ def _build_output_adapter(
 
     annotation = sig.return_annotation
     if annotation is inspect.Parameter.empty or annotation is Any:
+        return None, None, None
+
+    # A content block is the tool's content, not a value to describe with a schema
+    if isinstance(annotation, type) and issubclass(annotation, _CONTENT_TYPES):
         return None, None, None
 
     try:

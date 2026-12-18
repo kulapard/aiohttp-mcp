@@ -1,4 +1,4 @@
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -11,9 +11,53 @@ from aiohttp_mcp.protocol.models import (
     MCP_PROTOCOL_VERSION_HEADER,
     MODERN_PROTOCOL_VERSIONS,
     PROTOCOL_VERSION_META_KEY,
+    AudioContent,
+    Content,
+    EmbeddedResource,
+    ImageContent,
+    ResourceLink,
+    TextContent,
+    TextResourceContents,
 )
 
 PATH = "/mcp"
+
+# One block of each content type, keyed by test id, with the JSON a client gets for it
+CONTENT_BLOCKS: dict[str, tuple[Content, dict[str, Any]]] = {
+    "text": (TextContent(text="hi"), {"type": "text", "text": "hi"}),
+    "image": (
+        ImageContent(data="aGk=", mimeType="image/png"),
+        {"type": "image", "data": "aGk=", "mimeType": "image/png"},
+    ),
+    "audio": (
+        AudioContent(data="aGk=", mimeType="audio/wav"),
+        {"type": "audio", "data": "aGk=", "mimeType": "audio/wav"},
+    ),
+    "embedded-resource": (
+        EmbeddedResource(resource=TextResourceContents(uri="file:///notes.txt", text="notes")),  # type: ignore[arg-type]
+        {"type": "resource", "resource": {"uri": "file:///notes.txt", "text": "notes"}},
+    ),
+    "resource-link": (
+        ResourceLink(name="notes", uri="file:///notes.txt"),  # type: ignore[arg-type]
+        {"type": "resource_link", "name": "notes", "uri": "file:///notes.txt"},
+    ),
+}
+
+
+def content_block_tool(block: Content) -> Callable[[], Awaitable[Any]]:
+    """A tool that returns ``block`` and is annotated with the block's type."""
+
+    async def tool_fn() -> Any:
+        return block
+
+    tool_fn.__annotations__["return"] = type(block)
+    return tool_fn
+
+
+def add_content_block_tools(mcp: AiohttpMCP) -> None:
+    """Register a content_block_tool for each CONTENT_BLOCKS entry, named by its key."""
+    for name, (block, _) in CONTENT_BLOCKS.items():
+        mcp.add_tool(content_block_tool(block), name=name)
 
 
 def rpc_headers(protocol_version: str | None, session_id: str | None = None) -> dict[str, str]:
