@@ -8,7 +8,7 @@ from collections.abc import Callable
 from typing import Annotated, Any
 
 import pytest
-from pydantic import BaseModel, TypeAdapter
+from pydantic import AfterValidator, BaseModel, TypeAdapter, model_validator
 
 from aiohttp_mcp import AiohttpMCP
 from aiohttp_mcp.protocol.models import Content, TextContent
@@ -485,19 +485,27 @@ async def test_content_block_return_goes_to_content_unchanged(block: Content) ->
     assert await registry.call_tool("block", {}) == [block]
 
 
-# Other ways to write -> TextContent, which pydantic resolves to the same model
-TEXT_CONTENT_SPELLINGS = [
+class CheckedText(TextContent):
+    @model_validator(mode="after")
+    def check(self) -> "CheckedText":
+        return self
+
+
+# Other ways to annotate a TextContent return
+TEXT_CONTENT_ANNOTATIONS = [
     pytest.param(Annotated[TextContent, "note"], id="annotated"),
+    pytest.param(Annotated[TextContent, AfterValidator(lambda v: v)], id="annotated-validator"),
     pytest.param(Annotated["TextContent", "note"], id="annotated-forward-ref"),
     # -> "TextContent" under `from __future__ import annotations` is stored quoted twice
     pytest.param("'TextContent'", id="quoted-under-postponed-evaluation"),
+    pytest.param(CheckedText, id="subclass-with-validator"),
 ]
 if sys.version_info >= (3, 12):
-    TEXT_CONTENT_SPELLINGS.append(pytest.param(TypeAliasType("Block", TextContent), id="type-alias"))
+    TEXT_CONTENT_ANNOTATIONS.append(pytest.param(TypeAliasType("Block", TextContent), id="type-alias"))
 
 
-@pytest.mark.parametrize("annotation", TEXT_CONTENT_SPELLINGS)
-async def test_content_block_spelled_otherwise_goes_to_content_unchanged(annotation: Any) -> None:
+@pytest.mark.parametrize("annotation", TEXT_CONTENT_ANNOTATIONS)
+async def test_content_block_annotated_otherwise_goes_to_content_unchanged(annotation: Any) -> None:
     async def block() -> Any:
         return TextContent(text="hi")
 
