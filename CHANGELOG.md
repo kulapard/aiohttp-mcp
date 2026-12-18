@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
-- In stateful mode with an `event_store`, a session resuming a stream with `Last-Event-ID` received other sessions' events that used the same request id or went to the standalone `GET` stream, because one store serves all sessions and stream keys did not include the session. Stream keys are now scoped by session, and a `Last-Event-ID` from another session gets `400 Bad Request` ([GHSA-cfh4-cr8j-v48j](https://github.com/kulapard/aiohttp-mcp/security/advisories/GHSA-cfh4-cr8j-v48j))
+- In stateful mode with an `event_store`, a session resuming a stream with `Last-Event-ID` received other sessions' events that used the same request id or went to the standalone `GET` stream, because one store serves all sessions and stream keys did not include the session. Stream keys are now scoped by session, and a `Last-Event-ID` from another session gets `400 Bad Request`. 0.5.0rc1 to 0.7.1 are affected with `json_response=True` and fixed in 0.7.2 ([GHSA-cfh4-cr8j-v48j](https://github.com/kulapard/aiohttp-mcp/security/advisories/GHSA-cfh4-cr8j-v48j))
 - Stateless mode left server tasks running after every request, and stateful mode after every refused request without a session ID, such as `PUT /mcp`, so unauthenticated requests could exhaust the server's memory. The transport is now terminated after each stateless request, and a session whose opening request is refused, fails or is cancelled is discarded. Fixed in 1.0.0rc2; 0.5.0rc1 to 0.7.0 are fixed in 0.7.1 ([GHSA-2xrh-jj4r-4wmm](https://github.com/kulapard/aiohttp-mcp/security/advisories/GHSA-2xrh-jj4r-4wmm))
 
 ### Added
