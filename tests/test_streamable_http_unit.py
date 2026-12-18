@@ -50,7 +50,9 @@ from aiohttp import HttpVersion, web
 
 from aiohttp_mcp.protocol.messages import EventMessage
 from aiohttp_mcp.protocol.models import (
+    HANDSHAKE_PROTOCOL_VERSIONS,
     MCP_PROTOCOL_VERSION_HEADER,
+    SUPPORTED_PROTOCOL_VERSIONS,
     JSONRPCMessage,
     JSONRPCNotification,
     JSONRPCResponse,
@@ -93,6 +95,7 @@ def transport_stateless() -> StreamableHTTPServerTransport:
     """Create a stateless transport for testing."""
     return StreamableHTTPServerTransport(
         mcp_session_id=None,
+        supported_versions=SUPPORTED_PROTOCOL_VERSIONS,
         is_json_response_enabled=False,
         event_store=None,
     )
@@ -103,6 +106,7 @@ def transport_stateful() -> StreamableHTTPServerTransport:
     """Create a stateful transport with session ID."""
     return StreamableHTTPServerTransport(
         mcp_session_id="test-session",
+        supported_versions=HANDSHAKE_PROTOCOL_VERSIONS,
         is_json_response_enabled=False,
         event_store=None,
     )
@@ -113,6 +117,7 @@ def transport_json_mode() -> StreamableHTTPServerTransport:
     """Create a transport in JSON response mode."""
     return StreamableHTTPServerTransport(
         mcp_session_id=None,
+        supported_versions=SUPPORTED_PROTOCOL_VERSIONS,
         is_json_response_enabled=True,
         event_store=None,
     )
@@ -223,6 +228,7 @@ class TestSessionValidation:
         with pytest.raises(ValueError, match="visible ASCII characters"):
             StreamableHTTPServerTransport(
                 mcp_session_id="invalid\x00session",  # Contains null byte
+                supported_versions=HANDSHAKE_PROTOCOL_VERSIONS,
                 is_json_response_enabled=False,
                 event_store=None,
             )
@@ -233,6 +239,7 @@ class TestSessionValidation:
         valid_session_id = "valid-session-123_ABC!@#"
         transport = StreamableHTTPServerTransport(
             mcp_session_id=valid_session_id,
+            supported_versions=HANDSHAKE_PROTOCOL_VERSIONS,
             is_json_response_enabled=False,
             event_store=None,
         )

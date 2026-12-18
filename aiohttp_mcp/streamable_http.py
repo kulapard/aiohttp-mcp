@@ -30,7 +30,6 @@ from .protocol.models import (
     MODERN_PROTOCOL_VERSIONS,
     PARSE_ERROR,
     PROTOCOL_VERSION_META_KEY,
-    SUPPORTED_PROTOCOL_VERSIONS,
     UNSUPPORTED_PROTOCOL_VERSION,
     ErrorData,
     JSONRPCError,
@@ -89,9 +88,9 @@ class StreamableHTTPServerTransport:
     def __init__(
         self,
         mcp_session_id: str | None,
+        supported_versions: list[str],
         is_json_response_enabled: bool = False,
         event_store: EventStore | None = None,
-        supported_versions: list[str] = SUPPORTED_PROTOCOL_VERSIONS,
     ) -> None:
         if mcp_session_id is not None and not SESSION_ID_PATTERN.fullmatch(mcp_session_id):
             raise ValueError("Session ID must only contain visible ASCII characters (0x21-0x7E)")

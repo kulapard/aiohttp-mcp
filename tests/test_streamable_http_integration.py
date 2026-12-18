@@ -77,7 +77,9 @@ from aiohttp import ClientSession, HttpVersion, web
 from aiohttp_mcp import AiohttpMCP, AppBuilder, InMemoryEventStore, build_mcp_app
 from aiohttp_mcp.protocol.messages import EventMessage, EventStore, SessionMessage
 from aiohttp_mcp.protocol.models import (
+    HANDSHAKE_PROTOCOL_VERSIONS,
     MCP_PROTOCOL_VERSION_HEADER,
+    SUPPORTED_PROTOCOL_VERSIONS,
     JSONRPCMessage,
     JSONRPCNotification,
     JSONRPCRequest,
@@ -195,6 +197,7 @@ def transport_stateless(mcp_server: MCPServer) -> StreamableHTTPServerTransport:
     """Create a stateless StreamableHTTPServerTransport."""
     return StreamableHTTPServerTransport(
         mcp_session_id=None,
+        supported_versions=SUPPORTED_PROTOCOL_VERSIONS,
         is_json_response_enabled=False,
         event_store=None,
     )
@@ -205,6 +208,7 @@ def transport_stateful(mcp_server: MCPServer, mock_event_store: MockEventStore) 
     """Create a stateful StreamableHTTPServerTransport with session ID."""
     return StreamableHTTPServerTransport(
         mcp_session_id="test-session-123",
+        supported_versions=HANDSHAKE_PROTOCOL_VERSIONS,
         is_json_response_enabled=False,
         event_store=mock_event_store,
     )
@@ -215,6 +219,7 @@ def transport_json_mode(mcp_server: MCPServer) -> StreamableHTTPServerTransport:
     """Create a transport with JSON response mode enabled."""
     return StreamableHTTPServerTransport(
         mcp_session_id="json-session-456",
+        supported_versions=HANDSHAKE_PROTOCOL_VERSIONS,
         is_json_response_enabled=True,
         event_store=None,
     )
@@ -301,11 +306,15 @@ class TestStreamableHTTPServerTransport:
     def test_init_with_invalid_session_id(self) -> None:
         """Test that invalid session IDs raise ValueError."""
         with pytest.raises(ValueError, match="Session ID must only contain visible ASCII characters"):
-            StreamableHTTPServerTransport(mcp_session_id="invalid\x00session")
+            StreamableHTTPServerTransport(
+                mcp_session_id="invalid\x00session", supported_versions=HANDSHAKE_PROTOCOL_VERSIONS
+            )
 
     def test_init_with_valid_session_id(self) -> None:
         """Test initialization with valid session ID."""
-        transport = StreamableHTTPServerTransport(mcp_session_id="valid-session-123")
+        transport = StreamableHTTPServerTransport(
+            mcp_session_id="valid-session-123", supported_versions=HANDSHAKE_PROTOCOL_VERSIONS
+        )
         assert transport.mcp_session_id == "valid-session-123"
 
     async def test_handle_unsupported_method(self, transport_stateless: StreamableHTTPServerTransport) -> None:
@@ -767,6 +776,7 @@ class TestEventStore:
         """Test transport integration with event store."""
         transport = StreamableHTTPServerTransport(
             mcp_session_id="test-session",
+            supported_versions=HANDSHAKE_PROTOCOL_VERSIONS,
             is_json_response_enabled=False,
             event_store=mock_event_store,
         )
