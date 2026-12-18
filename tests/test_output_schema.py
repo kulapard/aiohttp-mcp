@@ -3,6 +3,7 @@
 import dataclasses
 import inspect
 import json
+import sys
 from collections.abc import Callable
 from typing import Annotated, Any
 
@@ -14,6 +15,9 @@ from aiohttp_mcp.protocol.models import Content, TextContent
 from aiohttp_mcp.protocol.registry import Registry, ToolError, _build_output_adapter, _build_structured_content
 
 from .utils import CONTENT_BLOCKS, content_block_tool
+
+if sys.version_info >= (3, 12):
+    from typing import TypeAliasType
 
 # -- Test models --
 
@@ -481,10 +485,23 @@ async def test_content_block_return_goes_to_content_unchanged(block: Content) ->
     assert await registry.call_tool("block", {}) == [block]
 
 
-async def test_annotated_content_block_return_goes_to_content_unchanged() -> None:
-    async def block() -> Annotated[TextContent, "note"]:
+# Other ways to write -> TextContent, which pydantic resolves to the same model
+TEXT_CONTENT_SPELLINGS = [
+    pytest.param(Annotated[TextContent, "note"], id="annotated"),
+    pytest.param(Annotated["TextContent", "note"], id="annotated-forward-ref"),
+    # -> "TextContent" under `from __future__ import annotations` is stored quoted twice
+    pytest.param("'TextContent'", id="quoted-under-postponed-evaluation"),
+]
+if sys.version_info >= (3, 12):
+    TEXT_CONTENT_SPELLINGS.append(pytest.param(TypeAliasType("Block", TextContent), id="type-alias"))
+
+
+@pytest.mark.parametrize("annotation", TEXT_CONTENT_SPELLINGS)
+async def test_content_block_spelled_otherwise_goes_to_content_unchanged(annotation: Any) -> None:
+    async def block() -> Any:
         return TextContent(text="hi")
 
+    block.__annotations__["return"] = annotation
     registry = Registry()
     registry.register_tool(block)
 

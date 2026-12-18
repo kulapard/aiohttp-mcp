@@ -12,7 +12,7 @@ import re
 import warnings
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
-from typing import Annotated, Any, get_args, get_origin
+from typing import Any
 
 from pydantic import AnyUrl, BaseModel, TypeAdapter
 
@@ -500,11 +500,6 @@ def _build_output_adapter(
     if annotation is inspect.Parameter.empty or annotation is Any:
         return None, None, None
 
-    # A content block is the tool's content, not a value to describe with a schema
-    block_type = get_args(annotation)[0] if get_origin(annotation) is Annotated else annotation
-    if isinstance(block_type, type) and issubclass(block_type, _CONTENT_TYPES):
-        return None, None, None
-
     try:
         adapter = TypeAdapter(annotation)
         schema = adapter.json_schema(mode="serialization")
@@ -515,6 +510,12 @@ def _build_output_adapter(
             annotation,
             exc_info=True,
         )
+        return None, None, None
+
+    # A content block is the tool's content, not a value to describe with a schema. Ask pydantic
+    # rather than the annotation: it resolves Annotated, aliases and forward references alike
+    core_schema = adapter.core_schema
+    if core_schema["type"] == "model" and issubclass(core_schema["cls"], _CONTENT_TYPES):
         return None, None, None
 
     # Only use adapter for serialization of structured types (BaseModel, dataclass).
