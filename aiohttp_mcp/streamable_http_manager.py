@@ -221,12 +221,17 @@ class StreamableHTTPSessionManager:
             async with http_transport.connect() as streams:
                 read_stream, write_stream = streams
                 task_status.started()
-                await self.server.run(
-                    read_stream,
-                    write_stream,
-                    self.server.create_initialization_options(),
-                    stateless=True,
-                )
+                # The server task shares the manager's task group: an exception escaping it
+                # would cancel every other session and the task that runs the manager
+                try:
+                    await self.server.run(
+                        read_stream,
+                        write_stream,
+                        self.server.create_initialization_options(),
+                        stateless=True,
+                    )
+                except Exception:
+                    logger.exception("Stateless server task crashed")
 
         # Assert task group is not None for type checking
         assert self._task_group is not None
@@ -299,12 +304,16 @@ class StreamableHTTPSessionManager:
                     async with http_transport.connect() as streams:
                         read_stream, write_stream = streams
                         task_status.started()
-                        await self.server.run(
-                            read_stream,
-                            write_stream,
-                            self.server.create_initialization_options(),
-                            stateless=False,  # Stateful mode
-                        )
+                        # An exception escaping the server task would cancel the manager's task group
+                        try:
+                            await self.server.run(
+                                read_stream,
+                                write_stream,
+                                self.server.create_initialization_options(),
+                                stateless=False,  # Stateful mode
+                            )
+                        except Exception:
+                            logger.exception("Session %s crashed", new_session_id)
 
                 # Assert task group is not None for type checking
                 assert self._task_group is not None
