@@ -15,7 +15,7 @@ An MCP protocol version in which a client opens with the `initialize` handshake:
 _Avoid_: handshake-era version, 2025-xx
 
 **Served version**:
-The protocol version at which the server answers one request: in a legacy session, the version agreed at `initialize`; otherwise, the version the request names, or 2025-03-26 if it names none.
+The protocol version at which the server answers a request it has admitted: for `initialize`, the version it agrees on; in a legacy session, the version agreed at `initialize`; otherwise, the version the request names, or 2025-03-26 if it names none.
 _Avoid_: negotiated version (only what `initialize` agrees on), request version
 
 **Supported versions**:

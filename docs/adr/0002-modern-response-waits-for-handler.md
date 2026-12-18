@@ -4,16 +4,17 @@ status: accepted
 
 # A modern response waits for the handler
 
-The 2026-07-28 Streamable HTTP transport requires `404 Not Found` with `-32601` for a method the server does not implement, but only the handler knows the method is missing, and a server that opens the `text/event-stream` response first has already sent 200. A modern request therefore gets no response until it produces its first message: if that is the result or the error, it goes out as `application/json` with its status; if it is a notification, the SSE stream opens with 200. If nothing comes within aiohttp-sse's ping interval (15 s), the stream opens with 200 and its pings keep the connection alive. The spec allows either content type for a response to a request, and the client must support both (2026-07-28, Streamable HTTP, Sending Messages, item 6).
+The 2026-07-28 Streamable HTTP transport requires `404 Not Found` with `-32601` for a method the server does not implement (2026-07-28, Streamable HTTP, Protocol Version Header). Only the dispatcher knows the method is missing, and a server that opens the `text/event-stream` response first has already sent 200. In SSE mode a modern request therefore gets no response until it produces its first message: if that is the result or an error, it goes out as `application/json` with its status; if it is a notification, the SSE stream opens with 200. Once the dispatcher has found the method, a timer starts: if no message comes within aiohttp-sse's ping interval (15 s), the stream opens with 200 and its pings keep the connection alive. The timer does not start earlier because a busy event loop can delay dispatch past the interval, and a stream opened before the dispatcher runs would carry a late `-32601` under 200. The spec allows either content type for a response to a request, and the client must support both (2026-07-28, Streamable HTTP, Sending Messages, item 6).
 
-After the handler runs, only `-32601` changes the status. Other errors from handlers keep 200, because the spec ties no status to them. Admission refusals, which come before the handler, carry their own statuses.
+Two errors change the status: `-32601` gets 404, and `-32021`, for a client capability the request did not declare, gets 400 (2026-07-28, Basic, `_meta`). Other errors from handlers keep 200, `-32602` included: the spec ties a status to `-32602` only when a required `_meta` field is missing, and admission refuses that before the handler runs. Admission refusals carry their own statuses. With `json_response=True` every response is already `application/json`, sent once the result or error comes: the same statuses apply, and no SSE stream opens.
 
 ## Considered Options
 
 - **Predict the status before handling** from a list of the methods the server implements. Rejected: the list duplicates the dispatcher and drifts from it, and it cannot cover errors only the handler finds.
-- **Map every error code to a status**, as the official Python SDK does. Rejected: the spec does not require it, and a `-32602` from `prompts/get` would get 400 although the spec requires 400 with `-32602` only for a missing required `_meta` field.
+- **One table from error code to status, applied wherever the error comes from**, as the official Python SDK does. Rejected: the spec does not require it, and a `-32602` from `prompts/get` would get 400.
 
 ## Consequences
 
-- Legacy responses do not change: their SSE stream opens at once, and in stateful mode its events are stored for resumption. By ADR 0001, only stateless mode serves modern requests, so only stateless mode waits.
-- Once the stream is open, a later error goes out as an SSE event under status 200.
+- No handler returns `-32021` yet. Whatever adds it, such as input requests, must find the missing capability before the timer starts, as the dispatcher finds `-32601`.
+- Legacy responses do not change: their SSE stream opens at once, and in stateful mode with an `event_store` their events are stored for resumption. By ADR 0001, only stateless mode serves modern requests, so only stateless mode waits.
+- Once the stream is open, a later error goes out as an SSE event under status 200. Neither `-32601` nor `-32021` can come that late.
