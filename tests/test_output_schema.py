@@ -560,6 +560,27 @@ async def test_own_class_named_like_a_content_block_is_not_one() -> None:
     assert (tools[0].outputSchema is not None, structured is not None) == (True, True)
 
 
+@pytest.mark.parametrize("first", ["block", "own"])
+async def test_same_forward_reference_in_two_modules_resolves_in_each(first: str) -> None:
+    # Up to Python 3.13 equal Annotated[...] expressions share one ForwardRef across modules
+    source = "async def tool() -> Annotated['TextContent', 'note']:\n    return {result}\n"
+    namespaces: dict[str, dict[str, Any]] = {
+        "block": {"Annotated": Annotated, "TextContent": TextContent},
+        "own": {"Annotated": Annotated, "TypedDict": TypedDict},
+    }
+    exec(source.format(result="TextContent(text='hi')"), namespaces["block"])
+    exec("class TextContent(TypedDict):\n    text: str\n\n" + source.format(result="{'text': 'hi'}"), namespaces["own"])
+    registry = Registry()
+    for name in sorted(namespaces, key=lambda name: name != first):
+        registry.register_tool(namespaces[name]["tool"], name=name)
+
+    schemas = {tool.name: tool.outputSchema is not None for tool in await registry.list_tools()}
+    _, own_structured = await registry.call_tool_structured("own", {})
+    assert schemas == {"block": False, "own": True}
+    assert await registry.call_tool_structured("block", {}) == ([TextContent(text="hi")], None)
+    assert own_structured is not None
+
+
 def test_structured_content_must_be_an_object() -> None:
     with pytest.raises(ToolError, match="not an object"):
         _build_structured_content(TypeAdapter(list[int]), [1])

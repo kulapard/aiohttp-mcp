@@ -533,9 +533,14 @@ def _build_output_adapter(
 
 
 def _resolved_return_type(fn: Callable[..., Any], annotation: Any) -> Any:
-    """The return annotation with forward references resolved in the tool's module and ``Annotated`` looked through."""
+    """The return annotation with forward references resolved in the tool's module and ``Annotated`` looked through.
+
+    Up to Python 3.13 equal ``Annotated[...]`` expressions in different modules share one
+    ``ForwardRef``, which keeps the value it was first evaluated to. A ``localns`` that is not
+    the module's globals makes ``get_type_hints`` evaluate it again, in this tool's module.
+    """
     with contextlib.suppress(Exception):  # a callable or a name get_type_hints cannot read
-        annotation = get_type_hints(fn, include_extras=True).get("return", annotation)
+        annotation = get_type_hints(fn, localns={}, include_extras=True).get("return", annotation)
     return get_args(annotation)[0] if get_origin(annotation) is Annotated else annotation
 
 
