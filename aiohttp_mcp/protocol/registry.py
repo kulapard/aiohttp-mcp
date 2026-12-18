@@ -12,7 +12,7 @@ import re
 import warnings
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Annotated, Any, get_args, get_origin
 
 from pydantic import AnyUrl, BaseModel, TypeAdapter
 
@@ -501,7 +501,8 @@ def _build_output_adapter(
         return None, None, None
 
     # A content block is the tool's content, not a value to describe with a schema
-    if isinstance(annotation, type) and issubclass(annotation, _CONTENT_TYPES):
+    block_type = get_args(annotation)[0] if get_origin(annotation) is Annotated else annotation
+    if isinstance(block_type, type) and issubclass(block_type, _CONTENT_TYPES):
         return None, None, None
 
     try:

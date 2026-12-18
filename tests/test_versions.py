@@ -4,7 +4,7 @@ Verifies that responses to older MCP clients exclude fields
 that didn't exist in their protocol version.
 """
 
-from typing import Any
+from typing import Annotated, Any
 
 import pytest
 from pydantic import AnyUrl
@@ -327,6 +327,22 @@ async def test_content_block_tool_returns_the_block_as_content(
     result = await content_block_server._dispatch("tools/call", {"name": name, "arguments": {}}, version)
 
     assert result == {"content": [wire], "isError": False}
+
+
+@pytest.mark.parametrize("version", ALL_VERSIONS)
+async def test_annotated_content_block_tool_returns_the_block_as_content(version: str) -> None:
+    async def block() -> Annotated[TextContent, "note"]:
+        return TextContent(text="hi")
+
+    registry = Registry()
+    registry.register_tool(block)
+    server = MCPServer(registry=registry)
+
+    tools = await server._dispatch("tools/list", {}, version)
+    result = await server._dispatch("tools/call", {"name": "block", "arguments": {}}, version)
+
+    assert "outputSchema" not in tools["tools"][0]
+    assert result == {"content": [{"type": "text", "text": "hi"}], "isError": False}
 
 
 # ---------------------------------------------------------------------------

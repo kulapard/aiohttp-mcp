@@ -4,7 +4,7 @@ import dataclasses
 import inspect
 import json
 from collections.abc import Callable
-from typing import Any
+from typing import Annotated, Any
 
 import pytest
 from pydantic import BaseModel, TypeAdapter
@@ -479,6 +479,18 @@ async def test_content_block_return_goes_to_content_unchanged(block: Content) ->
     assert tools[0].outputSchema is None
     assert await registry.call_tool_structured("block", {}) == ([block], None)
     assert await registry.call_tool("block", {}) == [block]
+
+
+async def test_annotated_content_block_return_goes_to_content_unchanged() -> None:
+    async def block() -> Annotated[TextContent, "note"]:
+        return TextContent(text="hi")
+
+    registry = Registry()
+    registry.register_tool(block)
+
+    tools = await registry.list_tools()
+    assert tools[0].outputSchema is None
+    assert await registry.call_tool_structured("block", {}) == ([TextContent(text="hi")], None)
 
 
 def test_structured_content_must_be_an_object() -> None:
