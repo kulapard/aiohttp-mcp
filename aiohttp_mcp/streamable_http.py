@@ -16,20 +16,12 @@ from typing import Any
 
 from aiohttp import web
 from aiohttp_sse import sse_response
-from pydantic import ValidationError
 
+from .admission import CONTENT_TYPE_JSON, CONTENT_TYPE_SSE, Refused, admit
 from .protocol.messages import EventMessage, EventStore, ServerMessageMetadata, SessionMessage
 from .protocol.models import (
-    CLIENT_CAPABILITIES_META_KEY,
-    DEFAULT_NEGOTIATED_VERSION,
-    HEADER_MISMATCH,
     INTERNAL_ERROR,
-    INVALID_PARAMS,
     INVALID_REQUEST,
-    MCP_PROTOCOL_VERSION_HEADER,
-    MODERN_PROTOCOL_VERSIONS,
-    PARSE_ERROR,
-    PROTOCOL_VERSION_META_KEY,
     UNSUPPORTED_PROTOCOL_VERSION,
     ErrorData,
     JSONRPCError,
@@ -43,16 +35,9 @@ from .protocol.typedefs import RequestId
 logger = logging.getLogger(__name__)
 
 
-# Maximum size for incoming messages
-MAXIMUM_MESSAGE_SIZE = 4 * 1024 * 1024  # 4MB
-
 # Header names
 MCP_SESSION_ID_HEADER = "mcp-session-id"
 LAST_EVENT_ID_HEADER = "last-event-id"
-
-# Content types
-CONTENT_TYPE_JSON = "application/json"
-CONTENT_TYPE_SSE = "text/event-stream"
 
 # Special key for the standalone GET stream
 GET_STREAM_KEY = "_GET_stream"
@@ -136,6 +121,15 @@ class StreamableHTTPServerTransport:
             headers=response_headers,
         )
 
+    def _refusal_response(self, refused: Refused) -> web.Response:
+        return self._create_error_response(
+            refused.error.message,
+            refused.status,
+            refused.error.code,
+            request_id="server-error" if refused.request_id is None else refused.request_id,
+            data=refused.error.data,
+        )
+
     def _create_json_response(
         self,
         response_message: JSONRPCMessage | None,
@@ -190,78 +184,30 @@ class StreamableHTTPServerTransport:
         else:
             return await self._handle_unsupported_request(request)
 
-    def _check_accept_headers(self, request: web.Request) -> tuple[bool, bool]:
-        accept_header = request.headers.get("accept", "")
-        accept_types = [media_type.strip() for media_type in accept_header.split(",")]
-        has_json = any(media_type.startswith(CONTENT_TYPE_JSON) for media_type in accept_types)
-        has_sse = any(media_type.startswith(CONTENT_TYPE_SSE) for media_type in accept_types)
-        return has_json, has_sse
-
-    def _check_content_type(self, request: web.Request) -> bool:
-        content_type = request.headers.get("content-type", "")
-        content_type_parts = [part.strip() for part in content_type.split(";")[0].split(",")]
-        return any(part == CONTENT_TYPE_JSON for part in content_type_parts)
-
     async def _handle_post_request(self, request: web.Request) -> web.StreamResponse:  # noqa: C901
         writer = self._read_stream_writer
         if writer is None:
             raise ValueError("No read stream writer available. Ensure connect() is called first.")
         try:
-            has_json, has_sse = self._check_accept_headers(request)
-            if not (has_json and has_sse):
-                return self._create_error_response(
-                    "Not Acceptable: Client must accept both application/json and text/event-stream",
-                    HTTPStatus.NOT_ACCEPTABLE,
-                )
+            # Inside the try: reading the body can raise, and that gets the 500 below
+            decision = await admit(request, self._supported_versions)
+            if isinstance(decision, Refused):
+                return self._refusal_response(decision)
+            message = decision.message
+            if message is None:
+                raise AssertionError("Admission admitted a POST without its message")
 
-            if not self._check_content_type(request):
-                return self._create_error_response(
-                    "Unsupported Media Type: Content-Type must be application/json",
-                    HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
-                )
-
-            body = await request.text()
-            if len(body) > MAXIMUM_MESSAGE_SIZE:
-                return self._create_error_response(
-                    "Payload Too Large: Message exceeds maximum size",
-                    HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
-                )
-
-            try:
-                message = JSONRPCMessage.model_validate_json(body)
-            except ValidationError as e:
-                is_parse_error = any(err["type"] == "json_invalid" for err in e.errors())
-                if is_parse_error:
-                    return self._create_error_response(f"Parse error: {e!s}", HTTPStatus.BAD_REQUEST, PARSE_ERROR)
-                return self._create_error_response(f"Validation error: {e!s}", HTTPStatus.BAD_REQUEST, INVALID_PARAMS)
-
+            # The session check is not admission: it runs after it, as it depends on whether this is initialize
             is_initialization_request = isinstance(message.root, JSONRPCRequest) and message.root.method == "initialize"
-
-            if is_initialization_request:
-                if self.mcp_session_id:
-                    request_session_id = self._get_session_id(request)
-                    if request_session_id and request_session_id != self.mcp_session_id:
-                        return self._create_error_response(
-                            "Not Found: Invalid or expired session ID", HTTPStatus.NOT_FOUND
-                        )
-
-            rpc_id = getattr(message.root, "id", None)
-            if is_initialization_request:
-                error_response = await self._validate_protocol_version(request, rpc_id)
-            else:
-                error_response = await self._validate_request_headers(request, rpc_id)
+            error_response = await self._validate_session(request, is_initialization_request=is_initialization_request)
             if error_response is not None:
                 return error_response
 
-            if isinstance(message.root, JSONRPCRequest):
-                error_response = self._validate_request_meta(request, message.root)
-                if error_response is not None:
-                    return error_response
+            metadata = ServerMessageMetadata(request=request, served_version=decision.served_version)
 
             # For notifications and responses only, return 202 Accepted
             if not isinstance(message.root, JSONRPCRequest):
                 response = self._create_json_response(None, HTTPStatus.ACCEPTED)
-                metadata = ServerMessageMetadata(request=request)
                 session_message = SessionMessage(message, metadata=metadata)
                 await writer.send(session_message)
                 return response
@@ -271,7 +217,6 @@ class StreamableHTTPServerTransport:
             request_stream_reader = self._request_streams[request_id][1]
 
             if self.is_json_response_enabled:
-                metadata = ServerMessageMetadata(request=request)
                 session_message = SessionMessage(message, metadata=metadata)
                 await writer.send(session_message)
                 try:
@@ -342,7 +287,6 @@ class StreamableHTTPServerTransport:
                             tg.create_task(_process_response_inner())
                             tg.create_task(_sse_writer())
 
-                            metadata = ServerMessageMetadata(request=request)
                             session_message = SessionMessage(message, metadata=metadata)
                             await writer.send(session_message)
 
@@ -367,13 +311,10 @@ class StreamableHTTPServerTransport:
         if writer is None:
             raise ValueError("No read stream writer available. Ensure connect() is called first.")
 
-        _, has_sse = self._check_accept_headers(request)
-        if not has_sse:
-            return self._create_error_response(
-                "Not Acceptable: Client must accept text/event-stream", HTTPStatus.NOT_ACCEPTABLE
-            )
-
-        error_response = await self._validate_request_headers(request)
+        decision = await admit(request, self._supported_versions)
+        if isinstance(decision, Refused):
+            return self._refusal_response(decision)
+        error_response = await self._validate_session(request)
         if error_response is not None:
             return error_response
 
@@ -438,7 +379,10 @@ class StreamableHTTPServerTransport:
                 "Method Not Allowed: Session termination not supported", HTTPStatus.METHOD_NOT_ALLOWED
             )
 
-        error_response = await self._validate_request_headers(request)
+        decision = await admit(request, self._supported_versions)
+        if isinstance(decision, Refused):
+            return self._refusal_response(decision)
+        error_response = await self._validate_session(request)
         if error_response is not None:
             return error_response
 
@@ -478,74 +422,22 @@ class StreamableHTTPServerTransport:
             headers[MCP_SESSION_ID_HEADER] = self.mcp_session_id
         return self._create_error_response("Method Not Allowed", HTTPStatus.METHOD_NOT_ALLOWED, headers=headers)
 
-    async def _validate_request_headers(
-        self, request: web.Request, request_id: RequestId | None = None
+    async def _validate_session(
+        self, request: web.Request, *, is_initialization_request: bool = False
     ) -> web.Response | None:
-        error_response = await self._validate_protocol_version(request, request_id)
-        if error_response is not None:
-            return error_response
-        return await self._validate_session(request)
-
-    async def _validate_session(self, request: web.Request) -> web.Response | None:
         if not self.mcp_session_id:
             return None
 
         request_session_id = self._get_session_id(request)
+        if is_initialization_request:
+            # initialize opens a session: only another session's ID is wrong
+            if request_session_id and request_session_id != self.mcp_session_id:
+                return self._create_error_response("Not Found: Invalid or expired session ID", HTTPStatus.NOT_FOUND)
+            return None
         if not request_session_id:
             return self._create_error_response("Bad Request: Missing session ID", HTTPStatus.BAD_REQUEST)
         if request_session_id != self.mcp_session_id:
             return self._create_error_response("Not Found: Invalid or expired session ID", HTTPStatus.NOT_FOUND)
-        return None
-
-    async def _validate_protocol_version(
-        self, request: web.Request, request_id: RequestId | None = None
-    ) -> web.Response | None:
-        protocol_version = request.headers.get(MCP_PROTOCOL_VERSION_HEADER)
-        if protocol_version is None:
-            protocol_version = DEFAULT_NEGOTIATED_VERSION
-
-        if protocol_version not in self._supported_versions:
-            supported_versions = ", ".join(self._supported_versions)
-            return self._create_error_response(
-                f"Bad Request: Unsupported protocol version: {protocol_version}. "
-                + f"Supported versions: {supported_versions}",
-                HTTPStatus.BAD_REQUEST,
-                UNSUPPORTED_PROTOCOL_VERSION,
-                request_id="server-error" if request_id is None else request_id,
-                data={"supported": self._supported_versions, "requested": protocol_version},
-            )
-        return None
-
-    def _validate_request_meta(self, request: web.Request, rpc_request: JSONRPCRequest) -> web.Response | None:
-        """Check the params["_meta"] fields that every 2026-07-28 request must carry.
-
-        A request is a 2026-07-28 one when its header names that revision or
-        its params["_meta"] carries a protocol version. A rejection must have
-        status 400, so the check runs here, before the response is started.
-        """
-        header_version = request.headers.get(MCP_PROTOCOL_VERSION_HEADER)
-        meta = (rpc_request.params or {}).get("_meta")
-        if not isinstance(meta, dict):
-            meta = {}
-        meta_version = meta.get(PROTOCOL_VERSION_META_KEY)
-        if header_version not in MODERN_PROTOCOL_VERSIONS and meta_version is None:
-            return None
-
-        missing = [key for key in (PROTOCOL_VERSION_META_KEY, CLIENT_CAPABILITIES_META_KEY) if key not in meta]
-        if missing:
-            return self._create_error_response(
-                f"Invalid params: params._meta is missing {', '.join(missing)}",
-                HTTPStatus.BAD_REQUEST,
-                INVALID_PARAMS,
-                request_id=rpc_request.id,
-            )
-        if header_version != meta_version:
-            return self._create_error_response(
-                "Bad Request: MCP-Protocol-Version header does not match the params._meta protocol version",
-                HTTPStatus.BAD_REQUEST,
-                HEADER_MISMATCH,
-                request_id=rpc_request.id,
-            )
         return None
 
     async def _replay_events(self, last_event_id: str, request: web.Request) -> web.StreamResponse:  # noqa: C901
