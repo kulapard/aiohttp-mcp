@@ -3,6 +3,8 @@
 Each protocol version has its own set of response models containing only
 the fields that existed in that version. The full models (2025-11-25)
 are used internally; these are used only for serialization to older clients.
+A content block type that a version lacks is replaced, not dropped: at
+2025-03-26 a resource_link block goes out as a text block.
 """
 
 from typing import Any
@@ -245,15 +247,17 @@ _VERSION_MODELS: dict[tuple[type[BaseModel], str], type[BaseModel]] = {
 
 
 def _resource_link_as_text(link: ResourceLink) -> TextContent:
-    """The block a 2025-03-26 client gets for ``link``: that revision has no resource_link content block.
+    """The block a 2025-03-26 client gets for ``link``.
 
-    The spec does not say what replaces it. A text block that names the link keeps it visible to the model,
-    where dropping it could leave a tool result with no content (issue #152).
+    The 2025-03-26 schema has no resource_link block: ``CallToolResult.content`` and ``PromptMessage.content``
+    allow only text, image, audio and embedded resource blocks. The spec does not say what replaces it. A text
+    block that names the link keeps it visible to the model, where dropping it could leave a tool result with no
+    content (issue #152).
     """
     return TextContent(text=f"{link.name}: {link.uri}")
 
 
-def _without_resource_links(obj: BaseModel) -> BaseModel:
+def _resource_links_as_text(obj: BaseModel) -> BaseModel:
     """``obj`` with a resource_link block, alone or as a prompt message's content, replaced by a text block."""
     if isinstance(obj, ResourceLink):
         return _resource_link_as_text(obj)
@@ -277,7 +281,7 @@ def dump_for_version(obj: BaseModel, version: str) -> dict[str, Any]:
     as a text block.
     """
     if version == "2025-03-26":
-        obj = _without_resource_links(obj)
+        obj = _resource_links_as_text(obj)
     if version == LATEST_PROTOCOL_VERSION:
         return obj.model_dump(mode="json", by_alias=True, exclude_none=True)
 
