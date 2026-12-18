@@ -501,6 +501,9 @@ def _build_output_adapter(
     if annotation is inspect.Parameter.empty or annotation is Any:
         return None, None, None
 
+    # Before TypeAdapter: up to Python 3.13 a forward reference keeps the first value it resolves to
+    return_type = _resolved_return_type(fn, annotation)
+
     try:
         adapter = TypeAdapter(annotation)
         schema = adapter.json_schema(mode="serialization")
@@ -514,7 +517,7 @@ def _build_output_adapter(
         return None, None, None
 
     # A content block is the tool's content, not a value to describe with a schema
-    if _is_content_block(fn, annotation, adapter.core_schema):
+    if _is_content_block(return_type, adapter.core_schema):
         return None, None, None
 
     # Only use adapter for serialization of structured types (BaseModel, dataclass).
@@ -529,21 +532,23 @@ def _build_output_adapter(
     return schema, serialization_adapter, adapter
 
 
-def _is_content_block(fn: Callable[..., Any], annotation: Any, core_schema: Mapping[str, Any]) -> bool:
-    """Whether a return annotation is a content block, however it is spelled.
-
-    The annotation decides when it resolves to a class: forward references are resolved in
-    the tool's module and ``Annotated`` is looked through. That holds when a validator or a
-    pydantic release before 2.4 wraps the model in its core schema, and when the tool's own
-    class shares a content block's name, which pydantic may resolve in this module instead.
-    Anything else, such as a type alias, generic or not, is settled by pydantic's core schema.
-    """
+def _resolved_return_type(fn: Callable[..., Any], annotation: Any) -> Any:
+    """The return annotation with forward references resolved in the tool's module and ``Annotated`` looked through."""
     with contextlib.suppress(Exception):  # a callable or a name get_type_hints cannot read
         annotation = get_type_hints(fn, include_extras=True).get("return", annotation)
-    if get_origin(annotation) is Annotated:
-        annotation = get_args(annotation)[0]
-    if isinstance(annotation, type):
-        return issubclass(annotation, _CONTENT_TYPES)
+    return get_args(annotation)[0] if get_origin(annotation) is Annotated else annotation
+
+
+def _is_content_block(return_type: Any, core_schema: Mapping[str, Any]) -> bool:
+    """Whether a tool's return type is a content block, however it is spelled.
+
+    A class decides: that holds when a validator or a pydantic release before 2.4 wraps the
+    model in its core schema, and when the tool's own class shares a content block's name,
+    which pydantic may resolve in this module instead. Anything else, such as a type alias,
+    generic or not, is settled by pydantic's core schema.
+    """
+    if isinstance(return_type, type):
+        return issubclass(return_type, _CONTENT_TYPES)
     return core_schema["type"] == "model" and issubclass(core_schema["cls"], _CONTENT_TYPES)
 
 
