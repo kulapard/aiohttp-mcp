@@ -3,7 +3,16 @@ from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 
 from anthropic import Anthropic
-from anthropic.types import ContentBlock, MessageParam, TextBlock, ToolParam, ToolResultBlockParam, ToolUseBlock
+from anthropic.types import (
+    AssistantMessageParam,
+    ContentBlock,
+    MessageParam,
+    TextBlock,
+    ToolParam,
+    ToolResultBlockParam,
+    ToolUseBlock,
+    UserMessageParam,
+)
 from dotenv import load_dotenv
 from mcp import ClientSession
 from mcp.client.sse import sse_client
@@ -42,7 +51,7 @@ class MCPClient:
 
         # Prepare the initial message
         messages: list[MessageParam] = [
-            MessageParam(
+            UserMessageParam(
                 role="user",
                 content=query,
             )
@@ -84,13 +93,13 @@ class MCPClient:
 
                 assistant_message_content.append(content)
                 messages.append(
-                    MessageParam(
+                    AssistantMessageParam(
                         role="assistant",
                         content=assistant_message_content,
                     )
                 )
                 messages.append(
-                    MessageParam(
+                    UserMessageParam(
                         role="user",
                         content=[
                             ToolResultBlockParam(
