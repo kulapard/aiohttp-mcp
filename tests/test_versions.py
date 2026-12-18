@@ -346,6 +346,37 @@ async def test_annotated_content_block_tool_returns_the_block_as_content(version
 
 
 # ---------------------------------------------------------------------------
+# Structured results for any return type at 2026-07-28 (issue #101)
+# ---------------------------------------------------------------------------
+
+MAYBE_COUNT_SCHEMA = {"anyOf": [{"type": "integer"}, {"type": "null"}]}
+
+
+@pytest.mark.parametrize(
+    ("version", "schema", "content", "structured"),
+    [
+        *[(v, None, "None", {}) for v in ALL_VERSIONS[:3]],
+        ("2026-07-28", MAYBE_COUNT_SCHEMA, "null", {"structuredContent": None}),
+    ],
+)
+async def test_optional_int_returning_none_is_null_structured_content_only_at_2026_07_28(
+    version: str, schema: dict[str, Any] | None, content: str, structured: dict[str, Any]
+) -> None:
+    async def maybe_count() -> int | None:
+        return None
+
+    registry = Registry()
+    registry.register_tool(maybe_count)
+    server = MCPServer(registry=registry)
+
+    tools = await server._dispatch("tools/list", {}, version)
+    result = await server._dispatch("tools/call", {"name": "maybe_count", "arguments": {}}, version)
+
+    assert tools["tools"][0].get("outputSchema") == schema
+    assert result == {"content": [{"type": "text", "text": content}], **structured, "isError": False}
+
+
+# ---------------------------------------------------------------------------
 # 2026-07-28 version tests (issue #93)
 # ---------------------------------------------------------------------------
 
