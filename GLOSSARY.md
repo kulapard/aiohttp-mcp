@@ -18,13 +18,9 @@ _Avoid_: handshake-era version, 2025-xx
 The protocol version at which the server answers one request: in a legacy session, the version agreed at `initialize`; otherwise, the version the request names, or 2025-03-26 if it names none.
 _Avoid_: negotiated version (only what `initialize` agrees on), request version
 
-**Accepted versions**:
-The protocol versions an application serves.
-_Avoid_: supported versions
-
-**Advertised versions**:
-The accepted versions an application names to clients, when it lists the versions it serves or refuses one it does not.
-_Avoid_: supported versions
+**Supported versions**:
+The protocol versions an application serves. It names all of them, and only them, when it lists its versions and when it refuses a version it does not serve.
+_Avoid_: accepted versions, advertised versions
 
 ### Serving
 
