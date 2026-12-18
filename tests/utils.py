@@ -4,6 +4,7 @@ from typing import Any
 
 from aiohttp import web
 from aiohttp.test_utils import TestClient
+from pydantic import AnyUrl
 
 from aiohttp_mcp import AiohttpMCP
 from aiohttp_mcp.protocol.models import (
@@ -34,11 +35,11 @@ CONTENT_BLOCKS: dict[str, tuple[Content, dict[str, Any]]] = {
         {"type": "audio", "data": "aGk=", "mimeType": "audio/wav"},
     ),
     "embedded-resource": (
-        EmbeddedResource(resource=TextResourceContents(uri="file:///notes.txt", text="notes")),  # type: ignore[arg-type]
+        EmbeddedResource(resource=TextResourceContents(uri=AnyUrl("file:///notes.txt"), text="notes")),
         {"type": "resource", "resource": {"uri": "file:///notes.txt", "text": "notes"}},
     ),
     "resource-link": (
-        ResourceLink(name="notes", uri="file:///notes.txt"),  # type: ignore[arg-type]
+        ResourceLink(name="notes", uri=AnyUrl("file:///notes.txt")),
         {"type": "resource_link", "name": "notes", "uri": "file:///notes.txt"},
     ),
 }

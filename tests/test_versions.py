@@ -9,7 +9,6 @@ from typing import Any
 import pytest
 from pydantic import AnyUrl
 
-from aiohttp_mcp import AiohttpMCP
 from aiohttp_mcp.protocol.models import (
     Annotations,
     Icon,
@@ -23,10 +22,11 @@ from aiohttp_mcp.protocol.models import (
     ToolAnnotations,
     ToolExecution,
 )
+from aiohttp_mcp.protocol.registry import Registry
 from aiohttp_mcp.protocol.server import MCPServer
 from aiohttp_mcp.protocol.versions import dump_for_version
 
-from .utils import CONTENT_BLOCKS, add_content_block_tools
+from .utils import CONTENT_BLOCKS, content_block_tool
 
 ALL_VERSIONS = ["2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"]
 
@@ -302,13 +302,17 @@ class TestPassthroughModels:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("version", ALL_VERSIONS)
-async def test_content_block_tools_have_no_output_schema(version: str) -> None:
-    mcp = AiohttpMCP()
-    add_content_block_tools(mcp)
-    server = MCPServer(registry=mcp._registry)
+@pytest.fixture
+def content_block_server() -> MCPServer:
+    registry = Registry()
+    for name, (block, _) in CONTENT_BLOCKS.items():
+        registry.register_tool(content_block_tool(block), name=name)
+    return MCPServer(registry=registry)
 
-    result = await server._dispatch("tools/list", {}, version)
+
+@pytest.mark.parametrize("version", ALL_VERSIONS)
+async def test_content_block_tools_have_no_output_schema(content_block_server: MCPServer, version: str) -> None:
+    result = await content_block_server._dispatch("tools/list", {}, version)
 
     assert [(t["name"], "outputSchema" in t) for t in result["tools"]] == [(name, False) for name in CONTENT_BLOCKS]
 
@@ -317,12 +321,10 @@ async def test_content_block_tools_have_no_output_schema(version: str) -> None:
 @pytest.mark.parametrize(
     ("name", "wire"), [(name, wire) for name, (_, wire) in CONTENT_BLOCKS.items()], ids=list(CONTENT_BLOCKS)
 )
-async def test_content_block_tool_returns_the_block_as_content(name: str, wire: dict[str, Any], version: str) -> None:
-    mcp = AiohttpMCP()
-    add_content_block_tools(mcp)
-    server = MCPServer(registry=mcp._registry)
-
-    result = await server._dispatch("tools/call", {"name": name, "arguments": {}}, version)
+async def test_content_block_tool_returns_the_block_as_content(
+    content_block_server: MCPServer, name: str, wire: dict[str, Any], version: str
+) -> None:
+    result = await content_block_server._dispatch("tools/call", {"name": name, "arguments": {}}, version)
 
     assert result == {"content": [wire], "isError": False}
 
