@@ -10,6 +10,7 @@ from collections.abc import Callable, Iterable, Sequence
 from typing import Annotated, Any, Literal, TypedDict
 
 import pytest
+import typing_extensions
 from pydantic import AfterValidator, BaseModel, TypeAdapter, model_validator
 
 from aiohttp_mcp import AiohttpMCP, CallToolResult
@@ -721,8 +722,12 @@ TEXT_LIKE_RETURNS = [
     pytest.param(type(None), None, "None", id="none-type"),
     pytest.param(Any, 3, "3", id="any"),
 ]
+TEXT_LIKE_RETURNS += [pytest.param(typing_extensions.TypeAliasType("Text", str), "hi", "hi", id="extensions-alias")]
 if sys.version_info >= (3, 12):
-    TEXT_LIKE_RETURNS += [pytest.param(TypeAliasType("Text", Annotated[str, "note"]), "hi", "hi", id="type-alias")]
+    TEXT_LIKE_RETURNS += [
+        pytest.param(TypeAliasType("Text", Annotated[str, "note"]), "hi", "hi", id="type-alias"),
+        pytest.param(TypeAliasType("Identity", T, type_params=(T,))[str], "hi", "hi", id="generic-alias"),
+    ]
 
 
 @pytest.mark.parametrize(("annotation", "value", "text"), TEXT_LIKE_RETURNS)
@@ -753,8 +758,14 @@ CONTENT_BLOCK_HOLDERS = [
     pytest.param(Annotated[list[TextContent], "note"], [HI], id="annotated-list"),
     pytest.param(list["TextContent"], [HI], id="list-forward-ref"),
 ]
+CONTENT_BLOCK_HOLDERS += [
+    pytest.param(typing_extensions.TypeAliasType("Blocks", list[TextContent]), [HI], id="extensions-alias")
+]
 if sys.version_info >= (3, 12):
-    CONTENT_BLOCK_HOLDERS += [pytest.param(TypeAliasType("Blocks", list[TextContent]), [HI], id="type-alias")]
+    CONTENT_BLOCK_HOLDERS += [
+        pytest.param(TypeAliasType("Blocks", list[TextContent]), [HI], id="type-alias"),
+        pytest.param(TypeAliasType("Blocks", list[T], type_params=(T,))[TextContent], [HI], id="generic-alias"),
+    ]
 
 
 @pytest.mark.parametrize(("annotation", "value"), CONTENT_BLOCK_HOLDERS)
@@ -826,6 +837,26 @@ async def test_content_block_inside_an_object_keeps_its_object_schema(annotation
 
     assert [schema and schema["type"] for schema in schemas] == ["object"] * 3
     assert ["structuredContent" in result for result in results] == [True] * 3
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="type statement needs Python 3.12")
+async def test_recursive_type_alias_is_structured_only_at_2026_07_28() -> None:
+    namespace: dict[str, Any] = {}
+    exec("type Nested = list[Nested] | int", namespace)
+
+    async def nested() -> Any:
+        return [1, [2]]
+
+    nested.__annotations__["return"] = namespace["Nested"]
+    mcp = AiohttpMCP()
+    mcp.add_tool(nested)
+
+    legacy = [(await mcp.list_tools(version=v))[0].outputSchema for v in [None, *LEGACY_VERSIONS]]
+    modern = await mcp.call_tool("nested", {}, version="2026-07-28")
+
+    assert legacy == [None] * 4
+    assert (await mcp.list_tools(version="2026-07-28"))[0].outputSchema is not None
+    assert modern == {"content": [TextContent(text="[1,[2]]")], "structuredContent": [1, [2]]}
 
 
 def test_structured_content_must_be_an_object() -> None:

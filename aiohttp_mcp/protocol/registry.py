@@ -495,8 +495,8 @@ def _build_output_adapter(
     - output_schema is the JSON Schema of the serialized return value, whatever its root;
       ``_output_schema_at`` decides which protocol versions see it. ``str``, ``bytes``, ``None``
       and ``Any`` get none, since ``structuredContent`` would only repeat the text. A content
-      block, alone or in a list, sequence or union, gets none either: the tool returns it in
-      ``content`` unchanged
+      block, alone or in a list, sequence or union, gets none either: a block or a ``list`` of
+      blocks goes to ``content`` unchanged
     - output_adapter is only set for structured types (BaseModel, dataclass) that need
       special serialization via TypeAdapter.dump_json()
     - structured_adapter is set together with output_schema and produces ``structuredContent``
@@ -518,7 +518,7 @@ def _build_output_adapter(
     # Before TypeAdapter: up to Python 3.13 a forward reference keeps the first value it resolves to
     return_type = _resolved_return_type(fn, annotation)
     # structuredContent would only repeat the text the tool returns
-    if _read_through(return_type) in _TEXT_LIKE_TYPES:
+    if _read_through(return_type, set()) in _TEXT_LIKE_TYPES:
         return None, None, None
 
     try:
@@ -535,6 +535,9 @@ def _build_output_adapter(
 
     # Content blocks are the tool's content, not a value to describe with a schema
     if _returns_content_blocks(return_type, adapter.core_schema):
+        return None, None, None
+    # A text-like type the annotation does not show, such as a generic alias of str
+    if not isinstance(return_type, type) and _is_text_like_core_schema(adapter.core_schema):
         return None, None, None
 
     # Only use adapter for serialization of structured types (BaseModel, dataclass).
@@ -579,7 +582,7 @@ def _resolved_return_type(fn: Callable[..., Any], annotation: Any) -> Any:
 
 
 def _returns_content_blocks(return_type: Any, core_schema: Mapping[str, Any]) -> bool:
-    """Whether a tool's return type is a content block or holds one (``_holds_content_block``), however spelled.
+    """Whether a tool's return type is a content block, or a list, sequence or union that holds one, however spelled.
 
     The resolved return type decides where it can be read, and a class always decides: that holds
     when a validator or a pydantic release before 2.4 wraps the model in its core schema, and when
@@ -587,22 +590,24 @@ def _returns_content_blocks(return_type: Any, core_schema: Mapping[str, Any]) ->
     instead. Anything else, such as a generic type alias or a forward reference inside an alias,
     is settled by pydantic's core schema.
     """
-    if _holds_content_block(return_type):
+    if _holds_content_block(return_type, set()):
         return True
     if isinstance(return_type, type):
         return False
-    return core_schema["type"] == "model" and issubclass(core_schema["cls"], _CONTENT_TYPES)
+    return _core_holds_content_block(core_schema, {}, set())
 
 
-def _read_through(tp: Any) -> Any:
+def _read_through(tp: Any, seen_aliases: set[int]) -> Any:
     """A type with ``Annotated`` and type aliases (``type X = ...``) read through.
 
-    Stops at an alias that refers to itself or to a name that does not exist (``type X = X``, ``type X = Missing``).
+    Stops at an alias already in ``seen_aliases``, which a recursive alias such as ``type X = list[X] | int``
+    reaches again, and at one that names a missing type (``type X = Missing``).
     """
-    seen: set[int] = set()
-    while id(tp) not in seen:
-        seen.add(id(tp))
+    while True:
         if sys.version_info >= (3, 12) and isinstance(tp, typing.TypeAliasType):
+            if id(tp) in seen_aliases:
+                return tp
+            seen_aliases.add(id(tp))
             try:
                 tp = tp.__value__
             except NameError:
@@ -611,22 +616,65 @@ def _read_through(tp: Any) -> Any:
             tp = get_args(tp)[0]
         else:
             return tp
-    return tp
 
 
-def _holds_content_block(tp: Any) -> bool:
+def _holds_content_block(tp: Any, seen_aliases: set[int]) -> bool:
     """Whether a type is a content block, or a list, sequence or union that holds one.
 
-    Reads through ``Annotated`` and type aliases.
+    Reads through ``Annotated`` and type aliases, each alias once.
     """
-    tp = _read_through(tp)
+    tp = _read_through(tp, seen_aliases)
     origin = get_origin(tp)
     if origin is Union or origin is types.UnionType:
-        return any(_holds_content_block(arg) for arg in get_args(tp))
+        return any(_holds_content_block(arg, seen_aliases) for arg in get_args(tp))
     if origin in (list, Sequence, Iterable):
         args = get_args(tp)
-        return bool(args) and _holds_content_block(args[0])
+        return bool(args) and _holds_content_block(args[0], seen_aliases)
     return isinstance(tp, type) and issubclass(tp, _CONTENT_TYPES)
+
+
+def _core_holds_content_block(
+    schema: Mapping[str, Any], definitions: dict[str, Mapping[str, Any]], seen_refs: set[str]
+) -> bool:
+    """Whether a pydantic core schema is a content block model, or a list, optional or union that holds one."""
+    schema, definitions = _core_followed(schema, definitions, seen_refs)
+    match schema["type"]:
+        case "model":
+            return issubclass(schema["cls"], _CONTENT_TYPES)
+        case "list" | "generator":
+            items = schema.get("items_schema")
+            return items is not None and _core_holds_content_block(items, definitions, seen_refs)
+        case "nullable":
+            return _core_holds_content_block(schema["schema"], definitions, seen_refs)
+        case "union":
+            choices = [choice[0] if isinstance(choice, tuple) else choice for choice in schema["choices"]]
+            return any(_core_holds_content_block(choice, definitions, seen_refs) for choice in choices)
+    return False
+
+
+def _is_text_like_core_schema(schema: Mapping[str, Any]) -> bool:
+    """Whether a pydantic core schema stands for ``str``, ``bytes``, ``None`` or ``Any``."""
+    return _core_followed(schema, {}, set())[0]["type"] in ("str", "bytes", "none", "any")
+
+
+def _core_followed(
+    schema: Mapping[str, Any], definitions: dict[str, Mapping[str, Any]], seen_refs: set[str]
+) -> tuple[Mapping[str, Any], dict[str, Mapping[str, Any]]]:
+    """A core schema with ``definitions`` wrappers and references followed, each reference once.
+
+    Returns the schema reached and the definitions in scope there; a reference already followed stays one.
+    """
+    while True:
+        if schema["type"] == "definitions":
+            definitions = {**definitions, **{d["ref"]: d for d in schema["definitions"]}}
+            schema = schema["schema"]
+        elif schema["type"] == "definition-ref" and schema["schema_ref"] in definitions:
+            if schema["schema_ref"] in seen_refs:
+                return schema, definitions
+            seen_refs.add(schema["schema_ref"])
+            schema = definitions[schema["schema_ref"]]
+        else:
+            return schema, definitions
 
 
 def _build_content(td: ToolDef, result: Any) -> list[Content]:
