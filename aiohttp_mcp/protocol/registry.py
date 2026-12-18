@@ -4,15 +4,16 @@ Manages registration, listing, and execution of MCP primitives.
 Replaces FastMCP's internal tool/resource/prompt management.
 """
 
+import contextlib
 import dataclasses
 import inspect
 import json as _json_module
 import logging
 import re
 import warnings
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Annotated, Any, get_args, get_origin, get_type_hints
 
 from pydantic import AnyUrl, BaseModel, TypeAdapter
 
@@ -480,7 +481,8 @@ def _build_output_adapter(
     Returns (output_schema, output_adapter, structured_adapter) where:
     - output_schema is set only when the return annotation maps to a JSON object
       (BaseModel, dataclass, TypedDict, dict[str, ...]): MCP up to 2025-11-25 requires
-      ``type: "object"`` at the root and clients reject the whole ``tools/list`` otherwise
+      ``type: "object"`` at the root and clients reject the whole ``tools/list`` otherwise.
+      A content block is an object but gets none: the tool returns it in ``content`` unchanged
     - output_adapter is only set for structured types (BaseModel, dataclass) that need
       special serialization via TypeAdapter.dump_json()
     - structured_adapter is set together with output_schema and produces ``structuredContent``
@@ -499,6 +501,9 @@ def _build_output_adapter(
     if annotation is inspect.Parameter.empty or annotation is Any:
         return None, None, None
 
+    # Before TypeAdapter: up to Python 3.13 a forward reference keeps the first value it resolves to
+    return_type = _resolved_return_type(fn, annotation)
+
     try:
         adapter = TypeAdapter(annotation)
         schema = adapter.json_schema(mode="serialization")
@@ -511,6 +516,10 @@ def _build_output_adapter(
         )
         return None, None, None
 
+    # A content block is the tool's content, not a value to describe with a schema
+    if _is_content_block(return_type, adapter.core_schema):
+        return None, None, None
+
     # Only use adapter for serialization of structured types (BaseModel, dataclass).
     # Simple types (str, int, dict, list) are already handled by _convert_to_content.
     is_model = isinstance(annotation, type) and issubclass(annotation, BaseModel)
@@ -521,6 +530,31 @@ def _build_output_adapter(
         return None, serialization_adapter, None
 
     return schema, serialization_adapter, adapter
+
+
+def _resolved_return_type(fn: Callable[..., Any], annotation: Any) -> Any:
+    """The return annotation with forward references resolved in the tool's module and ``Annotated`` looked through.
+
+    Up to Python 3.13 equal ``Annotated[...]`` expressions in different modules share one
+    ``ForwardRef``, which keeps the value it was first evaluated to. A ``localns`` that is not
+    the module's globals makes ``get_type_hints`` evaluate it again, in this tool's module.
+    """
+    with contextlib.suppress(Exception):  # a callable or a name get_type_hints cannot read
+        annotation = get_type_hints(fn, localns={}, include_extras=True).get("return", annotation)
+    return get_args(annotation)[0] if get_origin(annotation) is Annotated else annotation
+
+
+def _is_content_block(return_type: Any, core_schema: Mapping[str, Any]) -> bool:
+    """Whether a tool's return type is a content block, however it is spelled.
+
+    A class decides: that holds when a validator or a pydantic release before 2.4 wraps the
+    model in its core schema, and when the tool's own class shares a content block's name,
+    which pydantic may resolve in this module instead. Anything else, such as a type alias,
+    generic or not, is settled by pydantic's core schema.
+    """
+    if isinstance(return_type, type):
+        return issubclass(return_type, _CONTENT_TYPES)
+    return core_schema["type"] == "model" and issubclass(core_schema["cls"], _CONTENT_TYPES)
 
 
 def _build_content(td: ToolDef, result: Any) -> list[Content]:

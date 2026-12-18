@@ -3,15 +3,21 @@
 import dataclasses
 import inspect
 import json
+import sys
 from collections.abc import Callable
-from typing import Any
+from typing import Annotated, Any, TypedDict
 
 import pytest
-from pydantic import BaseModel, TypeAdapter
+from pydantic import AfterValidator, BaseModel, TypeAdapter, model_validator
 
 from aiohttp_mcp import AiohttpMCP
-from aiohttp_mcp.protocol.models import TextContent
-from aiohttp_mcp.protocol.registry import ToolError, _build_output_adapter, _build_structured_content
+from aiohttp_mcp.protocol.models import Content, TextContent
+from aiohttp_mcp.protocol.registry import Registry, ToolError, _build_output_adapter, _build_structured_content
+
+from .utils import CONTENT_BLOCKS, content_block_tool
+
+if sys.version_info >= (3, 12):
+    from typing import TypeAliasType, TypeVar
 
 # -- Test models --
 
@@ -466,6 +472,113 @@ class TestBackwardCompatibility:
         content = result[0]
         assert isinstance(content, TextContent)
         assert content.text == "custom"
+
+
+@pytest.mark.parametrize("block", [block for block, _ in CONTENT_BLOCKS.values()], ids=list(CONTENT_BLOCKS))
+async def test_content_block_return_goes_to_content_unchanged(block: Content) -> None:
+    registry = Registry()
+    registry.register_tool(content_block_tool(block), name="block")
+
+    tools = await registry.list_tools()
+    assert tools[0].outputSchema is None
+    assert await registry.call_tool_structured("block", {}) == ([block], None)
+    assert await registry.call_tool("block", {}) == [block]
+
+
+class CheckedText(TextContent):
+    @model_validator(mode="after")
+    def check(self) -> "CheckedText":
+        return self
+
+
+# Other ways to annotate a TextContent return
+TEXT_CONTENT_ANNOTATIONS = [
+    pytest.param(Annotated[TextContent, "note"], id="annotated"),
+    pytest.param(Annotated[TextContent, AfterValidator(lambda v: v)], id="annotated-validator"),
+    pytest.param(Annotated["TextContent", "note"], id="annotated-forward-ref"),
+    # -> "TextContent" under `from __future__ import annotations` is stored quoted twice
+    pytest.param("'TextContent'", id="quoted-under-postponed-evaluation"),
+    pytest.param(CheckedText, id="subclass-with-validator"),
+]
+if sys.version_info >= (3, 12):
+    T = TypeVar("T")
+    TEXT_CONTENT_ANNOTATIONS += [
+        pytest.param(TypeAliasType("Block", TextContent), id="type-alias"),
+        pytest.param(TypeAliasType("Block", Annotated["TextContent", "note"]), id="type-alias-forward-ref"),
+        pytest.param(TypeAliasType("Noted", Annotated[T, "note"], type_params=(T,))[TextContent], id="generic-alias"),
+    ]
+
+
+@pytest.mark.parametrize("annotation", TEXT_CONTENT_ANNOTATIONS)
+async def test_content_block_annotated_otherwise_goes_to_content_unchanged(annotation: Any) -> None:
+    async def block() -> Any:
+        return TextContent(text="hi")
+
+    block.__annotations__["return"] = annotation
+    registry = Registry()
+    registry.register_tool(block)
+
+    tools = await registry.list_tools()
+    assert tools[0].outputSchema is None
+    assert await registry.call_tool_structured("block", {}) == ([TextContent(text="hi")], None)
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="type statement needs Python 3.12")
+@pytest.mark.parametrize("statement", ["type Alias = Alias", "type Alias = MissingName"], ids=["cyclic", "unresolved"])
+async def test_alias_pydantic_cannot_resolve_registers_without_output_schema(statement: str) -> None:
+    namespace: dict[str, Any] = {}
+    exec(statement, namespace)
+
+    async def tool_fn() -> Any:
+        return "hi"
+
+    tool_fn.__annotations__["return"] = namespace["Alias"]
+    registry = Registry()
+    registry.register_tool(tool_fn, name="alias")
+
+    tools = await registry.list_tools()
+    assert tools[0].outputSchema is None
+    assert await registry.call_tool_structured("alias", {}) == ([TextContent(text="hi")], None)
+
+
+async def test_own_class_named_like_a_content_block_is_not_one() -> None:
+    # A tool module with its own TextContent, which registry.py's namespace must not override
+    namespace: dict[str, Any] = {"Annotated": Annotated, "TypedDict": TypedDict}
+    exec(
+        "class TextContent(TypedDict):\n"
+        "    text: str\n"
+        "\n"
+        "async def own() -> Annotated['TextContent', 'note']:\n"
+        "    return {'text': 'hi'}\n",
+        namespace,
+    )
+    registry = Registry()
+    registry.register_tool(namespace["own"])
+
+    tools = await registry.list_tools()
+    _, structured = await registry.call_tool_structured("own", {})
+    assert (tools[0].outputSchema is not None, structured is not None) == (True, True)
+
+
+@pytest.mark.parametrize("first", ["block", "own"])
+async def test_same_forward_reference_in_two_modules_resolves_in_each(first: str) -> None:
+    # Up to Python 3.13 equal Annotated[...] expressions share one ForwardRef across modules
+    source = "async def tool() -> Annotated['TextContent', 'note']:\n    return {result}\n"
+    namespaces: dict[str, dict[str, Any]] = {
+        "block": {"Annotated": Annotated, "TextContent": TextContent},
+        "own": {"Annotated": Annotated, "TypedDict": TypedDict},
+    }
+    exec(source.format(result="TextContent(text='hi')"), namespaces["block"])
+    exec("class TextContent(TypedDict):\n    text: str\n\n" + source.format(result="{'text': 'hi'}"), namespaces["own"])
+    registry = Registry()
+    for name in sorted(namespaces, key=lambda name: name != first):
+        registry.register_tool(namespaces[name]["tool"], name=name)
+
+    schemas = {tool.name: tool.outputSchema is not None for tool in await registry.list_tools()}
+    _, own_structured = await registry.call_tool_structured("own", {})
+    assert schemas == {"block": False, "own": True}
+    assert await registry.call_tool_structured("block", {}) == ([TextContent(text="hi")], None)
+    assert own_structured is not None
 
 
 def test_structured_content_must_be_an_object() -> None:

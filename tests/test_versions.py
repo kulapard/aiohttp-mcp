@@ -4,6 +4,8 @@ Verifies that responses to older MCP clients exclude fields
 that didn't exist in their protocol version.
 """
 
+from typing import Annotated, Any
+
 import pytest
 from pydantic import AnyUrl
 
@@ -20,8 +22,11 @@ from aiohttp_mcp.protocol.models import (
     ToolAnnotations,
     ToolExecution,
 )
+from aiohttp_mcp.protocol.registry import Registry
 from aiohttp_mcp.protocol.server import MCPServer
 from aiohttp_mcp.protocol.versions import dump_for_version
+
+from .utils import CONTENT_BLOCKS, content_block_tool
 
 ALL_VERSIONS = ["2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"]
 
@@ -290,6 +295,54 @@ class TestPassthroughModels:
         content = TextContent(text="hello")
         for version in ALL_VERSIONS:
             assert dump_for_version(content, version) == {"type": "text", "text": "hello"}
+
+
+# ---------------------------------------------------------------------------
+# Tools that return a content block (issue #144)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def content_block_server() -> MCPServer:
+    registry = Registry()
+    for name, (block, _) in CONTENT_BLOCKS.items():
+        registry.register_tool(content_block_tool(block), name=name)
+    return MCPServer(registry=registry)
+
+
+@pytest.mark.parametrize("version", ALL_VERSIONS)
+async def test_content_block_tools_have_no_output_schema(content_block_server: MCPServer, version: str) -> None:
+    result = await content_block_server._dispatch("tools/list", {}, version)
+
+    assert [(t["name"], "outputSchema" in t) for t in result["tools"]] == [(name, False) for name in CONTENT_BLOCKS]
+
+
+@pytest.mark.parametrize("version", ALL_VERSIONS)
+@pytest.mark.parametrize(
+    ("name", "wire"), [(name, wire) for name, (_, wire) in CONTENT_BLOCKS.items()], ids=list(CONTENT_BLOCKS)
+)
+async def test_content_block_tool_returns_the_block_as_content(
+    content_block_server: MCPServer, name: str, wire: dict[str, Any], version: str
+) -> None:
+    result = await content_block_server._dispatch("tools/call", {"name": name, "arguments": {}}, version)
+
+    assert result == {"content": [wire], "isError": False}
+
+
+@pytest.mark.parametrize("version", ALL_VERSIONS)
+async def test_annotated_content_block_tool_returns_the_block_as_content(version: str) -> None:
+    async def block() -> Annotated[TextContent, "note"]:
+        return TextContent(text="hi")
+
+    registry = Registry()
+    registry.register_tool(block)
+    server = MCPServer(registry=registry)
+
+    tools = await server._dispatch("tools/list", {}, version)
+    result = await server._dispatch("tools/call", {"name": "block", "arguments": {}}, version)
+
+    assert "outputSchema" not in tools["tools"][0]
+    assert result == {"content": [{"type": "text", "text": "hi"}], "isError": False}
 
 
 # ---------------------------------------------------------------------------
