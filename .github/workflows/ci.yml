@@ -99,6 +99,32 @@ jobs:
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
 
+  # The suite on the lowest runtime dependency versions pyproject.toml allows.
+  # The dev dependency mcp needs a newer pydantic, so it and its interop tests stay out.
+  test-floors:
+    runs-on: ubuntu-latest
+    needs:
+      - pre-commit
+      - mypy
+      - ty
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the latest version of uv
+        uses: astral-sh/setup-uv@v10.4.1
+        with:
+          enable-cache: true
+          cache-dependency-glob: "pyproject.toml"
+          python-version: ${{ env.MIN_PYTHON_VERSION }}
+          # The 3.11 jobs above share the key without the suffix, and their cache lacks these versions
+          cache-suffix: floors
+          activate-environment: true
+      - name: Install the lowest allowed runtime dependencies
+        # -c pins every runtime dependency to floors.txt, so no test tool can lift one
+        run: |
+          uv pip compile pyproject.toml --resolution lowest-direct -o "$RUNNER_TEMP/floors.txt"
+          uv pip install -e . -c "$RUNNER_TEMP/floors.txt" pytest pytest-asyncio pytest-cov
+      - name: Run test
+        run: pytest --ignore=tests/test_mcp_client_interop.py
 
   # https://github.com/marketplace/actions/alls-green#why
   check: # This job does nothing and is only used for the branch protection
@@ -108,6 +134,7 @@ jobs:
       - mypy
       - ty
       - test
+      - test-floors
     runs-on: ubuntu-latest
     steps:
       - name: Dump GitHub context

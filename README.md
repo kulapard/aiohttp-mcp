@@ -350,9 +350,9 @@ uv run pytest
 ## Requirements
 
 - Python 3.11 or higher
-- aiohttp >= 3.9.0, < 4.0.0
+- aiohttp >= 3.11.0, < 4.0.0
 - aiohttp-sse >= 3.0, < 4.0.0
-- pydantic >= 2.0.0, < 3.0.0
+- pydantic >= 2.11.0, < 3.0.0
 
 ## License
 
