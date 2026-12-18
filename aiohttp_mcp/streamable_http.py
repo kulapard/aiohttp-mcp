@@ -30,7 +30,6 @@ from .protocol.models import (
     MODERN_PROTOCOL_VERSIONS,
     PARSE_ERROR,
     PROTOCOL_VERSION_META_KEY,
-    SUPPORTED_PROTOCOL_VERSIONS,
     UNSUPPORTED_PROTOCOL_VERSION,
     ErrorData,
     JSONRPCError,
@@ -89,6 +88,7 @@ class StreamableHTTPServerTransport:
     def __init__(
         self,
         mcp_session_id: str | None,
+        supported_versions: list[str],
         is_json_response_enabled: bool = False,
         event_store: EventStore | None = None,
     ) -> None:
@@ -98,6 +98,7 @@ class StreamableHTTPServerTransport:
         self.mcp_session_id = mcp_session_id
         self.is_json_response_enabled = is_json_response_enabled
         self._event_store = event_store
+        self._supported_versions = supported_versions
         self._request_streams: dict[
             RequestId,
             tuple[StreamWriter[EventMessage], StreamReader[EventMessage]],
@@ -120,7 +121,8 @@ class StreamableHTTPServerTransport:
         response_headers = {"Content-Type": CONTENT_TYPE_JSON}
         if headers:
             response_headers.update(headers)
-        if self.mcp_session_id:
+        # A refused protocol version is served no session: a client must not take up the ID
+        if self.mcp_session_id and error_code != UNSUPPORTED_PROTOCOL_VERSION:
             response_headers[MCP_SESSION_ID_HEADER] = self.mcp_session_id
 
         error_response = JSONRPCError(
@@ -502,15 +504,15 @@ class StreamableHTTPServerTransport:
         if protocol_version is None:
             protocol_version = DEFAULT_NEGOTIATED_VERSION
 
-        if protocol_version not in SUPPORTED_PROTOCOL_VERSIONS:
-            supported_versions = ", ".join(SUPPORTED_PROTOCOL_VERSIONS)
+        if protocol_version not in self._supported_versions:
+            supported_versions = ", ".join(self._supported_versions)
             return self._create_error_response(
                 f"Bad Request: Unsupported protocol version: {protocol_version}. "
                 + f"Supported versions: {supported_versions}",
                 HTTPStatus.BAD_REQUEST,
                 UNSUPPORTED_PROTOCOL_VERSION,
                 request_id="server-error" if request_id is None else request_id,
-                data={"supported": SUPPORTED_PROTOCOL_VERSIONS, "requested": protocol_version},
+                data={"supported": self._supported_versions, "requested": protocol_version},
             )
         return None
 

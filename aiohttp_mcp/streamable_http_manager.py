@@ -18,6 +18,7 @@ from uuid import uuid4
 from aiohttp import web
 
 from .protocol.messages import EventStore
+from .protocol.models import HANDSHAKE_PROTOCOL_VERSIONS, SUPPORTED_PROTOCOL_VERSIONS
 from .protocol.server import MCPServer
 from .streamable_http import MCP_SESSION_ID_HEADER, StreamableHTTPServerTransport
 
@@ -48,6 +49,8 @@ class StreamableHTTPSessionManager:
         self.json_response = json_response
         self.stateless = stateless
         self.session_idle_timeout = session_idle_timeout
+        # Modern versions have no sessions, so stateful mode serves legacy ones only (ADR 0001)
+        self._supported_versions = SUPPORTED_PROTOCOL_VERSIONS if stateless else HANDSHAKE_PROTOCOL_VERSIONS
 
         self._server_instances: dict[str, StreamableHTTPServerTransport] = {}
         self._tasks: set[asyncio.Task[None]] = set()
@@ -122,6 +125,7 @@ class StreamableHTTPSessionManager:
             mcp_session_id=None,
             is_json_response_enabled=self.json_response,
             event_store=None,
+            supported_versions=self._supported_versions,
         )
         task = self._start_server(http_transport, None)
 
@@ -160,6 +164,7 @@ class StreamableHTTPSessionManager:
             mcp_session_id=new_session_id,
             is_json_response_enabled=self.json_response,
             event_store=self.event_store,
+            supported_versions=self._supported_versions,
         )
         self._server_instances[new_session_id] = http_transport
         task = self._start_server(http_transport, new_session_id)

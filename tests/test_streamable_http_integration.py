@@ -77,7 +77,9 @@ from aiohttp import ClientSession, HttpVersion, web
 from aiohttp_mcp import AiohttpMCP, AppBuilder, InMemoryEventStore, build_mcp_app
 from aiohttp_mcp.protocol.messages import EventMessage, EventStore, SessionMessage
 from aiohttp_mcp.protocol.models import (
+    HANDSHAKE_PROTOCOL_VERSIONS,
     MCP_PROTOCOL_VERSION_HEADER,
+    SUPPORTED_PROTOCOL_VERSIONS,
     JSONRPCMessage,
     JSONRPCNotification,
     JSONRPCRequest,
@@ -93,7 +95,7 @@ from aiohttp_mcp.streamable_http import (
 )
 from aiohttp_mcp.streamable_http_manager import StreamableHTTPSessionManager
 
-from .utils import register_mcp_resources
+from .utils import register_mcp_resources, run_on_default_runner
 
 logger = logging.getLogger(__name__)
 
@@ -195,6 +197,7 @@ def transport_stateless(mcp_server: MCPServer) -> StreamableHTTPServerTransport:
     """Create a stateless StreamableHTTPServerTransport."""
     return StreamableHTTPServerTransport(
         mcp_session_id=None,
+        supported_versions=SUPPORTED_PROTOCOL_VERSIONS,
         is_json_response_enabled=False,
         event_store=None,
     )
@@ -205,6 +208,7 @@ def transport_stateful(mcp_server: MCPServer, mock_event_store: MockEventStore) 
     """Create a stateful StreamableHTTPServerTransport with session ID."""
     return StreamableHTTPServerTransport(
         mcp_session_id="test-session-123",
+        supported_versions=HANDSHAKE_PROTOCOL_VERSIONS,
         is_json_response_enabled=False,
         event_store=mock_event_store,
     )
@@ -215,6 +219,7 @@ def transport_json_mode(mcp_server: MCPServer) -> StreamableHTTPServerTransport:
     """Create a transport with JSON response mode enabled."""
     return StreamableHTTPServerTransport(
         mcp_session_id="json-session-456",
+        supported_versions=HANDSHAKE_PROTOCOL_VERSIONS,
         is_json_response_enabled=True,
         event_store=None,
     )
@@ -301,11 +306,15 @@ class TestStreamableHTTPServerTransport:
     def test_init_with_invalid_session_id(self) -> None:
         """Test that invalid session IDs raise ValueError."""
         with pytest.raises(ValueError, match="Session ID must only contain visible ASCII characters"):
-            StreamableHTTPServerTransport(mcp_session_id="invalid\x00session")
+            StreamableHTTPServerTransport(
+                mcp_session_id="invalid\x00session", supported_versions=HANDSHAKE_PROTOCOL_VERSIONS
+            )
 
     def test_init_with_valid_session_id(self) -> None:
         """Test initialization with valid session ID."""
-        transport = StreamableHTTPServerTransport(mcp_session_id="valid-session-123")
+        transport = StreamableHTTPServerTransport(
+            mcp_session_id="valid-session-123", supported_versions=HANDSHAKE_PROTOCOL_VERSIONS
+        )
         assert transport.mcp_session_id == "valid-session-123"
 
     async def test_handle_unsupported_method(self, transport_stateless: StreamableHTTPServerTransport) -> None:
@@ -767,6 +776,7 @@ class TestEventStore:
         """Test transport integration with event store."""
         transport = StreamableHTTPServerTransport(
             mcp_session_id="test-session",
+            supported_versions=HANDSHAKE_PROTOCOL_VERSIONS,
             is_json_response_enabled=False,
             event_store=mock_event_store,
         )
@@ -871,24 +881,6 @@ class TestSessionManagerEdgeCases:
             assert response.status == HTTPStatus.NOT_FOUND
 
 
-@asynccontextmanager
-async def run_on_default_runner(app: web.Application) -> AsyncIterator[str]:
-    """Serve like production: aiohttp's default runner keeps a handler running after its client disconnects.
-
-    aiohttp's TestServer cancels the handler instead, which hides what a disconnect does to the transport.
-    """
-    # A failing test can leave a handler waiting on its tool: do not wait the default 60 s for it at cleanup
-    runner = web.AppRunner(app, shutdown_timeout=1.0)
-    await runner.setup()
-    site = web.TCPSite(runner, "127.0.0.1", 0)
-    await site.start()
-    host, port = runner.addresses[0][:2]
-    try:
-        yield f"http://{host}:{port}{TEST_PATH}"
-    finally:
-        await runner.cleanup()
-
-
 async def wait_for_disconnect(request: web.Request) -> None:
     while request.transport is not None:
         await asyncio.sleep(0.01)
@@ -947,7 +939,7 @@ async def test_tool_runs_to_completion_after_client_closes_its_sse_stream(
         }
     app = app_builder.build()
     app.middlewares.append(mark_handled)
-    async with run_on_default_runner(app) as url, ClientSession() as session:
+    async with run_on_default_runner(app, TEST_PATH) as url, ClientSession() as session:
         response = await session.post(
             url,
             json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params},
@@ -993,7 +985,7 @@ async def test_resume_after_client_closes_its_sse_stream_continues_live(caplog: 
 
     app_builder = AppBuilder(mcp=mcp, path=TEST_PATH, stateless=False, json_response=False)
     headers = {"Accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}", MCP_PROTOCOL_VERSION_HEADER: "2025-11-25"}
-    async with run_on_default_runner(app_builder.build()) as url, ClientSession() as session:
+    async with run_on_default_runner(app_builder.build(), TEST_PATH) as url, ClientSession() as session:
         init = await session.post(
             url,
             json={
