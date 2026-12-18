@@ -237,6 +237,16 @@ class StartsWith:
             id="post-meta-version-without-header-is-not-served-at-2025-03-26",
         ),
         pytest.param(
+            Case(body=with_params(TOOLS_LIST, request_meta(MODERN))),
+            refused(HTTPStatus.BAD_REQUEST, HEADER_MISMATCH, HEADER_MISMATCH_MESSAGE, request_id=7),
+            id="post-legacy-header-modern-meta-version",
+        ),
+        pytest.param(
+            Case(headers=rpc_headers(MODERN), body=with_params(TOOLS_LIST, request_meta(True))),
+            refused(HTTPStatus.BAD_REQUEST, HEADER_MISMATCH, HEADER_MISMATCH_MESSAGE, request_id=7),
+            id="post-meta-version-not-a-string",
+        ),
+        pytest.param(
             Case(headers=rpc_headers("2099-01-01"), body=with_params(TOOLS_LIST, request_meta("2099-01-01"))),
             unsupported_version(request_id=7),
             id="post-version-checked-before-meta",

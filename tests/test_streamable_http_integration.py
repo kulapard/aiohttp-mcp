@@ -38,7 +38,6 @@ Test Coverage:
 
 - Error Handling:
   - Connection cleanup on errors
-  - Malformed message handling
   - Concurrent operation safety
   - Resource cleanup on termination
 
@@ -58,6 +57,7 @@ When to Add Tests Here:
 - Testing resource cleanup and error recovery
 
 Related Test Files:
+- test_admission.py: Admission rules (Accept, Content-Type, size, parse, protocol version, _meta)
 - test_streamable_http_unit.py: Unit tests with mocked requests
 - test_mcp_client_interop.py: Official mcp SDK client against the server over HTTP
 """
@@ -337,50 +337,6 @@ class TestStreamableHTTPServerTransport:
             response = await transport_stateful.handle_request(request)
             assert response.status == HTTPStatus.NOT_FOUND
 
-    async def test_post_without_accept_headers(self, transport_stateless: StreamableHTTPServerTransport) -> None:
-        """Test POST request without proper Accept headers."""
-        request = create_mock_request(method="POST", headers={"content-type": CONTENT_TYPE_JSON})
-
-        async with transport_stateless.connect():
-            response = await transport_stateless.handle_request(request)
-            assert response.status == HTTPStatus.NOT_ACCEPTABLE
-
-    async def test_post_without_json_content_type(self, transport_stateless: StreamableHTTPServerTransport) -> None:
-        """Test POST request without JSON content type."""
-        request = create_mock_request(
-            method="POST", headers={"accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}", "content-type": "text/plain"}
-        )
-
-        async with transport_stateless.connect():
-            response = await transport_stateless.handle_request(request)
-            assert response.status == HTTPStatus.UNSUPPORTED_MEDIA_TYPE
-
-    async def test_post_with_oversized_payload(self, transport_stateless: StreamableHTTPServerTransport) -> None:
-        """Test POST request with payload exceeding maximum size."""
-        large_payload = "x" * (4 * 1024 * 1024 + 1)  # Exceed 4MB limit
-
-        request = create_mock_request(
-            method="POST",
-            headers={"accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}", "content-type": CONTENT_TYPE_JSON},
-            body_text=large_payload,
-        )
-
-        async with transport_stateless.connect():
-            response = await transport_stateless.handle_request(request)
-            assert response.status == HTTPStatus.REQUEST_ENTITY_TOO_LARGE
-
-    async def test_post_with_invalid_json(self, transport_stateless: StreamableHTTPServerTransport) -> None:
-        """Test POST request with invalid JSON."""
-        request = create_mock_request(
-            method="POST",
-            headers={"accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}", "content-type": CONTENT_TYPE_JSON},
-            body_text="invalid json",
-        )
-
-        async with transport_stateless.connect():
-            response = await transport_stateless.handle_request(request)
-            assert response.status == HTTPStatus.BAD_REQUEST
-
     async def test_session_validation_missing_session_id(
         self, transport_stateful: StreamableHTTPServerTransport
     ) -> None:
@@ -400,16 +356,6 @@ class TestStreamableHTTPServerTransport:
         async with transport_stateful.connect():
             response = await transport_stateful.handle_request(request)
             assert response.status == HTTPStatus.NOT_FOUND
-
-    async def test_protocol_version_validation(self, transport_stateless: StreamableHTTPServerTransport) -> None:
-        """Test protocol version validation."""
-        request = create_mock_request(
-            method="GET", headers={"accept": CONTENT_TYPE_SSE, MCP_PROTOCOL_VERSION_HEADER: "unsupported-version"}
-        )
-
-        async with transport_stateless.connect():
-            response = await transport_stateless.handle_request(request)
-            assert response.status == HTTPStatus.BAD_REQUEST
 
     async def test_delete_without_session_id(self, transport_stateless: StreamableHTTPServerTransport) -> None:
         """Test DELETE request on transport without session management."""
@@ -774,18 +720,6 @@ class TestErrorHandling:
             # The test passes if we can successfully close the connection
             # without raising exceptions during cleanup
             pass
-
-    async def test_malformed_jsonrpc_message(self, transport_stateless: StreamableHTTPServerTransport) -> None:
-        """Test handling of malformed JSON-RPC messages."""
-        request = create_mock_request(
-            method="POST",
-            headers={"accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}", "content-type": CONTENT_TYPE_JSON},
-            body_text='{"invalid": "jsonrpc"}',
-        )
-
-        async with transport_stateless.connect():
-            response = await transport_stateless.handle_request(request)
-            assert response.status == HTTPStatus.BAD_REQUEST
 
     async def test_concurrent_session_operations(self, session_manager_stateful: StreamableHTTPSessionManager) -> None:
         """Test concurrent operations on session manager."""

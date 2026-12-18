@@ -16,7 +16,7 @@ Test Coverage:
 - Session ID validation (valid/invalid characters)
 - Connect lifecycle (stream creation, cleanup, multiple contexts)
 - Memory stream management for concurrent requests
-- POST request handling with various header combinations
+- POST request handling
 - Protocol version negotiation
 - JSON vs SSE response mode behavior
 - Session management (stateful vs stateless modes)
@@ -148,19 +148,6 @@ class TestEventData:
 class TestRequestHandling:
     """Test request handling edge cases."""
 
-    async def test_json_mode_missing_accept_header(self, transport_json_mode: StreamableHTTPServerTransport) -> None:
-        """Test JSON mode with missing accept header."""
-        request = create_mock_request(
-            method="POST",
-            headers={"content-type": CONTENT_TYPE_JSON},
-            body_text='{"jsonrpc": "2.0", "method": "test", "id": "1"}',
-        )
-
-        async with transport_json_mode.connect():
-            response = await transport_json_mode.handle_request(request)
-            # Should return 406 Not Acceptable when accept header is missing
-            assert response.status == HTTPStatus.NOT_ACCEPTABLE
-
     async def test_unsupported_http_method(self, transport_stateless: StreamableHTTPServerTransport) -> None:
         """Test handling of unsupported HTTP methods."""
         request = create_mock_request(
@@ -198,6 +185,34 @@ class TestSessionValidation:
             event_store=None,
         )
         assert transport.mcp_session_id == valid_session_id
+
+    async def test_falsy_error_response_is_still_returned(
+        self, transport_stateful: StreamableHTTPServerTransport, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """aiohttp < 3.10 responses are empty mappings, so a session check's error response is falsy."""
+
+        class FalsyResponse(web.Response):
+            def __bool__(self) -> bool:
+                return False
+
+        monkeypatch.setattr(
+            transport_stateful,
+            "_create_error_response",
+            lambda message, status, *args, **kwargs: FalsyResponse(status=status),
+        )
+        # Admitted, then refused by the session check for its missing session ID
+        request = create_mock_request(
+            method="POST",
+            headers={
+                "accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}",
+                "content-type": CONTENT_TYPE_JSON,
+                MCP_PROTOCOL_VERSION_HEADER: "2025-03-26",
+            },
+            body_text='{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}',
+        )
+        async with transport_stateful.connect():
+            response = await asyncio.wait_for(transport_stateful.handle_request(request), 2)
+            assert response.status == HTTPStatus.BAD_REQUEST
 
 
 class TestConnectLifecycle:
@@ -278,19 +293,6 @@ class TestMemoryStreams:
 class TestPostRequestHandling:
     """Test POST request handling with various scenarios."""
 
-    async def test_post_without_accept_header(self, transport_stateless: StreamableHTTPServerTransport) -> None:
-        """Test POST request without accept header."""
-        request = create_mock_request(
-            method="POST",
-            headers={"content-type": CONTENT_TYPE_JSON},
-            body_text='{"jsonrpc": "2.0", "method": "test", "id": "1"}',
-        )
-
-        async with transport_stateless.connect():
-            response = await transport_stateless.handle_request(request)
-            # Should return 406 Not Acceptable
-            assert response.status == HTTPStatus.NOT_ACCEPTABLE
-
     async def test_post_with_valid_request(self, transport_stateless: StreamableHTTPServerTransport) -> None:
         """Test POST request with all valid headers."""
         request = create_mock_request(
@@ -368,16 +370,6 @@ class TestSessionManagement:
 
 class TestGetRequestHandling:
     """Test GET request handling for SSE streams."""
-
-    async def test_get_missing_accept_sse(self, transport_stateless: StreamableHTTPServerTransport) -> None:
-        """GET without Accept: text/event-stream returns 406."""
-        request = create_mock_request(
-            method="GET",
-            headers={"accept": CONTENT_TYPE_JSON},
-        )
-        async with transport_stateless.connect():
-            response = await transport_stateless.handle_request(request)
-            assert response.status == HTTPStatus.NOT_ACCEPTABLE
 
     async def test_get_validation_failure_wrong_session(
         self, transport_stateful: StreamableHTTPServerTransport
@@ -548,69 +540,6 @@ class TestReplayEvents:
         async with transport_stateless.connect():
             response = await transport_stateless.handle_request(request)
             assert response.status == HTTPStatus.INTERNAL_SERVER_ERROR
-
-
-class TestProtocolVersionValidation:
-    """Test protocol version validation edge cases."""
-
-    async def test_falsy_error_response_is_still_returned(
-        self, transport_stateful: StreamableHTTPServerTransport, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """aiohttp < 3.10 responses are empty mappings, so a session check's error response is falsy."""
-
-        class FalsyResponse(web.Response):
-            def __bool__(self) -> bool:
-                return False
-
-        monkeypatch.setattr(
-            transport_stateful,
-            "_create_error_response",
-            lambda message, status, *args, **kwargs: FalsyResponse(status=status),
-        )
-        # Admitted, then refused by the session check for its missing session ID
-        request = create_mock_request(
-            method="POST",
-            headers={
-                "accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}",
-                "content-type": CONTENT_TYPE_JSON,
-                MCP_PROTOCOL_VERSION_HEADER: "2025-03-26",
-            },
-            body_text='{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}',
-        )
-        async with transport_stateful.connect():
-            response = await asyncio.wait_for(transport_stateful.handle_request(request), 2)
-            assert response.status == HTTPStatus.BAD_REQUEST
-
-    async def test_unsupported_protocol_version(self, transport_stateless: StreamableHTTPServerTransport) -> None:
-        """Unsupported protocol version returns 400."""
-        request = create_mock_request(
-            method="GET",
-            headers={
-                "accept": CONTENT_TYPE_SSE,
-                MCP_PROTOCOL_VERSION_HEADER: "1999-01-01",
-            },
-        )
-        async with transport_stateless.connect():
-            response = await transport_stateless.handle_request(request)
-            assert response.status == HTTPStatus.BAD_REQUEST
-
-    async def test_missing_protocol_version_uses_default(
-        self, transport_stateless: StreamableHTTPServerTransport
-    ) -> None:
-        """Missing protocol version header uses the default (latest) version."""
-        # This should NOT return a protocol error
-        request = create_mock_request(
-            method="POST",
-            headers={
-                "accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}",
-                "content-type": CONTENT_TYPE_JSON,
-            },
-            body_text='{"jsonrpc": "2.0", "method": "initialize", "id": "1"}',
-        )
-        async with transport_stateless.connect():
-            response = await transport_stateless.handle_request(request)
-            # Should not be a 400 protocol version error
-            assert response.status != HTTPStatus.BAD_REQUEST
 
 
 class TestJsonResponseHelpers:

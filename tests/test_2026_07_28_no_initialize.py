@@ -25,10 +25,6 @@ MODERN = "2026-07-28"
 PROTOCOL_VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
 CLIENT_CAPABILITIES_KEY = "io.modelcontextprotocol/clientCapabilities"
 SERVER_INFO_META: dict[str, Any] = {"io.modelcontextprotocol/serverInfo": {"name": "test-server", "version": "1.0.0"}}
-HEADER_MISMATCH_ERROR = {
-    "code": -32020,
-    "message": "Bad Request: MCP-Protocol-Version header does not match the params._meta protocol version",
-}
 
 STATEFUL_REFUSAL = {
     "code": -32022,
@@ -149,59 +145,22 @@ async def test_request_without_initialize_is_served(
 
 
 @pytest.mark.parametrize("json_response", [True, False])
-@pytest.mark.parametrize(
-    ("protocol_version", "params", "error"),
-    [
-        pytest.param(
-            MODERN,
-            {},
-            {
+async def test_invalid_request_is_rejected_with_400(json_response: bool) -> None:
+    """A refusal after parse is a 400 in both response modes; tests/test_admission.py has one row per rule."""
+    async with TestClient(TestServer(build_app(stateless=True, json_response=json_response))) as http:
+        response = await post(http, "tools/list", {}, MODERN)
+
+    assert response == (
+        HTTPStatus.BAD_REQUEST,
+        {
+            "jsonrpc": "2.0",
+            "id": 7,
+            "error": {
                 "code": -32602,
                 "message": f"Invalid params: params._meta is missing {PROTOCOL_VERSION_KEY}, {CLIENT_CAPABILITIES_KEY}",
             },
-            id="no-meta",
-        ),
-        pytest.param(
-            MODERN,
-            {"_meta": {PROTOCOL_VERSION_KEY: MODERN}},
-            {"code": -32602, "message": f"Invalid params: params._meta is missing {CLIENT_CAPABILITIES_KEY}"},
-            id="no-client-capabilities",
-        ),
-        pytest.param(
-            "2025-11-25",
-            {"_meta": {PROTOCOL_VERSION_KEY: "2025-11-25"}},
-            {"code": -32602, "message": f"Invalid params: params._meta is missing {CLIENT_CAPABILITIES_KEY}"},
-            id="meta-2025-no-client-capabilities",
-        ),
-        pytest.param("2025-11-25", request_meta(MODERN), HEADER_MISMATCH_ERROR, id="header-2025"),
-        pytest.param(None, request_meta(MODERN), HEADER_MISMATCH_ERROR, id="no-header"),
-        pytest.param(MODERN, request_meta("2025-11-25"), HEADER_MISMATCH_ERROR, id="meta-2025"),
-        pytest.param(MODERN, request_meta(True), HEADER_MISMATCH_ERROR, id="non-string-version"),
-        pytest.param(
-            "2099-01-01",
-            request_meta("2099-01-01"),
-            {
-                "code": -32022,
-                "message": (
-                    "Bad Request: Unsupported protocol version: 2099-01-01. "
-                    "Supported versions: 2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26"
-                ),
-                "data": {
-                    "supported": ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"],
-                    "requested": "2099-01-01",
-                },
-            },
-            id="unsupported-version",
-        ),
-    ],
-)
-async def test_invalid_request_is_rejected_with_400(
-    json_response: bool, protocol_version: str | None, params: dict[str, Any], error: dict[str, Any]
-) -> None:
-    async with TestClient(TestServer(build_app(stateless=True, json_response=json_response))) as http:
-        response = await post(http, "tools/list", params, protocol_version)
-
-    assert response == (HTTPStatus.BAD_REQUEST, {"jsonrpc": "2.0", "id": 7, "error": error})
+        },
+    )
 
 
 @pytest.mark.parametrize("json_response", [True, False])
