@@ -229,6 +229,11 @@ class StreamableHTTPServerTransport:
             headers=response_headers,
         )
 
+    @property
+    def _event_stream_prefix(self) -> str:
+        """Prefix of this session's stream IDs in the event store, which every session shares."""
+        return f"{self.mcp_session_id}/" if self.mcp_session_id else ""
+
     def _get_session_id(self, request: web.Request) -> str | None:
         """
         Extract the MCP session ID from request headers.
@@ -896,6 +901,19 @@ class StreamableHTTPServerTransport:
             )
 
         try:
+            # Collect the replay before the response starts: the stream must be this session's
+            # before any of its events is sent
+            replayed: list[EventMessage] = []
+
+            async def collect_event(event_message: EventMessage) -> None:
+                replayed.append(event_message)
+
+            store_stream_id = await event_store.replay_events_after(last_event_id, collect_event)
+            prefix = self._event_stream_prefix
+            if store_stream_id is None or not store_stream_id.startswith(prefix):
+                return self._create_error_response("Bad Request: Unknown Last-Event-ID", HTTPStatus.BAD_REQUEST)
+            stream_id = store_stream_id.removeprefix(prefix)
+
             headers = {
                 "Cache-Control": "no-cache, no-transform",
                 "Connection": "keep-alive",
@@ -911,16 +929,11 @@ class StreamableHTTPServerTransport:
             async def replay_sender() -> None:
                 try:
                     async with sse_stream_writer:
-                        # Define an async callback for sending events
-                        async def send_event(event_message: EventMessage) -> None:
-                            event_data = self._create_event_data(event_message)
-                            await sse_stream_writer.send(event_data)
-
-                        # Replay past events and get the stream ID
-                        stream_id = await event_store.replay_events_after(last_event_id, send_event)
+                        for event_message in replayed:
+                            await sse_stream_writer.send(self._create_event_data(event_message))
 
                         # If stream ID not in mapping, create it
-                        if stream_id and stream_id not in self._request_streams:
+                        if stream_id not in self._request_streams:
                             self._request_streams[stream_id] = anyio.create_memory_object_stream[EventMessage](0)
                             msg_reader = self._request_streams[stream_id][1]
 
@@ -1034,7 +1047,9 @@ class StreamableHTTPServerTransport:
                         # messages will be replayed on the re-connect
                         event_id = None
                         if self._event_store:
-                            event_id = await self._event_store.store_event(request_stream_id, message)
+                            event_id = await self._event_store.store_event(
+                                f"{self._event_stream_prefix}{request_stream_id}", message
+                            )
                             logger.debug("Stored %s from %s", event_id, request_stream_id)
 
                         if request_stream_id in self._request_streams:
