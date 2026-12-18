@@ -144,6 +144,11 @@ class StartsWith:
             id="post-not-accepting-json",
         ),
         pytest.param(
+            Case(headers={"Content-Type": "application/json"}, body=TOOLS_LIST),
+            refused(HTTPStatus.NOT_ACCEPTABLE, INVALID_REQUEST, NOT_ACCEPTABLE_POST),
+            id="post-without-accept",
+        ),
+        pytest.param(
             Case(headers={**rpc_headers("2025-11-25"), "Content-Type": "text/plain"}, body=TOOLS_LIST),
             refused(
                 HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
