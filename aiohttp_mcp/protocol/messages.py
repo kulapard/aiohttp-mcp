@@ -21,10 +21,15 @@ from .typedefs import RequestId
 
 @dataclass
 class ServerMessageMetadata:
-    """Metadata attached to server-sent messages."""
+    """Metadata attached to a message passed between the transport and the server.
+
+    The transport sets ``served_version`` on a client message to the version admission
+    serves it at: the one the request names, or 2025-03-26 if it names none.
+    """
 
     related_request_id: RequestId | None = None
     request: Request | None = None
+    served_version: str | None = None
 
 
 @dataclass

@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 
 from aiohttp_mcp.protocol.context import Context
-from aiohttp_mcp.protocol.messages import SessionMessage
+from aiohttp_mcp.protocol.messages import ServerMessageMetadata, SessionMessage
 from aiohttp_mcp.protocol.models import (
     INTERNAL_ERROR,
     INVALID_PARAMS,
@@ -66,12 +66,14 @@ async def _run_request_with_notifications(
     return result, notifications
 
 
-async def _run_request(server: MCPServer, request: JSONRPCRequest) -> dict[str, Any]:
+async def _run_request(
+    server: MCPServer, request: JSONRPCRequest, metadata: ServerMessageMetadata | None = None
+) -> dict[str, Any]:
     """Helper: send a single request through the server and return the response result."""
     read_writer, read_reader = create_memory_stream(0)  # type: ignore[var-annotated]
     write_writer, write_reader = create_memory_stream(0)  # type: ignore[var-annotated]
 
-    msg = SessionMessage(message=JSONRPCMessage(root=request))
+    msg = SessionMessage(message=JSONRPCMessage(root=request), metadata=metadata)
     await read_writer.send(msg)
     await read_writer.aclose()
 
@@ -182,6 +184,17 @@ class TestPing:
             JSONRPCRequest(id=1, method="ping"),
         )
         assert result == {}
+
+    async def test_ping_at_the_served_version_from_metadata(self, server: MCPServer) -> None:
+        result = await _run_request(
+            server,
+            JSONRPCRequest(id=1, method="ping"),
+            ServerMessageMetadata(served_version="2026-07-28"),
+        )
+        assert result == {
+            "resultType": "complete",
+            "_meta": {"io.modelcontextprotocol/serverInfo": {"name": "test-server", "version": "1.0.0"}},
+        }
 
 
 class TestToolsList:

@@ -75,6 +75,7 @@ import pytest
 from aiohttp import ClientSession, HttpVersion, web
 
 from aiohttp_mcp import AiohttpMCP, AppBuilder, InMemoryEventStore, build_mcp_app
+from aiohttp_mcp.admission import CONTENT_TYPE_JSON, CONTENT_TYPE_SSE
 from aiohttp_mcp.protocol.messages import EventMessage, EventStore, SessionMessage
 from aiohttp_mcp.protocol.models import (
     HANDSHAKE_PROTOCOL_VERSIONS,
@@ -87,8 +88,6 @@ from aiohttp_mcp.protocol.models import (
 )
 from aiohttp_mcp.protocol.server import MCPServer
 from aiohttp_mcp.streamable_http import (
-    CONTENT_TYPE_JSON,
-    CONTENT_TYPE_SSE,
     MCP_SESSION_ID_HEADER,
     EventType,
     StreamableHTTPServerTransport,
@@ -499,15 +498,6 @@ class TestStreamableHTTPServerTransport:
             assert response.status == HTTPStatus.ACCEPTED
 
     # Helper Method Tests
-    def test_create_error_response_with_headers(self, transport_stateless: StreamableHTTPServerTransport) -> None:
-        """Test _create_error_response with custom headers."""
-        response = transport_stateless._create_error_response(
-            "Test error", HTTPStatus.BAD_REQUEST, headers={"X-Custom": "test"}
-        )
-        assert response.status == HTTPStatus.BAD_REQUEST
-        assert response.headers["X-Custom"] == "test"
-        assert response.headers["Content-Type"] == CONTENT_TYPE_JSON
-
     def test_create_json_response_with_message(self, transport_stateless: StreamableHTTPServerTransport) -> None:
         """Test _create_json_response with actual message."""
         message = JSONRPCMessage(root=JSONRPCResponse(jsonrpc="2.0", id="test", result={"data": "test"}))
@@ -538,19 +528,6 @@ class TestStreamableHTTPServerTransport:
         request = create_mock_request(headers={MCP_SESSION_ID_HEADER: "test-session"})
         session_id = transport_stateless._get_session_id(request)
         assert session_id == "test-session"
-
-    def test_check_accept_headers_both_types(self, transport_stateless: StreamableHTTPServerTransport) -> None:
-        """Test _check_accept_headers with both JSON and SSE."""
-        request = create_mock_request(headers={"accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}"})
-        has_json, has_sse = transport_stateless._check_accept_headers(request)
-        assert has_json is True
-        assert has_sse is True
-
-    def test_check_content_type_valid(self, transport_stateless: StreamableHTTPServerTransport) -> None:
-        """Test _check_content_type with valid JSON content type."""
-        request = create_mock_request(headers={"content-type": CONTENT_TYPE_JSON})
-        is_valid = transport_stateless._check_content_type(request)
-        assert is_valid is True
 
     async def test_clean_up_memory_streams(self, transport_stateless: StreamableHTTPServerTransport) -> None:
         """Test _clean_up_memory_streams cleanup."""

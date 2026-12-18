@@ -17,7 +17,6 @@ from .models import (
     INTERNAL_ERROR,
     INVALID_PARAMS,
     LATEST_PROTOCOL_VERSION,
-    MCP_PROTOCOL_VERSION_HEADER,
     METHOD_NOT_FOUND,
     MODERN_PROTOCOL_VERSIONS,
     RESOURCE_NOT_FOUND,
@@ -105,8 +104,10 @@ class MCPServer:
 
             message = session_message.message
             http_request = None
+            served_version = None
             if session_message.metadata and isinstance(session_message.metadata, ServerMessageMetadata):
                 http_request = session_message.metadata.request
+                served_version = session_message.metadata.served_version
 
             root = message.root
 
@@ -148,8 +149,9 @@ class MCPServer:
                     )
                     return
 
-                header_version = http_request.headers.get(MCP_PROTOCOL_VERSION_HEADER) if http_request else None
-                version = self._resolve_request_version(negotiated_version, header_version)
+                # The version agreed at initialize wins in a legacy session (2025-11-25, Transports, Protocol Version
+                # Header); a message from outside a transport carries no served version
+                version = negotiated_version or served_version or DEFAULT_NEGOTIATED_VERSION
 
                 if method == "ping":
                     await send_response(
@@ -245,18 +247,6 @@ class MCPServer:
     def _server_info_dict(self, version: str) -> dict[str, Any]:
         """Server identity, serialized for the given protocol version."""
         return dump_for_version(Implementation(name=self.name, version=self.version), version)
-
-    def _resolve_request_version(self, negotiated_version: str | None, header_version: str | None) -> str:
-        """Resolve the protocol version a request is served at.
-
-        A session keeps the version its ``initialize`` negotiated, whatever
-        the header says. Without a session the header selects the version.
-        """
-        if negotiated_version is not None:
-            return negotiated_version
-        if header_version in SUPPORTED_PROTOCOL_VERSIONS:
-            return header_version
-        return DEFAULT_NEGOTIATED_VERSION
 
     def _with_modern_fields(self, result: dict[str, Any], method: str, version: str) -> dict[str, Any]:
         """Add the fields a 2026-07-28 result carries.
