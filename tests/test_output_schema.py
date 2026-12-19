@@ -14,7 +14,7 @@ import typing_extensions
 from pydantic import AfterValidator, BaseModel, TypeAdapter, model_validator
 
 from aiohttp_mcp import AiohttpMCP, CallToolResult
-from aiohttp_mcp.protocol.models import Content, TextContent
+from aiohttp_mcp.protocol.models import SUPPORTED_PROTOCOL_VERSIONS, Content, TextContent
 from aiohttp_mcp.protocol.registry import Registry, ToolError, _build_output_adapter, _build_structured_content
 
 from .utils import CONTENT_BLOCKS, MAYBE_COUNT_SCHEMA, NODE_SCHEMA, Node, content_block_tool
@@ -487,7 +487,9 @@ async def test_content_block_return_goes_to_content_unchanged(block: Content) ->
 
     tools = await registry.list_tools()
     assert tools[0].outputSchema is None
-    assert await registry.call_tool_result("block", {}, "2025-11-25") == {"content": [block]}
+    # A ResourceLink too: only the response to a 2025-03-26 client carries it as text (issue #152)
+    for version in SUPPORTED_PROTOCOL_VERSIONS:
+        assert await registry.call_tool_result("block", {}, version) == {"content": [block]}
     assert await registry.call_tool("block", {}) == [block]
 
 

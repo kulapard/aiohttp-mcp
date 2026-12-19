@@ -12,6 +12,7 @@ from pydantic import AnyUrl
 
 from aiohttp_mcp.protocol.models import (
     Annotations,
+    Content,
     Icon,
     Implementation,
     Prompt,
@@ -27,7 +28,7 @@ from aiohttp_mcp.protocol.registry import Registry
 from aiohttp_mcp.protocol.server import MCPServer
 from aiohttp_mcp.protocol.versions import dump_for_version
 
-from .utils import CONTENT_BLOCKS, MAYBE_COUNT_SCHEMA, NODE_SCHEMA, Node, content_block_tool
+from .utils import CONTENT_BLOCKS, MAYBE_COUNT_SCHEMA, NODE_SCHEMA, Node, content_block_tool, content_block_wire
 
 ALL_VERSIONS = ["2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"]
 
@@ -319,15 +320,27 @@ async def test_content_block_tools_have_no_output_schema(content_block_server: M
 
 
 @pytest.mark.parametrize("version", ALL_VERSIONS)
-@pytest.mark.parametrize(
-    ("name", "wire"), [(name, wire) for name, (_, wire) in CONTENT_BLOCKS.items()], ids=list(CONTENT_BLOCKS)
-)
+@pytest.mark.parametrize("name", list(CONTENT_BLOCKS))
 async def test_content_block_tool_returns_the_block_as_content(
-    content_block_server: MCPServer, name: str, wire: dict[str, Any], version: str
+    content_block_server: MCPServer, name: str, version: str
 ) -> None:
     result = await content_block_server._dispatch("tools/call", {"name": name, "arguments": {}}, version)
 
-    assert result == {"content": [wire], "isError": False}
+    assert result == {"content": [content_block_wire(name, version)], "isError": False}
+
+
+@pytest.mark.parametrize("version", ALL_VERSIONS)
+async def test_resource_link_in_a_list_keeps_its_position(version: str) -> None:
+    async def blocks() -> list[Content]:
+        return [CONTENT_BLOCKS[name][0] for name in ("text", "resource-link", "image")]
+
+    registry = Registry()
+    registry.register_tool(blocks)
+    server = MCPServer(registry=registry)
+
+    result = await server._dispatch("tools/call", {"name": "blocks", "arguments": {}}, version)
+
+    assert result["content"] == [content_block_wire(name, version) for name in ("text", "resource-link", "image")]
 
 
 @pytest.mark.parametrize("version", ALL_VERSIONS)

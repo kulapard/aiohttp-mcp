@@ -280,10 +280,11 @@ Content = TextContent | ImageContent | AudioContent | ResourceLink | EmbeddedRes
 
 
 class CallToolResult(TypedDict):
-    """A tool's ``content`` and ``structuredContent`` as a client at one protocol version gets them.
+    """A tool's ``content`` and ``structuredContent`` at one protocol version.
 
     ``structuredContent`` is absent when the tool sends none at that version, and ``None`` when it sends JSON null:
-    a dict tells the two apart, which a pydantic model's ``==`` does not.
+    a dict tells the two apart, which a pydantic model's ``==`` does not. A ``ResourceLink`` stays a block: only
+    serialization for a 2025-03-26 client turns it into text.
     """
 
     content: list[Content]

@@ -237,11 +237,12 @@ class Registry:
         return _build_content(td, result)
 
     async def call_tool_result(self, name: str, arguments: dict[str, Any], version: str) -> CallToolResult:
-        """Call a tool and return what a client at protocol ``version`` gets.
+        """Call a tool and return the ``content`` and ``structuredContent`` it sends at protocol ``version``.
 
         A tool that advertises an ``outputSchema`` at ``version`` returns its value as ``structuredContent`` and, as
         2026-07-28 (Tools, Structured Content) recommends, its serialized JSON as the one text block. Clients reject a
         result without it for such tools, so a return value that does not match the schema is a tool error.
+        A ``ResourceLink`` stays a block: only serialization for a 2025-03-26 client turns it into text.
         """
         _check_version(version)
         td, result = await self._call_tool(name, arguments)
