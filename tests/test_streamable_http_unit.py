@@ -40,7 +40,9 @@ Related Test Files:
 """
 
 import asyncio
+import json
 from http import HTTPStatus
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -50,6 +52,8 @@ from aiohttp_mcp.admission import CONTENT_TYPE_JSON, CONTENT_TYPE_SSE, MAXIMUM_M
 from aiohttp_mcp.protocol.messages import EventMessage
 from aiohttp_mcp.protocol.models import (
     HANDSHAKE_PROTOCOL_VERSIONS,
+    INTERNAL_ERROR,
+    INVALID_REQUEST,
     MCP_PROTOCOL_VERSION_HEADER,
     SUPPORTED_PROTOCOL_VERSIONS,
     JSONRPCMessage,
@@ -555,3 +559,83 @@ class TestJsonResponseHelpers:
         response = transport_stateless._create_json_response(None, HTTPStatus.ACCEPTED)
         assert response.status == HTTPStatus.ACCEPTED
         assert response.body is None
+
+
+POST_HEADERS = {
+    "accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}",
+    "content-type": CONTENT_TYPE_JSON,
+    MCP_PROTOCOL_VERSION_HEADER: "2025-03-26",
+}
+
+
+def error_body(response: web.StreamResponse) -> Any:
+    assert isinstance(response, web.Response) and response.text is not None
+    return json.loads(response.text)
+
+
+class TestErrorResponseIds:
+    """An error carries the id of the request it answers, and no id when it answers none (issue #155)."""
+
+    async def test_session_check_error_carries_the_request_id(
+        self, transport_stateful: StreamableHTTPServerTransport
+    ) -> None:
+        request = create_mock_request(
+            method="POST", headers=POST_HEADERS, body_text='{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}'
+        )
+        async with transport_stateful.connect():
+            response = await transport_stateful.handle_request(request)
+
+        assert (response.status, error_body(response)) == (
+            HTTPStatus.BAD_REQUEST,
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "error": {"code": INVALID_REQUEST, "message": "Bad Request: Missing session ID"},
+            },
+        )
+
+    async def test_session_check_error_for_a_notification_has_no_id(
+        self, transport_stateful: StreamableHTTPServerTransport
+    ) -> None:
+        request = create_mock_request(
+            method="POST", headers=POST_HEADERS, body_text='{"jsonrpc": "2.0", "method": "notifications/initialized"}'
+        )
+        async with transport_stateful.connect():
+            response = await transport_stateful.handle_request(request)
+
+        assert (response.status, error_body(response)) == (
+            HTTPStatus.BAD_REQUEST,
+            {"jsonrpc": "2.0", "error": {"code": INVALID_REQUEST, "message": "Bad Request: Missing session ID"}},
+        )
+
+    async def test_failure_after_parse_carries_the_request_id(
+        self, transport_json_mode: StreamableHTTPServerTransport
+    ) -> None:
+        request = create_mock_request(
+            method="POST", headers=POST_HEADERS, body_text='{"jsonrpc": "2.0", "id": 7, "method": "tools/list"}'
+        )
+        async with transport_json_mode.connect():
+            # The server no longer reads: handing it the parsed request fails
+            assert transport_json_mode._read_stream_writer is not None
+            await transport_json_mode._read_stream_writer.aclose()
+            response = await transport_json_mode.handle_request(request)
+
+        assert (response.status, error_body(response)) == (
+            HTTPStatus.INTERNAL_SERVER_ERROR,
+            {
+                "jsonrpc": "2.0",
+                "id": 7,
+                "error": {"code": INTERNAL_ERROR, "message": "Error handling POST request: Stream writer is closed"},
+            },
+        )
+
+    async def test_failure_before_parse_has_no_id(self, transport_json_mode: StreamableHTTPServerTransport) -> None:
+        request = create_mock_request(method="POST", headers=POST_HEADERS)
+        request.text = AsyncMock(side_effect=ConnectionResetError("reset"))
+        async with transport_json_mode.connect():
+            response = await transport_json_mode.handle_request(request)
+
+        assert (response.status, error_body(response)) == (
+            HTTPStatus.INTERNAL_SERVER_ERROR,
+            {"jsonrpc": "2.0", "error": {"code": INTERNAL_ERROR, "message": "Error handling POST request: reset"}},
+        )
