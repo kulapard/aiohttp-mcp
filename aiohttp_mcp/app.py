@@ -4,7 +4,7 @@ from collections.abc import AsyncIterator
 from aiohttp import web
 
 from .core import AiohttpMCP
-from .streamable_http_manager import DEFAULT_SESSION_IDLE_TIMEOUT, StreamableHTTPSessionManager
+from .streamable_http_manager import StreamableHTTPSessionManager
 from .utils.discover import discover_modules
 
 __all__ = ["AppBuilder", "build_mcp_app", "setup_mcp_subapp"]
@@ -23,19 +23,11 @@ class AppBuilder:
         mcp: AiohttpMCP,
         path: str = "/mcp",
         json_response: bool = False,
-        stateless: bool = True,
-        session_idle_timeout: float | None = DEFAULT_SESSION_IDLE_TIMEOUT,
     ) -> None:
         self._mcp = mcp
         self._path = path
 
-        self._session_manager = StreamableHTTPSessionManager(
-            server=self._mcp.server,
-            event_store=self._mcp.event_store,
-            json_response=json_response,
-            stateless=stateless,
-            session_idle_timeout=session_idle_timeout,
-        )
+        self._session_manager = StreamableHTTPSessionManager(server=self._mcp.server, json_response=json_response)
 
     @property
     def path(self) -> str:
@@ -72,17 +64,9 @@ def build_mcp_app(
     path: str = "/mcp",
     is_subapp: bool = False,
     json_response: bool = False,
-    stateless: bool = True,
-    session_idle_timeout: float | None = DEFAULT_SESSION_IDLE_TIMEOUT,
 ) -> web.Application:
     """Build the MCP server application."""
-    return AppBuilder(
-        mcp=mcp,
-        path=path,
-        json_response=json_response,
-        stateless=stateless,
-        session_idle_timeout=session_idle_timeout,
-    ).build(is_subapp=is_subapp)
+    return AppBuilder(mcp=mcp, path=path, json_response=json_response).build(is_subapp=is_subapp)
 
 
 def setup_mcp_subapp(
@@ -91,20 +75,11 @@ def setup_mcp_subapp(
     prefix: str = "/mcp",
     package_names: list[str] | None = None,
     json_response: bool = False,
-    stateless: bool = True,
-    session_idle_timeout: float | None = DEFAULT_SESSION_IDLE_TIMEOUT,
 ) -> None:
     """Set up the MCP server sub-application with the given prefix."""
     discover_modules(package_names)
 
-    mcp_app = build_mcp_app(
-        mcp,
-        prefix,
-        is_subapp=True,
-        json_response=json_response,
-        stateless=stateless,
-        session_idle_timeout=session_idle_timeout,
-    )
+    mcp_app = build_mcp_app(mcp, prefix, is_subapp=True, json_response=json_response)
     app.add_subapp(prefix, mcp_app)
 
     mcp.setup_app(app)

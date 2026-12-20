@@ -1,9 +1,12 @@
 import logging
+from collections.abc import Callable
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 from aiohttp import web
 
+import aiohttp_mcp
 from aiohttp_mcp import AiohttpMCP, AppBuilder, build_mcp_app, setup_mcp_subapp
 
 logger = logging.getLogger(__name__)
@@ -52,11 +55,27 @@ async def test_streamable_http_app_with_json_response() -> None:
     assert isinstance(app, web.Application)
 
 
-async def test_streamable_http_app_stateless_mode() -> None:
-    """Test streamable HTTP transport in stateless mode."""
+@pytest.mark.parametrize("argument", ["stateless", "session_idle_timeout"])
+@pytest.mark.parametrize("entry_point", ["AppBuilder", "build_mcp_app", "setup_mcp_subapp"])
+def test_session_arguments_are_removed(entry_point: str, argument: str) -> None:
+    """1.0 serves without sessions (ADR 0003): the session settings are gone, not deprecated."""
     mcp = AiohttpMCP()
-    app = build_mcp_app(mcp, path=TEST_PATH, stateless=True)
-    assert isinstance(app, web.Application)
+    removed: dict[str, Any] = {argument: None}
+    calls: dict[str, Callable[[], object]] = {
+        "AppBuilder": lambda: AppBuilder(mcp=mcp, **removed),
+        "build_mcp_app": lambda: build_mcp_app(mcp, **removed),
+        "setup_mcp_subapp": lambda: setup_mcp_subapp(web.Application(), mcp, **removed),
+    }
+    with pytest.raises(TypeError, match=argument):
+        calls[entry_point]()
+
+
+def test_event_store_is_removed() -> None:
+    removed: dict[str, Any] = {"event_store": None}
+    with pytest.raises(TypeError, match="event_store"):
+        AiohttpMCP(**removed)
+    for name in ("EventStore", "InMemoryEventStore"):
+        assert not hasattr(aiohttp_mcp, name)
 
 
 async def test_app_builder_path_property() -> None:

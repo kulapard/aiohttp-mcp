@@ -24,8 +24,8 @@ class RequestContext:
 
     request_id: str | int | None = None
     request: Request | None = None
-    # The version this request is served at: per request for 2026-07-28,
-    # else the session's negotiated version or the MCP-Protocol-Version header.
+    # The version this request is served at: the one its MCP-Protocol-Version
+    # header names, or 2025-03-26 if it names none.
     protocol_version: str | None = None
     # params._meta.progressToken; None when the request asks for no progress.
     progress_token: str | int | None = None

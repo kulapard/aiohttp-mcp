@@ -1,9 +1,8 @@
 """Request admission (issue #154): which requests the server serves, and at which version.
 
-One row per admission rule. Each row builds a real ``web.Request`` and checks the
-decision ``admit`` returns for it. The HTTP tests at the end check how the transport
-answers a refusal, and that admission runs before the session check. The terms
-follow GLOSSARY.md.
+One row per admission rule. Each row builds a real POST ``web.Request`` and checks
+the decision ``admit`` returns for it. The HTTP tests at the end check how the
+transport answers a refusal. The terms follow GLOSSARY.md.
 """
 
 import asyncio
@@ -25,7 +24,6 @@ from aiohttp_mcp.protocol.models import (
     HEADER_MISMATCH,
     INVALID_PARAMS,
     INVALID_REQUEST,
-    MCP_PROTOCOL_VERSION_HEADER,
     PARSE_ERROR,
     SUPPORTED_PROTOCOL_VERSIONS,
     UNSUPPORTED_PROTOCOL_VERSION,
@@ -33,9 +31,8 @@ from aiohttp_mcp.protocol.models import (
     JSONRPCMessage,
 )
 from aiohttp_mcp.protocol.typedefs import RequestId
-from aiohttp_mcp.streamable_http import StreamableHTTPServerTransport
 
-from .utils import PATH, initialize_session, request_meta, rpc_headers
+from .utils import PATH, request_meta, rpc_headers
 
 MODERN = "2026-07-28"
 PROTOCOL_VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
@@ -46,20 +43,13 @@ INITIALIZED = {"jsonrpc": "2.0", "method": "notifications/initialized"}
 # A client's answer to a server request: a response, or an error that could not read that request's id
 CLIENT_RESPONSE = {"jsonrpc": "2.0", "id": 3, "result": {}}
 CLIENT_ERROR_WITHOUT_ID = {"jsonrpc": "2.0", "error": {"code": PARSE_ERROR, "message": "Parse error"}}
-INITIALIZE = {
-    "jsonrpc": "2.0",
-    "id": 1,
-    "method": "initialize",
-    "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}},
-}
 NOT_ACCEPTABLE_POST = "Not Acceptable: Client must accept both application/json and text/event-stream"
 
 
 @dataclass(frozen=True, kw_only=True)
 class Case:
-    """An HTTP request to admit; ``body`` is sent as JSON unless it is bytes."""
+    """A POST request to admit; ``body`` is sent as JSON unless it is bytes."""
 
-    method: str = "POST"
     headers: dict[str, str] = field(default_factory=lambda: rpc_headers("2025-11-25"))
     body: Any = None
     supported_versions: list[str] = field(default_factory=lambda: SUPPORTED_PROTOCOL_VERSIONS)
@@ -71,23 +61,15 @@ def build_request(case: Case) -> web.Request:
     payload.feed_data(body)
     payload.feed_eof()
     # aiohttp refuses bodies over client_max_size itself: raise it so admission sees the oversized ones
-    return make_mocked_request(case.method, PATH, headers=case.headers, payload=payload, client_max_size=2**24)
-
-
-def get_headers(protocol_version: str | None) -> dict[str, str]:
-    headers = {"Accept": "text/event-stream"}
-    if protocol_version is not None:
-        headers[MCP_PROTOCOL_VERSION_HEADER] = protocol_version
-    return headers
+    return make_mocked_request("POST", PATH, headers=case.headers, payload=payload, client_max_size=2**24)
 
 
 def with_params(message: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
     return {**message, "params": params}
 
 
-def admitted(served_version: str, body: dict[str, Any] | None = None) -> Admitted:
-    message = None if body is None else JSONRPCMessage.model_validate(body)
-    return Admitted(served_version=served_version, message=message)
+def admitted(served_version: str, body: dict[str, Any]) -> Admitted:
+    return Admitted(served_version=served_version, message=JSONRPCMessage.model_validate(body))
 
 
 def refused(
@@ -279,36 +261,6 @@ class StartsWith:
             admitted(MODERN, INITIALIZED),
             id="post-notification-has-no-meta-check",
         ),
-        pytest.param(
-            Case(method="GET", headers=get_headers("2025-11-25")),
-            admitted("2025-11-25"),
-            id="get-served-at-header-version",
-        ),
-        pytest.param(
-            Case(method="GET", headers=get_headers(None)),
-            admitted("2025-03-26"),
-            id="get-without-header-served-at-2025-03-26",
-        ),
-        pytest.param(
-            Case(method="GET", headers={**get_headers("2025-11-25"), "Accept": "application/json"}),
-            refused(HTTPStatus.NOT_ACCEPTABLE, INVALID_REQUEST, "Not Acceptable: Client must accept text/event-stream"),
-            id="get-not-accepting-sse",
-        ),
-        pytest.param(
-            Case(method="GET", headers=get_headers("2099-01-01")),
-            unsupported_version(),
-            id="get-unsupported-version",
-        ),
-        pytest.param(
-            Case(method="DELETE", headers={MCP_PROTOCOL_VERSION_HEADER: "2025-11-25"}),
-            admitted("2025-11-25"),
-            id="delete-served-at-header-version-whatever-it-accepts",
-        ),
-        pytest.param(
-            Case(method="DELETE", headers={MCP_PROTOCOL_VERSION_HEADER: "2099-01-01"}),
-            unsupported_version(),
-            id="delete-unsupported-version",
-        ),
     ],
 )
 async def test_admit(case: Case, decision: Admitted | Refused) -> None:
@@ -329,9 +281,8 @@ async def test_refusal_before_parse_is_a_json_rpc_error() -> None:
     )
 
 
-async def test_admission_refuses_before_the_session_check() -> None:
-    """A stateful request without a session ID and with a refused _meta gets the admission refusal."""
-    async with TestClient(TestServer(build_mcp_app(AiohttpMCP(), path=PATH, stateless=False))) as http:
+async def test_refusal_after_parse_carries_the_request_id() -> None:
+    async with TestClient(TestServer(build_mcp_app(AiohttpMCP(), path=PATH))) as http:
         response = await http.post(
             PATH, json=with_params(TOOLS_LIST, request_meta("2025-11-25")), headers=rpc_headers(None)
         )
@@ -341,42 +292,3 @@ async def test_admission_refuses_before_the_session_check() -> None:
         HTTPStatus.BAD_REQUEST,
         {"jsonrpc": "2.0", "id": 7, "error": {"code": HEADER_MISMATCH, "message": HEADER_MISMATCH_MESSAGE}},
     )
-
-
-async def test_refusal_in_a_live_session_carries_its_session_id() -> None:
-    async with TestClient(TestServer(build_mcp_app(AiohttpMCP(), path=PATH, stateless=False))) as http:
-        session_id = await initialize_session(http, "2025-11-25")
-        response = await http.post(
-            PATH,
-            json=with_params(TOOLS_LIST, {"_meta": {PROTOCOL_VERSION_KEY: "2025-11-25"}}),
-            headers=rpc_headers("2025-11-25", session_id),
-        )
-        body = await response.json()
-
-    assert (response.status, body["error"]["code"], response.headers.get("mcp-session-id")) == (
-        HTTPStatus.BAD_REQUEST,
-        INVALID_PARAMS,
-        session_id,
-    )
-
-
-@pytest.mark.parametrize(
-    ("protocol_version", "status", "code"),
-    [
-        pytest.param("2025-11-25", HTTPStatus.NOT_FOUND, INVALID_REQUEST, id="admitted-then-session-check"),
-        pytest.param("2099-01-01", HTTPStatus.BAD_REQUEST, UNSUPPORTED_PROTOCOL_VERSION, id="refused-by-admission"),
-    ],
-)
-async def test_initialize_with_another_sessions_id(protocol_version: str, status: HTTPStatus, code: int) -> None:
-    """On a transport driven directly: through the session manager, a known ID reaches only its own transport."""
-    transport = StreamableHTTPServerTransport(
-        mcp_session_id="session-a", supported_versions=SUPPORTED_PROTOCOL_VERSIONS
-    )
-    request = build_request(Case(headers=rpc_headers(protocol_version, "session-b"), body=INITIALIZE))
-
-    async with transport.connect():
-        response = await transport.handle_request(request)
-
-    assert isinstance(response, web.Response)
-    assert response.text is not None
-    assert (response.status, json.loads(response.text)["error"]["code"]) == (status, code)

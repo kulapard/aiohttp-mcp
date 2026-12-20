@@ -6,35 +6,23 @@ layer using real MCP servers, session managers, and end-to-end scenarios.
 Unlike the unit tests (test_streamable_http_unit.py) which use mocked requests,
 these tests exercise the full stack with real components.
 
-The StreamableHTTP transport is an advanced transport mode that supports:
-- Both stateful (session-based) and stateless operation
-- GET/POST/DELETE endpoints for full session lifecycle
-- Event store integration for resumability and reconnection
-- JSON and SSE response modes
-- FastMCP-compatible session management patterns
+The server keeps no state between requests (ADR 0003): the session manager serves
+each POST on a fresh transport, answers every other HTTP method with 405, never
+sends an Mcp-Session-Id and ignores one on a request.
 
 Test Coverage:
 - StreamableHTTPServerTransport: Integration with real MCP servers
   - Full request/response lifecycle with message handling
   - JSON response mode with request/response matching
-  - Session validation and routing
-  - Protocol version negotiation
-  - DELETE endpoint for session termination
 
-- StreamableHTTPSessionManager: Session orchestration and lifecycle
-  - Stateful mode: session creation, reuse, and routing
-  - Stateless mode: fresh transport per request
-  - Concurrent session operations
-  - Session cleanup on termination
+- StreamableHTTPSessionManager:
+  - A fresh transport per request
+  - 405 with Allow: POST for every other HTTP method
+  - Concurrent requests
 
 - AppBuilder Integration:
   - Building apps with streamable transport mode
   - Sub-application setup
-
-- Event Store and Resumability:
-  - Event storage and replay after disconnection
-  - Last-Event-ID header handling
-  - Multiple event streams
 
 - Error Handling:
   - Connection cleanup on errors
@@ -46,13 +34,11 @@ Testing Approach:
 - Creates actual aiohttp applications and request handlers
 - Tests end-to-end message flow from request to response
 - Uses asyncio task groups for concurrent operation testing
-- Includes MockEventStore for resumability testing
 
 When to Add Tests Here:
 - Testing end-to-end scenarios with real MCP servers
-- Testing SessionManager behavior and session lifecycle
+- Testing SessionManager behavior
 - Testing AppBuilder integration and app configuration
-- Testing event store integration and resumability
 - Testing concurrent operations and race conditions
 - Testing resource cleanup and error recovery
 
@@ -73,28 +59,23 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from aiohttp import ClientSession, HttpVersion, web
+from aiohttp.test_utils import TestClient, TestServer
 
-from aiohttp_mcp import AiohttpMCP, AppBuilder, InMemoryEventStore, build_mcp_app
+from aiohttp_mcp import AiohttpMCP, AppBuilder, build_mcp_app
 from aiohttp_mcp.admission import CONTENT_TYPE_JSON, CONTENT_TYPE_SSE
-from aiohttp_mcp.protocol.messages import EventMessage, EventStore, SessionMessage
+from aiohttp_mcp.protocol.messages import SessionMessage
 from aiohttp_mcp.protocol.models import (
-    HANDSHAKE_PROTOCOL_VERSIONS,
     MCP_PROTOCOL_VERSION_HEADER,
-    SUPPORTED_PROTOCOL_VERSIONS,
     JSONRPCMessage,
     JSONRPCNotification,
     JSONRPCRequest,
     JSONRPCResponse,
 )
 from aiohttp_mcp.protocol.server import MCPServer
-from aiohttp_mcp.streamable_http import (
-    MCP_SESSION_ID_HEADER,
-    EventType,
-    StreamableHTTPServerTransport,
-)
+from aiohttp_mcp.streamable_http import EventType, StreamableHTTPServerTransport
 from aiohttp_mcp.streamable_http_manager import StreamableHTTPSessionManager
 
-from .utils import register_mcp_resources, run_on_default_runner
+from .utils import register_mcp_resources, rpc_headers, rpc_params, run_on_default_runner
 
 logger = logging.getLogger(__name__)
 
@@ -127,57 +108,6 @@ def create_mock_request(
     return request
 
 
-class MockEventStore(EventStore):
-    """Mock event store for testing resumability."""
-
-    def __init__(self) -> None:
-        self.events: dict[str, list[tuple[str, JSONRPCMessage | None]]] = {}
-        self.event_counter = 0
-
-    async def store_event(self, stream_id: str | int, message: JSONRPCMessage | None) -> str:
-        """Store an event and return its ID."""
-        event_id = f"event-{self.event_counter}"
-        self.event_counter += 1
-
-        key = str(stream_id)
-        if key not in self.events:
-            self.events[key] = []
-        self.events[key].append((event_id, message))
-
-        return event_id
-
-    async def replay_events_after(
-        self, last_event_id: str, callback: Callable[[EventMessage], Awaitable[None]]
-    ) -> str | None:
-        """Replay events after the given event ID."""
-        # Find which stream contains this event
-        target_stream = None
-        start_index = 0
-
-        for stream_id, events in self.events.items():
-            for i, (event_id, _) in enumerate(events):
-                if event_id == last_event_id:
-                    target_stream = stream_id
-                    start_index = i + 1
-                    break
-            if target_stream:
-                break
-
-        if target_stream is None:
-            return None
-
-        for event_id, message in self.events[target_stream][start_index:]:
-            if message is not None:
-                await callback(EventMessage(message, event_id))
-        return target_stream
-
-
-@pytest.fixture
-def mock_event_store() -> MockEventStore:
-    """Provide a mock event store for testing."""
-    return MockEventStore()
-
-
 @pytest.fixture
 def mcp_server() -> MCPServer:
     """Create an AiohttpMCP server for testing."""
@@ -192,58 +122,21 @@ def mcp_server() -> MCPServer:
 
 
 @pytest.fixture
-def transport_stateless(mcp_server: MCPServer) -> StreamableHTTPServerTransport:
-    """Create a stateless StreamableHTTPServerTransport."""
-    return StreamableHTTPServerTransport(
-        mcp_session_id=None,
-        supported_versions=SUPPORTED_PROTOCOL_VERSIONS,
-        is_json_response_enabled=False,
-        event_store=None,
-    )
+def transport() -> StreamableHTTPServerTransport:
+    """Create a StreamableHTTPServerTransport in SSE response mode."""
+    return StreamableHTTPServerTransport()
 
 
 @pytest.fixture
-def transport_stateful(mcp_server: MCPServer, mock_event_store: MockEventStore) -> StreamableHTTPServerTransport:
-    """Create a stateful StreamableHTTPServerTransport with session ID."""
-    return StreamableHTTPServerTransport(
-        mcp_session_id="test-session-123",
-        supported_versions=HANDSHAKE_PROTOCOL_VERSIONS,
-        is_json_response_enabled=False,
-        event_store=mock_event_store,
-    )
-
-
-@pytest.fixture
-def transport_json_mode(mcp_server: MCPServer) -> StreamableHTTPServerTransport:
+def transport_json_mode() -> StreamableHTTPServerTransport:
     """Create a transport with JSON response mode enabled."""
-    return StreamableHTTPServerTransport(
-        mcp_session_id="json-session-456",
-        supported_versions=HANDSHAKE_PROTOCOL_VERSIONS,
-        is_json_response_enabled=True,
-        event_store=None,
-    )
+    return StreamableHTTPServerTransport(is_json_response_enabled=True)
 
 
 @pytest.fixture
-def session_manager_stateful(mcp_server: MCPServer, mock_event_store: MockEventStore) -> StreamableHTTPSessionManager:
-    """Create a stateful session manager."""
-    return StreamableHTTPSessionManager(
-        server=mcp_server,
-        event_store=mock_event_store,
-        json_response=False,
-        stateless=False,
-    )
-
-
-@pytest.fixture
-def session_manager_stateless(mcp_server: MCPServer) -> StreamableHTTPSessionManager:
-    """Create a stateless session manager."""
-    return StreamableHTTPSessionManager(
-        server=mcp_server,
-        event_store=None,
-        json_response=False,
-        stateless=True,
-    )
+def session_manager(mcp_server: MCPServer) -> StreamableHTTPSessionManager:
+    """Create a session manager."""
+    return StreamableHTTPSessionManager(server=mcp_server, json_response=False)
 
 
 @pytest.fixture
@@ -302,78 +195,6 @@ async def create_test_app(
 class TestStreamableHTTPServerTransport:
     """Test cases for StreamableHTTPServerTransport."""
 
-    def test_init_with_invalid_session_id(self) -> None:
-        """Test that invalid session IDs raise ValueError."""
-        with pytest.raises(ValueError, match="Session ID must only contain visible ASCII characters"):
-            StreamableHTTPServerTransport(
-                mcp_session_id="invalid\x00session", supported_versions=HANDSHAKE_PROTOCOL_VERSIONS
-            )
-
-    def test_init_with_valid_session_id(self) -> None:
-        """Test initialization with valid session ID."""
-        transport = StreamableHTTPServerTransport(
-            mcp_session_id="valid-session-123", supported_versions=HANDSHAKE_PROTOCOL_VERSIONS
-        )
-        assert transport.mcp_session_id == "valid-session-123"
-
-    async def test_handle_unsupported_method(self, transport_stateless: StreamableHTTPServerTransport) -> None:
-        """Test handling of unsupported HTTP methods."""
-        request = create_mock_request(method="PUT")
-
-        async with transport_stateless.connect():
-            response = await transport_stateless.handle_request(request)
-            assert response.status == HTTPStatus.METHOD_NOT_ALLOWED
-            assert response.headers["Allow"] == "GET, POST, DELETE"
-
-    async def test_terminated_session_returns_404(self, transport_stateful: StreamableHTTPServerTransport) -> None:
-        """Test that terminated sessions return 404."""
-        async with transport_stateful.connect():
-            # Terminate the session
-            await transport_stateful.terminate()
-
-            # Any request should now return 404
-            request = create_mock_request(method="GET", headers={MCP_SESSION_ID_HEADER: "test-session-123"})
-
-            response = await transport_stateful.handle_request(request)
-            assert response.status == HTTPStatus.NOT_FOUND
-
-    async def test_session_validation_missing_session_id(
-        self, transport_stateful: StreamableHTTPServerTransport
-    ) -> None:
-        """Test that requests without session ID are rejected when required."""
-        request = create_mock_request(method="GET", headers={"accept": CONTENT_TYPE_SSE})
-
-        async with transport_stateful.connect():
-            response = await transport_stateful.handle_request(request)
-            assert response.status == HTTPStatus.BAD_REQUEST
-
-    async def test_session_validation_wrong_session_id(self, transport_stateful: StreamableHTTPServerTransport) -> None:
-        """Test that requests with wrong session ID are rejected."""
-        request = create_mock_request(
-            method="GET", headers={"accept": CONTENT_TYPE_SSE, MCP_SESSION_ID_HEADER: "wrong-session"}
-        )
-
-        async with transport_stateful.connect():
-            response = await transport_stateful.handle_request(request)
-            assert response.status == HTTPStatus.NOT_FOUND
-
-    async def test_delete_without_session_id(self, transport_stateless: StreamableHTTPServerTransport) -> None:
-        """Test DELETE request on transport without session management."""
-        request = create_mock_request(method="DELETE")
-
-        async with transport_stateless.connect():
-            response = await transport_stateless.handle_request(request)
-            assert response.status == HTTPStatus.METHOD_NOT_ALLOWED
-
-    async def test_delete_with_valid_session(self, transport_stateful: StreamableHTTPServerTransport) -> None:
-        """Test successful session deletion."""
-        request = create_mock_request(method="DELETE", headers={MCP_SESSION_ID_HEADER: "test-session-123"})
-
-        async with transport_stateful.connect():
-            response = await transport_stateful.handle_request(request)
-            assert response.status == HTTPStatus.OK
-            assert transport_stateful._terminated is True
-
     # JSON Response Mode Tests
     async def test_json_mode_post_request_with_response(
         self, transport_json_mode: StreamableHTTPServerTransport
@@ -384,7 +205,6 @@ class TestStreamableHTTPServerTransport:
             headers={
                 "accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}",
                 "content-type": CONTENT_TYPE_JSON,
-                MCP_SESSION_ID_HEADER: "json-session-456",  # Match the transport's session ID
             },
             body_text='{"jsonrpc": "2.0", "method": "echo_tool", "id": "test-1", "params": {"message": "hello"}}',
         )
@@ -423,7 +243,6 @@ class TestStreamableHTTPServerTransport:
             headers={
                 "accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}",
                 "content-type": CONTENT_TYPE_JSON,
-                MCP_SESSION_ID_HEADER: "json-session-456",  # Match the transport's session ID
             },
             body_text='{"jsonrpc": "2.0", "method": "test_notification", "params": {"data": "test"}}',
         )
@@ -444,48 +263,32 @@ class TestStreamableHTTPServerTransport:
             assert response.status == HTTPStatus.ACCEPTED
 
     # Helper Method Tests
-    def test_create_json_response_with_message(self, transport_stateless: StreamableHTTPServerTransport) -> None:
+    def test_create_json_response_with_message(self, transport: StreamableHTTPServerTransport) -> None:
         """Test _create_json_response with actual message."""
         message = JSONRPCMessage(root=JSONRPCResponse(jsonrpc="2.0", id="test", result={"data": "test"}))
-        response = transport_stateless._create_json_response(message)
+        response = transport._create_json_response(message)
         assert response.status == HTTPStatus.OK
         assert response.headers["Content-Type"] == CONTENT_TYPE_JSON
 
-    def test_create_event_data_with_event_id(self, transport_stateless: StreamableHTTPServerTransport) -> None:
-        """Test _create_event_data with event ID."""
+    def test_create_event_data(self, transport: StreamableHTTPServerTransport) -> None:
+        """Test _create_event_data: an SSE message event carrying the message's JSON."""
         message = JSONRPCMessage(root=JSONRPCNotification(jsonrpc="2.0", method="test", params={}))
-        event_message = EventMessage(message, "event-123")
 
-        event = transport_stateless._create_event_data(event_message)
+        event = transport._create_event_data(message)
         assert event.event_type == EventType.MESSAGE
-        assert event.event_id == "event-123"
+        assert json.loads(event.data) == {"jsonrpc": "2.0", "method": "test", "params": {}}
 
-    def test_create_event_data_without_event_id(self, transport_stateless: StreamableHTTPServerTransport) -> None:
-        """Test _create_event_data without event ID."""
-        message = JSONRPCMessage(root=JSONRPCNotification(jsonrpc="2.0", method="test", params={}))
-        event_message = EventMessage(message, None)
-
-        event = transport_stateless._create_event_data(event_message)
-        assert event.event_type == EventType.MESSAGE
-        assert event.event_id is None
-
-    def test_get_session_id_from_headers(self, transport_stateless: StreamableHTTPServerTransport) -> None:
-        """Test _get_session_id header extraction."""
-        request = create_mock_request(headers={MCP_SESSION_ID_HEADER: "test-session"})
-        session_id = transport_stateless._get_session_id(request)
-        assert session_id == "test-session"
-
-    async def test_clean_up_memory_streams(self, transport_stateless: StreamableHTTPServerTransport) -> None:
+    async def test_clean_up_memory_streams(self, transport: StreamableHTTPServerTransport) -> None:
         """Test _clean_up_memory_streams cleanup."""
         # Add a mock stream to clean up
         mock_writer = AsyncMock()
         mock_reader = AsyncMock()
-        transport_stateless._request_streams["test-request"] = (mock_writer, mock_reader)
+        transport._request_streams["test-request"] = (mock_writer, mock_reader)
 
-        await transport_stateless._clean_up_memory_streams("test-request")
+        await transport._clean_up_memory_streams("test-request")
 
         # Stream should be removed from mapping
-        assert "test-request" not in transport_stateless._request_streams
+        assert "test-request" not in transport._request_streams
         # Close methods should have been called
         mock_writer.aclose.assert_called_once()
         mock_reader.aclose.assert_called_once()
@@ -494,121 +297,35 @@ class TestStreamableHTTPServerTransport:
 class TestStreamableHTTPSessionManager:
     """Test cases for StreamableHTTPSessionManager."""
 
-    def test_init_stateful_mode(self, mcp_server: MCPServer, mock_event_store: MockEventStore) -> None:
-        """Test initialization in stateful mode."""
-        manager = StreamableHTTPSessionManager(
-            server=mcp_server,
-            event_store=mock_event_store,
-            json_response=True,
-            stateless=False,
-        )
-        assert manager.server is mcp_server
-        assert manager.event_store is mock_event_store
-        assert manager.json_response is True
-        assert manager.stateless is False
-
-    def test_init_stateless_mode(self, mcp_server: MCPServer) -> None:
-        """Test initialization in stateless mode."""
-        manager = StreamableHTTPSessionManager(
-            server=mcp_server,
-            event_store=None,
-            json_response=False,
-            stateless=True,
-        )
-        assert manager.stateless is True
-        assert manager.event_store is None
-
-    async def test_run_context_manager_single_use(self, session_manager_stateful: StreamableHTTPSessionManager) -> None:
+    async def test_run_context_manager_single_use(self, session_manager: StreamableHTTPSessionManager) -> None:
         """Test that run() can only be called once per instance."""
-        async with session_manager_stateful.run():
+        async with session_manager.run():
             pass
 
         # Second call should raise error
         with pytest.raises(RuntimeError, match="can only be called once"):
-            async with session_manager_stateful.run():
+            async with session_manager.run():
                 pass
 
-    async def test_handle_request_without_run(self, session_manager_stateful: StreamableHTTPSessionManager) -> None:
+    async def test_handle_request_without_run(self, session_manager: StreamableHTTPSessionManager) -> None:
         """Test that handle_request fails without calling run() first."""
         request = create_mock_request()
 
         with pytest.raises(RuntimeError, match="Task group is not initialized"):
-            await session_manager_stateful.handle_request(request)
+            await session_manager.handle_request(request)
 
-    async def test_stateless_request_handling(self, session_manager_stateless: StreamableHTTPSessionManager) -> None:
-        """Test stateless request handling."""
+    async def test_request_handling(self, session_manager: StreamableHTTPSessionManager) -> None:
+        """A request gets a fresh transport."""
         request = create_mock_request(
             method="POST",
             headers={"accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}", "content-type": CONTENT_TYPE_JSON},
             body_text='{"jsonrpc": "2.0", "method": "test", "id": 1}',
         )
 
-        async with session_manager_stateless.run():
+        async with session_manager.run():
             # This should create a fresh transport for each request
-            response = await session_manager_stateless.handle_request(request)
+            response = await session_manager.handle_request(request)
             assert isinstance(response, web.StreamResponse)
-
-    async def test_stateful_new_session_creation(self, session_manager_stateful: StreamableHTTPSessionManager) -> None:
-        """Test creation of new session in stateful mode."""
-        request = create_mock_request(
-            method="POST",
-            headers={"accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}", "content-type": CONTENT_TYPE_JSON},
-            body_text='{"jsonrpc": "2.0", "method": "initialize", "id": 1}',
-        )
-
-        async with session_manager_stateful.run():
-            response = await session_manager_stateful.handle_request(request)
-            assert isinstance(response, web.StreamResponse)
-
-    async def test_stateful_existing_session_routing(
-        self, session_manager_stateful: StreamableHTTPSessionManager
-    ) -> None:
-        """Test routing to existing session in stateful mode."""
-        # First request creates a session
-        request1 = create_mock_request(
-            method="POST",
-            headers={"accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}", "content-type": CONTENT_TYPE_JSON},
-            body_text='{"jsonrpc": "2.0", "method": "initialize", "id": 1}',
-        )
-
-        async with session_manager_stateful.run():
-            await session_manager_stateful.handle_request(request1)
-
-            # Extract session ID from first response (would be in headers)
-            session_id = "test-session-id"  # In real scenario, extracted from response
-
-            # Second request with same session ID should route to existing session
-            request2 = create_mock_request(
-                method="POST",
-                headers={
-                    "accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}",
-                    "content-type": CONTENT_TYPE_JSON,
-                    MCP_SESSION_ID_HEADER: session_id,
-                },
-                body_text='{"jsonrpc": "2.0", "method": "test", "id": 2}',
-            )
-
-            # This would route to existing session if it existed
-            response2 = await session_manager_stateful.handle_request(request2)
-            assert isinstance(response2, web.StreamResponse)
-
-    async def test_invalid_session_id_in_stateful_mode(
-        self, session_manager_stateful: StreamableHTTPSessionManager
-    ) -> None:
-        """Test handling of invalid session ID in stateful mode."""
-        request = create_mock_request(
-            method="POST",
-            headers={
-                "accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}",
-                "content-type": CONTENT_TYPE_JSON,
-                MCP_SESSION_ID_HEADER: "non-existent-session",
-            },
-            body_text='{"jsonrpc": "2.0", "method": "test", "id": 1}',
-        )
-
-        async with session_manager_stateful.run():
-            response = await session_manager_stateful.handle_request(request)
-            assert response.status == HTTPStatus.NOT_FOUND
 
 
 class TestAppBuilderIntegration:
@@ -627,7 +344,6 @@ class TestAppBuilderIntegration:
             mcp=mcp_instance,
             path=TEST_PATH,
             json_response=False,
-            stateless=False,
         )
 
         app = app_builder.build()
@@ -644,76 +360,17 @@ class TestAppBuilderIntegration:
             mcp_instance,
             path=TEST_PATH,
             json_response=True,
-            stateless=True,
         )
 
         assert isinstance(app, web.Application)
 
 
-class TestEventStore:
-    """Test event store functionality and resumability."""
-
-    async def test_mock_event_store_basic_operations(self, mock_event_store: MockEventStore) -> None:
-        """Test basic event store operations."""
-        message = JSONRPCMessage(root=JSONRPCNotification(jsonrpc="2.0", method="test", params={"data": "test"}))
-
-        # Store an event
-        event_id = await mock_event_store.store_event("stream-1", message)
-        assert event_id.startswith("event-")
-
-        # Check that event was stored
-        assert "stream-1" in mock_event_store.events
-        assert len(mock_event_store.events["stream-1"]) == 1
-
-    async def test_event_replay_functionality(self, mock_event_store: MockEventStore) -> None:
-        """Test event replay after reconnection."""
-        # Store multiple events
-        messages = []
-        event_ids = []
-
-        for i in range(3):
-            message = JSONRPCMessage(
-                root=JSONRPCNotification(jsonrpc="2.0", method=f"test_{i}", params={"data": f"test_{i}"})
-            )
-            messages.append(message)
-            event_id = await mock_event_store.store_event("stream-1", message)
-            event_ids.append(event_id)
-
-        # Replay events after the first event
-        replayed_events = []
-
-        async def callback(event_message: EventMessage) -> None:
-            replayed_events.append(event_message)
-
-        stream_id = await mock_event_store.replay_events_after(event_ids[0], callback)
-
-        assert stream_id == "stream-1"
-        assert len(replayed_events) == 2  # Should replay events 1 and 2
-        # Check that the right events were replayed
-        assert hasattr(replayed_events[0].message.root, "method")
-        assert hasattr(replayed_events[1].message.root, "method")
-        assert replayed_events[0].message.root.method == "test_1"
-        assert replayed_events[1].message.root.method == "test_2"
-
-    async def test_transport_with_event_store(self, mcp_server: MCPServer, mock_event_store: MockEventStore) -> None:
-        """Test transport integration with event store."""
-        transport = StreamableHTTPServerTransport(
-            mcp_session_id="test-session",
-            supported_versions=HANDSHAKE_PROTOCOL_VERSIONS,
-            is_json_response_enabled=False,
-            event_store=mock_event_store,
-        )
-
-        # Test that event store is properly integrated
-        assert transport._event_store is mock_event_store
-
-
 class TestErrorHandling:
     """Test error handling and edge cases."""
 
-    async def test_connection_cleanup_on_error(self, transport_stateless: StreamableHTTPServerTransport) -> None:
+    async def test_connection_cleanup_on_error(self, transport: StreamableHTTPServerTransport) -> None:
         """Test proper cleanup when connection encounters errors."""
-        async with transport_stateless.connect() as (_read_stream, write_stream):
+        async with transport.connect() as (_read_stream, write_stream):
             # Simulate an error condition by closing the write stream
             await write_stream.aclose()
 
@@ -721,7 +378,7 @@ class TestErrorHandling:
             # without raising exceptions during cleanup
             pass
 
-    async def test_concurrent_session_operations(self, session_manager_stateful: StreamableHTTPSessionManager) -> None:
+    async def test_concurrent_session_operations(self, session_manager: StreamableHTTPSessionManager) -> None:
         """Test concurrent operations on session manager."""
 
         async def make_request(request_id: str) -> web.StreamResponse:
@@ -730,9 +387,9 @@ class TestErrorHandling:
                 headers={"accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}", "content-type": CONTENT_TYPE_JSON},
                 body_text=f'{{"jsonrpc": "2.0", "method": "initialize", "id": "{request_id}"}}',
             )
-            return await session_manager_stateful.handle_request(request)
+            return await session_manager.handle_request(request)
 
-        async with session_manager_stateful.run():
+        async with session_manager.run():
             # Make multiple concurrent requests
             tasks = [make_request(f"req-{i}") for i in range(5)]
             responses = await asyncio.gather(*tasks, return_exceptions=True)
@@ -742,15 +399,13 @@ class TestErrorHandling:
                 assert not isinstance(response, Exception)
                 assert isinstance(response, web.StreamResponse)
 
-    async def test_resource_cleanup_on_termination(self, transport_stateful: StreamableHTTPServerTransport) -> None:
-        """Test that resources are properly cleaned up on session termination."""
-        async with transport_stateful.connect():
-            # Terminate session
-            await transport_stateful.terminate()
+    async def test_resource_cleanup_on_termination(self, transport: StreamableHTTPServerTransport) -> None:
+        """Test that resources are properly cleaned up on termination."""
+        async with transport.connect():
+            await transport.terminate()
 
             # All streams should be cleaned up
-            assert len(transport_stateful._request_streams) == 0
-            assert transport_stateful._terminated is True
+            assert len(transport._request_streams) == 0
 
 
 class TestSessionManagerEdgeCases:
@@ -772,24 +427,56 @@ class TestSessionManagerEdgeCases:
         with pytest.raises(RuntimeError, match="Task group is not initialized"):
             await manager.handle_request(request)
 
-    async def test_stateful_invalid_session_id(self) -> None:
-        """Request with an unknown session ID returns 400."""
-        mcp = AiohttpMCP()
-        register_mcp_resources(mcp)
-        manager = StreamableHTTPSessionManager(server=mcp.server, stateless=False)
 
-        request = create_mock_request(
-            method="POST",
-            headers={
-                "accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}",
-                "content-type": CONTENT_TYPE_JSON,
-                MCP_SESSION_ID_HEADER: "nonexistent-session",
-            },
-            body_text='{"jsonrpc": "2.0", "method": "ping", "id": "1"}',
+METHOD_NOT_ALLOWED_BODY = {"jsonrpc": "2.0", "error": {"code": -32600, "message": "Method Not Allowed"}}
+
+
+@pytest.mark.parametrize("protocol_version", [None, "2025-11-25", "2026-07-28"])
+@pytest.mark.parametrize("http_method", ["GET", "DELETE", "PUT", "PATCH"])
+async def test_methods_other_than_post_get_405(http_method: str, protocol_version: str | None) -> None:
+    """No standalone GET stream and no session to DELETE at any version (ADR 0003)."""
+    headers = {"Accept": CONTENT_TYPE_SSE, "mcp-session-id": "from-an-earlier-server"}
+    if protocol_version is not None:
+        headers[MCP_PROTOCOL_VERSION_HEADER] = protocol_version
+    async with TestClient(TestServer(build_mcp_app(AiohttpMCP(), path=TEST_PATH))) as http:
+        response = await http.request(http_method, TEST_PATH, headers=headers)
+        body = await response.json()
+
+    assert (response.status, response.headers.get("Allow"), body) == (
+        HTTPStatus.METHOD_NOT_ALLOWED,
+        "POST",
+        METHOD_NOT_ALLOWED_BODY,
+    )
+    assert "mcp-session-id" not in response.headers
+
+
+INITIALIZE_PARAMS = {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}
+
+
+@pytest.mark.parametrize("json_response", [False, True])
+@pytest.mark.parametrize(
+    ("protocol_version", "method", "params"),
+    [
+        pytest.param(None, "initialize", INITIALIZE_PARAMS, id="initialize"),
+        pytest.param("2025-11-25", "tools/list", {}, id="2025-11-25"),
+        pytest.param("2026-07-28", "tools/list", {}, id="2026-07-28"),
+    ],
+)
+async def test_mcp_session_id_is_ignored_and_never_sent(
+    json_response: bool, protocol_version: str | None, method: str, params: dict[str, Any]
+) -> None:
+    """A request with a session ID from an earlier server is served as any other, and no response mints one."""
+    app = build_mcp_app(AiohttpMCP(), path=TEST_PATH, json_response=json_response)
+    async with TestClient(TestServer(app)) as http:
+        response = await http.post(
+            TEST_PATH,
+            json={"jsonrpc": "2.0", "id": 1, "method": method, "params": rpc_params(protocol_version, params)},
+            headers={**rpc_headers(protocol_version), "mcp-session-id": "from-an-earlier-server"},
         )
-        async with manager.run():
-            response = await manager.handle_request(request)
-            assert response.status == HTTPStatus.NOT_FOUND
+        text = await response.text()
+
+    assert (response.status, "mcp-session-id" in response.headers) == (HTTPStatus.OK, False)
+    assert '"result"' in text
 
 
 async def wait_for_disconnect(request: web.Request) -> None:
@@ -841,7 +528,7 @@ async def test_tool_runs_to_completion_after_client_closes_its_sse_stream(
         finished.set()
         return "done"
 
-    app_builder = AppBuilder(mcp=mcp, path=TEST_PATH, stateless=True, json_response=False)
+    app_builder = AppBuilder(mcp=mcp, path=TEST_PATH, json_response=False)
     params: dict[str, Any] = {"name": "slow", "arguments": {}}
     if protocol_version == "2026-07-28":
         params["_meta"] = {
@@ -871,78 +558,3 @@ async def test_tool_runs_to_completion_after_client_closes_its_sse_stream(
                 await asyncio.sleep(0.01)
 
     assert [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING] == []
-
-
-async def test_resume_after_client_closes_its_sse_stream_continues_live(caplog: pytest.LogCaptureFixture) -> None:
-    """A stateful client that dropped a request stream resumes it with Last-Event-ID and gets the rest live."""
-    sent_second = asyncio.Event()
-    release = asyncio.Event()
-    requests: list[web.Request] = []
-    mcp = AiohttpMCP(event_store=InMemoryEventStore())
-
-    @mcp.tool()
-    async def chatty() -> str:
-        """Notify in steps"""
-        ctx = mcp.get_context()
-        assert ctx.request is not None
-        requests.append(ctx.request)
-        await ctx.info("one")
-        await wait_for_disconnect(requests[0])
-        await ctx.info("two")
-        sent_second.set()
-        await release.wait()
-        await ctx.info("three")
-        return "done"
-
-    app_builder = AppBuilder(mcp=mcp, path=TEST_PATH, stateless=False, json_response=False)
-    headers = {"Accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}", MCP_PROTOCOL_VERSION_HEADER: "2025-11-25"}
-    async with run_on_default_runner(app_builder.build(), TEST_PATH) as url, ClientSession() as session:
-        init = await session.post(
-            url,
-            json={
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": "2025-11-25",
-                    "capabilities": {},
-                    "clientInfo": {"name": "t", "version": "1"},
-                },
-            },
-            headers=headers,
-        )
-        headers[MCP_SESSION_ID_HEADER] = init.headers[MCP_SESSION_ID_HEADER]
-        await init.read()
-        call = await session.post(
-            url,
-            json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "chatty", "arguments": {}}},
-            headers=headers,
-        )
-        first_event_id = None
-        async for raw_line in call.content:
-            line = raw_line.decode().strip()
-            if line.startswith("id: "):
-                first_event_id = line.removeprefix("id: ")
-                break
-        assert first_event_id is not None
-        call.close()
-
-        async with asyncio.timeout(5.0):
-            await sent_second.wait()
-            # The server notices the disconnect only when it writes "two" to the closed stream
-            transport = next(iter(app_builder._session_manager._server_instances.values()))
-            while "2" in transport._request_streams:
-                await asyncio.sleep(0.01)
-            resumed = await session.get(url, headers={**headers, "Last-Event-ID": first_event_id})
-            assert resumed.status == HTTPStatus.OK
-            release.set()
-            body = await resumed.text()
-
-    assert (sse_messages(body), [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]) == (
-        [
-            log_message("two"),
-            log_message("three"),
-            {"jsonrpc": "2.0", "id": 2, "result": {"content": [{"type": "text", "text": "done"}], "isError": False}},
-        ],
-        [],
-    )
