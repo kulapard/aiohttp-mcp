@@ -84,6 +84,19 @@ jobs:
       - name: Install dependencies
         run: uv sync --all-extras
 
+      # On Linux, CLAUDE_CODE_SUBPROCESS_ENV_SCRUB runs Claude's Bash commands in a
+      # bubblewrap PID namespace, which needs bubblewrap and socat; without them every
+      # Bash call fails. The action installs them only with allowed_non_write_users,
+      # so this repeats its "Install subprocess isolation dependencies" step.
+      - name: Install subprocess isolation dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bubblewrap socat
+          # Ubuntu 24.04 stops bubblewrap from creating user namespaces through AppArmor.
+          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
       - name: Run Claude
         id: claude
         uses: anthropics/claude-code-action@v1
