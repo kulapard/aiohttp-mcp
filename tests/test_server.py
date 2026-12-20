@@ -357,8 +357,14 @@ class TestPrompts:
         ("params", "message"),
         [
             ({"name": "nope"}, "Unknown prompt: nope"),
+            ({}, "Invalid params: name must be a string"),
+            ({"name": 123}, "Invalid params: name must be a string"),
             ({"name": "writer"}, "Missing required argument for prompt 'writer': topic"),
             ({"name": "writer", "arguments": {}}, "Missing required argument for prompt 'writer': topic"),
+            (
+                {"name": "writer", "arguments": {"topic": "cats", "zzz": "1"}},
+                "Unexpected argument for prompt 'writer': zzz",
+            ),
         ],
     )
     async def test_prompts_get_bad_params_is_invalid_params(
@@ -371,7 +377,8 @@ class TestPrompts:
         )
         assert result == {"_error": {"code": INVALID_PARAMS, "message": message, "data": None}}
 
-    async def test_prompts_get_type_error_inside_prompt_is_internal_error(self) -> None:
+    @pytest.mark.parametrize("version", ["2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"])
+    async def test_prompts_get_type_error_inside_prompt_is_internal_error(self, version: str) -> None:
         reg = Registry()
 
         def broken(x: str) -> str:
@@ -380,8 +387,28 @@ class TestPrompts:
         reg.register_prompt(broken)
         server = MCPServer(name="test-server", version="1.0.0", registry=reg)
         result = await _run_request(
-            server, JSONRPCRequest(id=1, method="prompts/get", params={"name": "broken", "arguments": {"x": "a"}})
+            server,
+            JSONRPCRequest(id=1, method="prompts/get", params={"name": "broken", "arguments": {"x": "a"}}),
+            ServerMessageMetadata(served_version=version),
         )
+        assert result["_error"]["code"] == INTERNAL_ERROR
+
+    @pytest.mark.parametrize("other", ["missing", "inner"], ids=["unknown prompt", "missing argument"])
+    async def test_prompt_getting_another_bad_prompt_is_internal_error(self, other: str) -> None:
+        # The client's request is valid; the prompt function's own lookup failing is a server error
+        reg = Registry()
+
+        def inner(x: str) -> str:
+            return x
+
+        async def outer() -> str:
+            await reg.get_prompt(other, {})
+            return "unreachable"
+
+        reg.register_prompt(inner)
+        reg.register_prompt(outer)
+        server = MCPServer(name="test-server", version="1.0.0", registry=reg)
+        result = await _run_request(server, JSONRPCRequest(id=1, method="prompts/get", params={"name": "outer"}))
         assert result["_error"]["code"] == INTERNAL_ERROR
 
 

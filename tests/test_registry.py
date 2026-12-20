@@ -13,6 +13,7 @@ from aiohttp_mcp.protocol.models import (
     TextContent,
 )
 from aiohttp_mcp.protocol.registry import (
+    PromptArgumentError,
     Registry,
     ToolError,
     _convert_to_content,
@@ -231,6 +232,47 @@ async def test_prompt_with_context_fallback(registry: Registry) -> None:
 async def test_get_unknown_prompt_raises(registry: Registry) -> None:
     with pytest.raises(ValueError, match="Unknown prompt"):
         await registry.get_prompt("nonexistent")
+
+
+def _all_kinds(a: str, /, b: str, *args: str, c: str = "c", d: str, ctx: Context, **kwargs: str) -> str:
+    return "ok"
+
+
+async def test_list_prompts_advertises_only_arguments_a_client_can_pass(registry: Registry) -> None:
+    # Positional-only, *args, **kwargs and the context parameter cannot be passed by name
+    registry.register_prompt(_all_kinds)
+    (prompt,) = await registry.list_prompts()
+    assert prompt.arguments is not None
+    assert [(arg.name, arg.required) for arg in prompt.arguments] == [("b", True), ("c", False), ("d", True)]
+
+
+async def test_get_prompt_names_every_missing_argument(registry: Registry) -> None:
+    def p(x: str, y: str, *, k: str) -> str:
+        return x + y + k
+
+    registry.register_prompt(p)
+    with pytest.raises(PromptArgumentError, match=r"^Missing required argument for prompt 'p': x, y, k$"):
+        await registry.get_prompt("p", {})
+
+
+async def test_get_prompt_rejects_unexpected_argument(registry: Registry) -> None:
+    def p(x: str) -> str:
+        return x
+
+    registry.register_prompt(p)
+    with pytest.raises(PromptArgumentError, match=r"^Unexpected argument for prompt 'p': y, z$"):
+        await registry.get_prompt("p", {"x": "1", "y": "2", "z": "3"})
+
+
+async def test_get_prompt_with_var_keyword_accepts_any_argument(registry: Registry) -> None:
+    def p(x: str, **extra: str) -> str:
+        return f"{x} {extra}"
+
+    registry.register_prompt(p)
+    result = await registry.get_prompt("p", {"x": "1", "y": "2"})
+    content = result.messages[0].content
+    assert isinstance(content, TextContent)
+    assert content.text == "1 {'y': '2'}"
 
 
 # ---------------------------------------------------------------------------

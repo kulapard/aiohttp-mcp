@@ -356,7 +356,9 @@ class MCPServer:
             raise _MethodNotFoundError(f"Method not found: {method}")
 
     async def _get_prompt(self, params: dict[str, Any], version: str) -> dict[str, Any]:
-        name = params.get("name", "")
+        name = params.get("name")
+        if not isinstance(name, str):
+            raise _InvalidParamsError("Invalid params: name must be a string")
         try:
             result = await self.registry.get_prompt(name, params.get("arguments"))
         except (PromptNotFoundError, PromptArgumentError) as e:

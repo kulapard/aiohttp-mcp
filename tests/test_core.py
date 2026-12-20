@@ -271,6 +271,18 @@ async def test_get_prompt_with_nonexistent_prompt() -> None:
         await mcp.get_prompt("nonexistent_prompt", {})
 
 
+async def test_get_prompt_with_missing_argument_raises_value_error() -> None:
+    # A missing argument used to raise Python's TypeError from the call
+    mcp = AiohttpMCP()
+
+    @mcp.prompt()
+    def p(x: str) -> str:
+        return x
+
+    with pytest.raises(ValueError, match="Missing required argument for prompt 'p': x"):
+        await mcp.get_prompt("p", {})
+
+
 async def test_read_resource_with_invalid_uri() -> None:
     mcp = AiohttpMCP()
 
