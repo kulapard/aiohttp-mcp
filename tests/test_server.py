@@ -642,7 +642,7 @@ class TestContextNotifications:
     async def test_tool_runs_to_completion_after_its_write_stream_closes(
         self, server: MCPServer, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """Ending a session (DELETE, idle timeout) closes the write stream while its tools still run."""
+        """Terminating the transport after its request closes the write stream while the tool still runs."""
         entered = asyncio.Event()
         release = asyncio.Event()
         finished: list[str] = []

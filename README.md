@@ -107,7 +107,7 @@ The server keeps no state between requests, at every protocol version: it serves
 
 `GET` and `DELETE` get `405 Method Not Allowed` with `Allow: POST`: there is no standalone `GET` stream for messages outside a request, no session for `DELETE` to end, and no stream to resume with `Last-Event-ID`. MCP 2026-07-28 removes all three, and 2025-11-25 lets a server leave them out.
 
-> **Upgrading from 0.7.x:** 1.0 removes stateful mode, with no deprecation period. Drop `stateless` from `build_mcp_app()`, `setup_mcp_subapp()` and `AppBuilder`, and `event_store` from `AiohttpMCP`, and stop importing `EventStore`; the 1.0 release candidates' `session_idle_timeout` and `InMemoryEventStore` are gone too. 0.7.x served stateful mode by default, so an application that passed none of these loses its sessions as well. An application that needs sessions stays on 0.7.x, which gets security fixes only, for six months after 1.0.0.
+> **Upgrading from 0.7.x:** 1.0 removes stateful mode, with no deprecation period. Drop `stateless` from `build_mcp_app()`, `setup_mcp_subapp()` and `AppBuilder`, and `event_store` from `AiohttpMCP`, and stop importing `EventStore`; the 1.0 release candidates' `session_idle_timeout` and `InMemoryEventStore` are gone too. In 0.7.x the Streamable HTTP transport was stateful unless given `stateless=True`, so an application that chose it without that argument loses its sessions as well. An application that needs sessions stays on 0.7.x, which gets security fixes only, for six months after 1.0.0.
 
 ### Protocol 2026-07-28
 

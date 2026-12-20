@@ -169,7 +169,7 @@ class MCPServer:
                     try:
                         await write_stream.send(msg)
                     except ClosedStreamError:
-                        # An ended session closes the stream while its tools run on: the tool must not fail for it
+                        # A terminated transport closes the stream while its tools run on: the tool must not fail for it
                         logger.debug("Client disconnected before %s for id=%s was sent", method_name, request_id)
 
                 ctx: Context = Context(

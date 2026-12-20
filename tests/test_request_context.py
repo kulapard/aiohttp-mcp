@@ -160,7 +160,6 @@ class TestRequestContextAccess:
         self, client_streamable: TestClient[web.Request, web.Application]
     ) -> None:
         """Test accessing Authorization header via Streamable transport."""
-        # Initialize session with headers
         headers = {
             "Authorization": "Bearer test-token-456",
             "X-User-ID": "bob",

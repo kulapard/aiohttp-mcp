@@ -76,7 +76,7 @@ class StreamableHTTPSessionManager:
 
         if request.method != "POST":
             # 2025-11-25 allows 405 for GET and DELETE (Streamable HTTP, Listening for Messages from the Server and
-            # Session Management); 2026-07-28 asks for it (Earlier Streamable HTTP Revisions). RFC 9110 requires Allow
+            # Session Management); 2026-07-28 has no GET stream and no sessions. RFC 9110 requires Allow on a 405
             return error_response("Method Not Allowed", HTTPStatus.METHOD_NOT_ALLOWED, headers={"Allow": "POST"})
 
         http_transport = StreamableHTTPServerTransport(is_json_response_enabled=self.json_response)
