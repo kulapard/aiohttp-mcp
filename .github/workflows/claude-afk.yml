@@ -48,6 +48,10 @@ jobs:
             || fail "issue #$ISSUE is not labelled ready-for-agent"
           open_prs=$(gh pr list -R "$REPO" --head "$BRANCH" --state open --json number --jq length)
           [ "$open_prs" = 0 ] || fail "a pull request from $BRANCH is already open"
+          # A hand-made PR that already closes the issue (by keyword or a manual link) would get a duplicate.
+          linked=$(gh pr list -R "$REPO" --state open --limit 100 --json number,closingIssuesReferences \
+            --jq "[.[] | select(any(.closingIssuesReferences[]; .url == \"https://github.com/$REPO/issues/$ISSUE\")) | \"#\(.number)\"] | join(\", \")")
+          [ -z "$linked" ] || fail "issue #$ISSUE is already linked to open pull request $linked"
           prompt=$(jq -r --arg n "$ISSUE" --arg owner "$OWNER" --arg repo "$REPO" --arg branch "$BRANCH" '
             "You are an AFK agent working alone on issue #\($n) of \($repo). Nobody can answer questions during this run.\n\n"
             + "Implement the issue below on the current branch, \($branch):\n"
@@ -94,7 +98,10 @@ jobs:
           prompt: ${{ steps.issue.outputs.prompt }}
           # Default mode denies every tool call the allow list doesn't name; the action's
           # default auto mode would let a safety review pass other calls.
+          # A pinned model keeps a change of the action's default model from changing
+          # how much of the subscription's usage limits a run takes.
           claude_args: >-
+            --model claude-sonnet-5-5
             --permission-mode default
             --max-turns 80
             --allowedTools "Edit,Write,Read,Glob,Grep,Bash(make lint),Bash(make test),Bash(uv run pytest:*),Bash(uv run mypy:*),Bash(uv run pre-commit:*),Bash(uvx ty check:*),Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git add:*),Bash(git commit:*),Bash(git push -u origin ${{ env.BRANCH }}),Bash(gh pr create --draft:*)"
