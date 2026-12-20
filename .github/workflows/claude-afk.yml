@@ -1,0 +1,107 @@
+name: Claude AFK
+
+# An AFK agent implements one issue and opens a draft PR. It starts only by
+# hand: `gh workflow run claude-afk.yml -f issue=<number>`. It runs on the
+# owner's Claude subscription (CLAUDE_CODE_OAUTH_TOKEN from `claude setup-token`),
+# so only issues and comments written by the owner reach the prompt.
+on:
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: "Issue number: open, written by the repository owner, labelled ready-for-agent"
+        required: true
+        type: number
+
+permissions: {}
+
+concurrency:
+  group: claude-afk-${{ inputs.issue }}
+  cancel-in-progress: false
+
+jobs:
+  implement:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: read
+      id-token: write
+    env:
+      ISSUE: ${{ inputs.issue }}
+      BRANCH: claude/issue-${{ inputs.issue }}
+      OWNER: ${{ github.repository_owner }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Check the issue and build the prompt
+        id: issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          [[ "$ISSUE" =~ ^[0-9]+$ ]] || fail "issue must be a number"
+          data=$(gh issue view "$ISSUE" -R "$REPO" --json state,author,labels,title,body,comments)
+          [ "$(jq -r .state <<<"$data")" = OPEN ] || fail "issue #$ISSUE is not open"
+          [ "$(jq -r .author.login <<<"$data")" = "$OWNER" ] || fail "issue #$ISSUE is not written by $OWNER"
+          jq -e '[.labels[].name] | index("ready-for-agent")' <<<"$data" >/dev/null \
+            || fail "issue #$ISSUE is not labelled ready-for-agent"
+          open_prs=$(gh pr list -R "$REPO" --head "$BRANCH" --state open --json number --jq length)
+          [ "$open_prs" = 0 ] || fail "a pull request from $BRANCH is already open"
+          prompt=$(jq -r --arg n "$ISSUE" --arg owner "$OWNER" --arg repo "$REPO" --arg branch "$BRANCH" '
+            "You are an AFK agent working alone on issue #\($n) of \($repo). Nobody can answer questions during this run.\n\n"
+            + "Implement the issue below on the current branch, \($branch):\n"
+            + "1. Follow CLAUDE.md. For a bug, write the failing test first, then the fix.\n"
+            + "2. Run `make lint` and `uv run pytest` until both pass.\n"
+            + "3. Commit your work.\n"
+            + "4. Run `git push -u origin \($branch)`, then a command that starts with `gh pr create --draft`, with the issue title as the title and a body that starts with `Closes #\($n)`, then says what changed, how you tested it and any open question.\n\n"
+            + "Never push to another branch, merge, comment on issues or close anything. If the issue cannot be done as written, open no pull request and say why in your final message.\n\n"
+            + "## Issue #\($n): \(.title)\n\n\(.body)\n\n"
+            + "## Comments by \($owner)\n\n"
+            + ([.comments[] | select(.author.login == $owner) | "### \(.createdAt)\n\n\(.body)"] | join("\n\n") | if . == "" then "None." else . end)
+          ' <<<"$data")
+          delimiter="EOF_$(openssl rand -hex 16)"
+          { echo "prompt<<$delimiter"; echo "$prompt"; echo "$delimiter"; } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          # The Claude step sets up its own GitHub App credentials for the push.
+          persist-credentials: false
+
+      - name: Create the issue branch
+        run: git switch -c "$BRANCH"
+
+      - name: Install the latest version of uv
+        uses: astral-sh/setup-uv@v10.4.1
+        with:
+          enable-cache: true
+          cache-dependency-glob: "pyproject.toml"
+
+      - name: Install dependencies
+        run: uv sync --all-extras
+
+      - name: Run Claude
+        uses: anthropics/claude-code-action@v1
+        env:
+          CLAUDE_BRANCH: ${{ env.BRANCH }}
+          # Keeps CLAUDE_CODE_OAUTH_TOKEN out of the commands Claude runs.
+          CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1"
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # The Claude app token defaults to issues: write; the agent needs no issue access.
+          additional_permissions: |
+            issues: read
+          prompt: ${{ steps.issue.outputs.prompt }}
+          # Default mode denies every tool call the allow list doesn't name; the action's
+          # default auto mode would let a safety review pass other calls.
+          claude_args: >-
+            --permission-mode default
+            --max-turns 80
+            --allowedTools "Edit,Write,Read,Glob,Grep,Bash(make lint),Bash(make test),Bash(uv run pytest:*),Bash(uv run mypy:*),Bash(uv run pre-commit:*),Bash(uvx ty check:*),Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git add:*),Bash(git commit:*),Bash(git push -u origin ${{ env.BRANCH }}),Bash(gh pr create --draft:*)"
+
+      - name: Fail when no draft PR was opened
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          open_prs=$(gh pr list -R "$REPO" --head "$BRANCH" --state open --json number --jq length)
+          [ "$open_prs" != 0 ] || { echo "::error::No pull request from $BRANCH; read the Run Claude step"; exit 1; }
