@@ -654,3 +654,27 @@ class TestErrorResponseIds:
             HTTPStatus.INTERNAL_SERVER_ERROR,
             {"jsonrpc": "2.0", "error": {"code": INTERNAL_ERROR, "message": "Error handling POST request: reset"}},
         )
+
+    async def test_request_ended_without_a_response_carries_the_request_id(
+        self, transport_json_mode: StreamableHTTPServerTransport
+    ) -> None:
+        request = create_mock_request(
+            method="POST", headers=POST_HEADERS, body_text='{"jsonrpc": "2.0", "id": 7, "method": "tools/list"}'
+        )
+        async with transport_json_mode.connect():
+            handling = asyncio.create_task(transport_json_mode.handle_request(request))
+            async with asyncio.timeout(2):
+                while "7" not in transport_json_mode._request_streams:
+                    await asyncio.sleep(0.01)
+            # Ending the session closes the request's stream before any response arrives
+            await transport_json_mode.terminate()
+            response = await asyncio.wait_for(handling, 2)
+
+        assert (response.status, error_body(response)) == (
+            HTTPStatus.INTERNAL_SERVER_ERROR,
+            {
+                "jsonrpc": "2.0",
+                "id": 7,
+                "error": {"code": INVALID_REQUEST, "message": "Error processing request: No response received"},
+            },
+        )
