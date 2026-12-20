@@ -49,7 +49,8 @@ class Admitted:
 class Refused:
     """A request the server refuses: the transport answers it with ``status`` and ``error``.
 
-    ``request_id`` is the JSON-RPC id of the refused message, or None when admission could not read one.
+    ``request_id`` is the id of the refused JSON-RPC request, or None when the message is a notification
+    or a response, or admission could not read it: the error then has no id.
     """
 
     status: HTTPStatus
@@ -95,7 +96,9 @@ async def _admit_post(request: web.Request, supported_versions: list[str]) -> Ad
             return _refused(HTTPStatus.BAD_REQUEST, f"Parse error: {e!s}", PARSE_ERROR)
         return _refused(HTTPStatus.BAD_REQUEST, f"Validation error: {e!s}", INVALID_PARAMS)
 
-    served_version = _served_version(request, supported_versions, getattr(message.root, "id", None))
+    # A refused notification or response answers no request of the client: its error has no id
+    request_id = message.root.id if isinstance(message.root, JSONRPCRequest) else None
+    served_version = _served_version(request, supported_versions, request_id)
     if isinstance(served_version, Refused):
         return served_version
     if isinstance(message.root, JSONRPCRequest):

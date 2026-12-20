@@ -100,7 +100,7 @@ class StreamableHTTPServerTransport:
         status_code: HTTPStatus,
         error_code: int = INVALID_REQUEST,
         headers: dict[str, str] | None = None,
-        request_id: RequestId = "server-error",
+        request_id: RequestId | None = None,
         data: Any = None,
     ) -> web.Response:
         response_headers = {"Content-Type": CONTENT_TYPE_JSON}
@@ -110,11 +110,8 @@ class StreamableHTTPServerTransport:
         if self.mcp_session_id and error_code != UNSUPPORTED_PROTOCOL_VERSION:
             response_headers[MCP_SESSION_ID_HEADER] = self.mcp_session_id
 
-        error_response = JSONRPCError(
-            jsonrpc="2.0",
-            id=request_id,
-            error=ErrorData(code=error_code, message=error_message, data=data),
-        )
+        error = ErrorData(code=error_code, message=error_message, data=data)
+        error_response = JSONRPCError(error=error) if request_id is None else JSONRPCError(id=request_id, error=error)
         return web.Response(
             body=error_response.model_dump_json(by_alias=True, exclude_none=True),
             status=status_code,
@@ -126,7 +123,7 @@ class StreamableHTTPServerTransport:
             refused.error.message,
             refused.status,
             refused.error.code,
-            request_id="server-error" if refused.request_id is None else refused.request_id,
+            request_id=refused.request_id,
             data=refused.error.data,
         )
 
@@ -188,6 +185,8 @@ class StreamableHTTPServerTransport:
         writer = self._read_stream_writer
         if writer is None:
             raise ValueError("No read stream writer available. Ensure connect() is called first.")
+        # The id of the JSON-RPC request this POST carries, once admission has read it: every later error carries it
+        rpc_request_id: RequestId | None = None
         try:
             # Inside the try: reading the body can raise, and that gets the 500 below
             decision = await admit(request, self._supported_versions)
@@ -196,10 +195,14 @@ class StreamableHTTPServerTransport:
             message = decision.message
             if message is None:
                 raise AssertionError("Admission admitted a POST without its message")
+            if isinstance(message.root, JSONRPCRequest):
+                rpc_request_id = message.root.id
 
             # The session check is not admission: it runs after it, as it depends on whether this is initialize
             is_initialization_request = isinstance(message.root, JSONRPCRequest) and message.root.method == "initialize"
-            error_response = await self._validate_session(request, is_initialization_request=is_initialization_request)
+            error_response = await self._validate_session(
+                request, is_initialization_request=is_initialization_request, request_id=rpc_request_id
+            )
             if error_response is not None:
                 return error_response
 
@@ -235,6 +238,7 @@ class StreamableHTTPServerTransport:
                         return self._create_error_response(
                             "Error processing request: No response received",
                             HTTPStatus.INTERNAL_SERVER_ERROR,
+                            request_id=rpc_request_id,
                         )
                 except Exception as e:
                     logger.exception("Error processing JSON response: %s", e)
@@ -242,6 +246,7 @@ class StreamableHTTPServerTransport:
                         f"Error processing request: {e!s}",
                         HTTPStatus.INTERNAL_SERVER_ERROR,
                         INTERNAL_ERROR,
+                        request_id=rpc_request_id,
                     )
                 finally:
                     await self._clean_up_memory_streams(request_id)
@@ -304,6 +309,7 @@ class StreamableHTTPServerTransport:
                 f"Error handling POST request: {err}",
                 HTTPStatus.INTERNAL_SERVER_ERROR,
                 INTERNAL_ERROR,
+                request_id=rpc_request_id,
             )
 
     async def _handle_get_request(self, request: web.Request) -> web.StreamResponse:  # noqa: C901
@@ -423,8 +429,13 @@ class StreamableHTTPServerTransport:
         return self._create_error_response("Method Not Allowed", HTTPStatus.METHOD_NOT_ALLOWED, headers=headers)
 
     async def _validate_session(
-        self, request: web.Request, *, is_initialization_request: bool = False
+        self,
+        request: web.Request,
+        *,
+        is_initialization_request: bool = False,
+        request_id: RequestId | None = None,
     ) -> web.Response | None:
+        """Check the session ID; ``request_id`` is the id of the JSON-RPC request a refusal answers, if any."""
         if not self.mcp_session_id:
             return None
 
@@ -432,12 +443,18 @@ class StreamableHTTPServerTransport:
         if is_initialization_request:
             # initialize opens a session: only another session's ID is wrong
             if request_session_id and request_session_id != self.mcp_session_id:
-                return self._create_error_response("Not Found: Invalid or expired session ID", HTTPStatus.NOT_FOUND)
+                return self._create_error_response(
+                    "Not Found: Invalid or expired session ID", HTTPStatus.NOT_FOUND, request_id=request_id
+                )
             return None
         if not request_session_id:
-            return self._create_error_response("Bad Request: Missing session ID", HTTPStatus.BAD_REQUEST)
+            return self._create_error_response(
+                "Bad Request: Missing session ID", HTTPStatus.BAD_REQUEST, request_id=request_id
+            )
         if request_session_id != self.mcp_session_id:
-            return self._create_error_response("Not Found: Invalid or expired session ID", HTTPStatus.NOT_FOUND)
+            return self._create_error_response(
+                "Not Found: Invalid or expired session ID", HTTPStatus.NOT_FOUND, request_id=request_id
+            )
         return None
 
     async def _replay_events(self, last_event_id: str, request: web.Request) -> web.StreamResponse:  # noqa: C901

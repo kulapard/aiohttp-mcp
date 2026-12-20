@@ -43,6 +43,9 @@ CLIENT_CAPABILITIES_KEY = "io.modelcontextprotocol/clientCapabilities"
 HEADER_MISMATCH_MESSAGE = "Bad Request: MCP-Protocol-Version header does not match the params._meta protocol version"
 TOOLS_LIST = {"jsonrpc": "2.0", "id": 7, "method": "tools/list"}
 INITIALIZED = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+# A client's answer to a server request: a response, or an error that could not read that request's id
+CLIENT_RESPONSE = {"jsonrpc": "2.0", "id": 3, "result": {}}
+CLIENT_ERROR_WITHOUT_ID = {"jsonrpc": "2.0", "error": {"code": PARSE_ERROR, "message": "Parse error"}}
 INITIALIZE = {
     "jsonrpc": "2.0",
     "id": 1,
@@ -197,6 +200,21 @@ class StartsWith:
             id="post-notification-unsupported-version-has-no-id",
         ),
         pytest.param(
+            Case(headers=rpc_headers("2099-01-01"), body=CLIENT_RESPONSE),
+            unsupported_version(),
+            id="post-response-unsupported-version-has-no-id",
+        ),
+        pytest.param(
+            Case(body=CLIENT_ERROR_WITHOUT_ID),
+            admitted("2025-11-25", CLIENT_ERROR_WITHOUT_ID),
+            id="post-error-response-without-id",
+        ),
+        pytest.param(
+            Case(body={**CLIENT_ERROR_WITHOUT_ID, "id": None}),
+            refused(HTTPStatus.BAD_REQUEST, INVALID_PARAMS, StartsWith("Validation error: ")),
+            id="post-error-response-with-null-id",
+        ),
+        pytest.param(
             Case(headers=rpc_headers(MODERN), body=with_params(TOOLS_LIST, request_meta(MODERN))),
             admitted(MODERN, with_params(TOOLS_LIST, request_meta(MODERN))),
             id="post-modern-request-with-meta",
@@ -307,7 +325,7 @@ async def test_refusal_before_parse_is_a_json_rpc_error() -> None:
     assert (response.status, response.content_type, body) == (
         HTTPStatus.NOT_ACCEPTABLE,
         "application/json",
-        {"jsonrpc": "2.0", "id": "server-error", "error": {"code": INVALID_REQUEST, "message": NOT_ACCEPTABLE_POST}},
+        {"jsonrpc": "2.0", "error": {"code": INVALID_REQUEST, "message": NOT_ACCEPTABLE_POST}},
     )
 
 

@@ -6,7 +6,7 @@ replacing imports from the `mcp` package.
 
 from typing import Annotated, Any, Literal, NotRequired, TypedDict
 
-from pydantic import AnyUrl, BaseModel, ConfigDict, Field, RootModel
+from pydantic import AnyUrl, BaseModel, ConfigDict, Field, RootModel, field_validator
 
 from .typedefs import RequestId
 
@@ -90,8 +90,17 @@ class JSONRPCError(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     jsonrpc: Literal["2.0"] = "2.0"
-    id: str | int
+    # Unset when the error answers no request, or its id could not be read; left out of the JSON then
+    id: str | int | None = None
     error: ErrorData
+
+    @field_validator("id", mode="before")
+    @classmethod
+    def _id_is_not_null(cls, value: Any) -> Any:
+        # The MCP schema has id?: string | number: an error may leave the id out, but not send null
+        if value is None:
+            raise ValueError("id must be a string or a number when present")
+        return value
 
 
 class JSONRPCMessage(RootModel[JSONRPCRequest | JSONRPCNotification | JSONRPCResponse | JSONRPCError]):
