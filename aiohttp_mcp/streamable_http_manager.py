@@ -49,7 +49,7 @@ class StreamableHTTPSessionManager:
         self.json_response = json_response
         self.stateless = stateless
         self.session_idle_timeout = session_idle_timeout
-        # Modern versions have no sessions, so stateful mode serves legacy ones only (ADR 0001)
+        # Modern versions have no sessions, so stateful mode serves legacy ones only (ADR 0003, Considered Options)
         self._supported_versions = SUPPORTED_PROTOCOL_VERSIONS if stateless else HANDSHAKE_PROTOCOL_VERSIONS
 
         self._server_instances: dict[str, StreamableHTTPServerTransport] = {}
