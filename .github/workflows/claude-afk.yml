@@ -56,9 +56,10 @@ jobs:
             "You are an AFK agent working alone on issue #\($n) of \($repo). Nobody can answer questions during this run.\n\n"
             + "Implement the issue below on the current branch, \($branch):\n"
             + "1. Follow CLAUDE.md. For a bug, write the failing test first, then the fix.\n"
-            + "2. Run `make lint` and `uv run pytest` until both pass.\n"
+            + "2. `make lint` does not work here. Instead run `uv run ruff check --fix .`, `uv run ruff format .`, `uv run mypy .`, `uv run ty check` and `uv run pytest` until all pass; CI runs the other pre-commit hooks.\n"
             + "3. Commit your work.\n"
-            + "4. Run `git push -u origin \($branch)`, then a command that starts with `gh pr create --draft`, with the issue title as the title and a body that starts with `Closes #\($n)`, then says what changed, how you tested it and any open question.\n\n"
+            + "4. Run `git push origin \($branch)`.\n"
+            + "5. Write the PR body with the Write tool to /tmp/pr-body.md: start with `Closes #\($n)`, then say what changed, how you tested it and any open question. Then run `gh pr create --draft --head \($branch) --title <the issue title> --body-file /tmp/pr-body.md`.\n\n"
             + "Never push to another branch, merge, comment on issues or close anything. If the issue cannot be done as written, open no pull request and say why in your final message.\n\n"
             + "## Issue #\($n): \(.title)\n\n\(.body)\n\n"
             + "## Comments by \($owner)\n\n"
@@ -83,6 +84,16 @@ jobs:
 
       - name: Install dependencies
         run: uv sync --all-extras
+
+      # `make lint` runs `uv run pre-commit`, but pre-commit is no dev dependency, and
+      # Claude's sandbox reaches no network host and writes only to the checkout and a
+      # temporary folder, so it can't fetch hooks into ~/.cache. Put ruff (at the pre-commit hook's version) and ty in the project
+      # environment instead; `uv run` keeps them, since it doesn't sync exactly.
+      - name: Install the checks Claude runs
+        run: |
+          ruff_version=$(sed -n '/ruff-pre-commit/{n;s/^ *rev: v//p;}' .pre-commit-config.yaml)
+          [ -n "$ruff_version" ] || { echo "::error::no ruff-pre-commit rev in .pre-commit-config.yaml"; exit 1; }
+          uv pip install "ruff==$ruff_version" ty
 
       # On Linux, CLAUDE_CODE_SUBPROCESS_ENV_SCRUB runs Claude's Bash commands in a
       # bubblewrap PID namespace, which needs bubblewrap and socat; without them every
@@ -118,7 +129,7 @@ jobs:
             --model claude-sonnet-5-5
             --permission-mode default
             --max-turns 80
-            --allowedTools "Edit,Write,Read,Glob,Grep,Bash(make lint),Bash(make test),Bash(uv run pytest:*),Bash(uv run mypy:*),Bash(uv run pre-commit:*),Bash(uvx ty check:*),Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git add:*),Bash(git commit:*),Bash(git push -u origin ${{ env.BRANCH }}),Bash(gh pr create --draft:*)"
+            --allowedTools "Edit,Write,Read,Glob,Grep,Bash(uv run pytest:*),Bash(uv run mypy:*),Bash(uv run ruff check:*),Bash(uv run ruff format:*),Bash(uv run ty check:*),Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git add:*),Bash(git commit:*),Bash(git push origin ${{ env.BRANCH }}),Bash(gh pr create --draft --head ${{ env.BRANCH }}:*)"
 
       # The action hides Claude's messages, but the prompt asks Claude to explain in its
       # final message why it opened no PR. Show only that message and the tool calls the
