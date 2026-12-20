@@ -20,6 +20,7 @@ Test Coverage:
 - Protocol version negotiation
 - JSON vs SSE response mode behavior
 - Session management (stateful vs stateless modes)
+- The JSON-RPC id of each error the transport builds (issue #155)
 
 Testing Approach:
 - Uses unittest.mock to create mock aiohttp Request objects
@@ -88,6 +89,20 @@ def create_mock_request(
     request.remote = "127.0.0.1"
     request.content_type = headers.get("content-type", "") if headers else ""
     return request
+
+
+MISSING_SESSION_ID = "Bad Request: Missing session ID"
+UNKNOWN_SESSION_ID = "Not Found: Invalid or expired session ID"
+POST_HEADERS = {
+    "accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}",
+    "content-type": CONTENT_TYPE_JSON,
+    MCP_PROTOCOL_VERSION_HEADER: "2025-03-26",
+}
+
+
+def error_body(response: web.StreamResponse) -> Any:
+    assert isinstance(response, web.Response) and response.text is not None
+    return json.loads(response.text)
 
 
 @pytest.fixture
@@ -207,11 +222,7 @@ class TestSessionValidation:
         # Admitted, then refused by the session check for its missing session ID
         request = create_mock_request(
             method="POST",
-            headers={
-                "accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}",
-                "content-type": CONTENT_TYPE_JSON,
-                MCP_PROTOCOL_VERSION_HEADER: "2025-03-26",
-            },
+            headers=POST_HEADERS,
             body_text='{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}',
         )
         async with transport_stateful.connect():
@@ -561,52 +572,56 @@ class TestJsonResponseHelpers:
         assert response.body is None
 
 
-POST_HEADERS = {
-    "accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}",
-    "content-type": CONTENT_TYPE_JSON,
-    MCP_PROTOCOL_VERSION_HEADER: "2025-03-26",
-}
-
-
-def error_body(response: web.StreamResponse) -> Any:
-    assert isinstance(response, web.Response) and response.text is not None
-    return json.loads(response.text)
-
-
 class TestErrorResponseIds:
     """An error carries the id of the request it answers, and no id when it answers none (issue #155)."""
 
-    async def test_session_check_error_carries_the_request_id(
-        self, transport_stateful: StreamableHTTPServerTransport
+    @pytest.mark.parametrize(
+        ("body_text", "session_id", "status", "expected"),
+        [
+            pytest.param(
+                '{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}',
+                None,
+                HTTPStatus.BAD_REQUEST,
+                {"jsonrpc": "2.0", "id": 1, "error": {"code": INVALID_REQUEST, "message": MISSING_SESSION_ID}},
+                id="request-without-session-id",
+            ),
+            pytest.param(
+                '{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}',
+                "another-session",
+                HTTPStatus.NOT_FOUND,
+                {"jsonrpc": "2.0", "id": 1, "error": {"code": INVALID_REQUEST, "message": UNKNOWN_SESSION_ID}},
+                id="request-with-another-sessions-id",
+            ),
+            pytest.param(
+                '{"jsonrpc": "2.0", "id": 1, "method": "initialize"}',
+                "another-session",
+                HTTPStatus.NOT_FOUND,
+                {"jsonrpc": "2.0", "id": 1, "error": {"code": INVALID_REQUEST, "message": UNKNOWN_SESSION_ID}},
+                id="initialize-with-another-sessions-id",
+            ),
+            pytest.param(
+                '{"jsonrpc": "2.0", "method": "notifications/initialized"}',
+                None,
+                HTTPStatus.BAD_REQUEST,
+                {"jsonrpc": "2.0", "error": {"code": INVALID_REQUEST, "message": MISSING_SESSION_ID}},
+                id="notification-without-session-id",
+            ),
+        ],
+    )
+    async def test_session_check_error_carries_the_id_of_a_request(
+        self,
+        transport_stateful: StreamableHTTPServerTransport,
+        body_text: str,
+        session_id: str | None,
+        status: HTTPStatus,
+        expected: dict[str, Any],
     ) -> None:
-        request = create_mock_request(
-            method="POST", headers=POST_HEADERS, body_text='{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}'
-        )
+        headers = POST_HEADERS if session_id is None else {**POST_HEADERS, MCP_SESSION_ID_HEADER: session_id}
+        request = create_mock_request(method="POST", headers=headers, body_text=body_text)
         async with transport_stateful.connect():
             response = await transport_stateful.handle_request(request)
 
-        assert (response.status, error_body(response)) == (
-            HTTPStatus.BAD_REQUEST,
-            {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "error": {"code": INVALID_REQUEST, "message": "Bad Request: Missing session ID"},
-            },
-        )
-
-    async def test_session_check_error_for_a_notification_has_no_id(
-        self, transport_stateful: StreamableHTTPServerTransport
-    ) -> None:
-        request = create_mock_request(
-            method="POST", headers=POST_HEADERS, body_text='{"jsonrpc": "2.0", "method": "notifications/initialized"}'
-        )
-        async with transport_stateful.connect():
-            response = await transport_stateful.handle_request(request)
-
-        assert (response.status, error_body(response)) == (
-            HTTPStatus.BAD_REQUEST,
-            {"jsonrpc": "2.0", "error": {"code": INVALID_REQUEST, "message": "Bad Request: Missing session ID"}},
-        )
+        assert (response.status, error_body(response)) == (status, expected)
 
     async def test_failure_after_parse_carries_the_request_id(
         self, transport_json_mode: StreamableHTTPServerTransport

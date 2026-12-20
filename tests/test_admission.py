@@ -210,6 +210,11 @@ class StartsWith:
             id="post-error-response-without-id",
         ),
         pytest.param(
+            Case(body={**CLIENT_ERROR_WITHOUT_ID, "id": None}),
+            refused(HTTPStatus.BAD_REQUEST, INVALID_PARAMS, StartsWith("Validation error: ")),
+            id="post-error-response-with-null-id",
+        ),
+        pytest.param(
             Case(headers=rpc_headers(MODERN), body=with_params(TOOLS_LIST, request_meta(MODERN))),
             admitted(MODERN, with_params(TOOLS_LIST, request_meta(MODERN))),
             id="post-modern-request-with-meta",

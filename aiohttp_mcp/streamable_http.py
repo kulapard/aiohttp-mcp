@@ -110,11 +110,8 @@ class StreamableHTTPServerTransport:
         if self.mcp_session_id and error_code != UNSUPPORTED_PROTOCOL_VERSION:
             response_headers[MCP_SESSION_ID_HEADER] = self.mcp_session_id
 
-        error_response = JSONRPCError(
-            jsonrpc="2.0",
-            id=request_id,
-            error=ErrorData(code=error_code, message=error_message, data=data),
-        )
+        error = ErrorData(code=error_code, message=error_message, data=data)
+        error_response = JSONRPCError(error=error) if request_id is None else JSONRPCError(id=request_id, error=error)
         return web.Response(
             body=error_response.model_dump_json(by_alias=True, exclude_none=True),
             status=status_code,
