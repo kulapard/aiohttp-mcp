@@ -923,7 +923,6 @@ async def test_resume_with_unknown_event_id_is_rejected() -> None:
         HTTPStatus.BAD_REQUEST,
         {
             "jsonrpc": "2.0",
-            "id": "server-error",
             "error": {"code": -32600, "message": "Bad Request: Unknown Last-Event-ID"},
         },
         [],
@@ -931,7 +930,7 @@ async def test_resume_with_unknown_event_id_is_rejected() -> None:
 
 
 def replay_error(message: str) -> dict[str, Any]:
-    return {"jsonrpc": "2.0", "id": "server-error", "error": {"code": -32603, "message": message}}
+    return {"jsonrpc": "2.0", "error": {"code": -32603, "message": message}}
 
 
 async def test_resume_returns_500_when_event_store_fails() -> None:
@@ -1052,7 +1051,6 @@ async def test_resume_with_another_sessions_event_id_is_rejected() -> None:
         HTTPStatus.BAD_REQUEST,
         {
             "jsonrpc": "2.0",
-            "id": "server-error",
             "error": {"code": -32600, "message": "Bad Request: Unknown Last-Event-ID"},
         },
     )

@@ -90,7 +90,8 @@ class JSONRPCError(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     jsonrpc: Literal["2.0"] = "2.0"
-    id: str | int
+    # Left out when the server could not read the request's id, or the error answers no request
+    id: str | int | None = None
     error: ErrorData
 
 

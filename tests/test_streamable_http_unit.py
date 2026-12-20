@@ -40,6 +40,7 @@ Related Test Files:
 """
 
 import asyncio
+import json
 from http import HTTPStatus
 from unittest.mock import AsyncMock, MagicMock
 
@@ -213,6 +214,33 @@ class TestSessionValidation:
         async with transport_stateful.connect():
             response = await asyncio.wait_for(transport_stateful.handle_request(request), 2)
             assert response.status == HTTPStatus.BAD_REQUEST
+
+    @pytest.mark.parametrize(
+        ("body_text", "expected_id"),
+        [
+            ('{"jsonrpc": "2.0", "id": 7, "method": "tools/list"}', 7),
+            ('{"jsonrpc": "2.0", "method": "notifications/initialized"}', None),
+        ],
+    )
+    async def test_missing_session_error_carries_the_request_id(
+        self, transport_stateful: StreamableHTTPServerTransport, body_text: str, expected_id: int | None
+    ) -> None:
+        """The error carries the id the transport read, and has none when no request was answered."""
+        request = create_mock_request(
+            method="POST",
+            headers={
+                "accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}",
+                "content-type": CONTENT_TYPE_JSON,
+                MCP_PROTOCOL_VERSION_HEADER: "2025-03-26",
+            },
+            body_text=body_text,
+        )
+        async with transport_stateful.connect():
+            response = await asyncio.wait_for(transport_stateful.handle_request(request), 2)
+        assert isinstance(response, web.Response)
+        assert response.status == HTTPStatus.BAD_REQUEST
+        assert json.loads(response.text or "").get("id") == expected_id
+        assert ("id" in json.loads(response.text or "")) == (expected_id is not None)
 
 
 class TestConnectLifecycle:

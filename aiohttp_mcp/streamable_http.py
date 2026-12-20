@@ -100,7 +100,7 @@ class StreamableHTTPServerTransport:
         status_code: HTTPStatus,
         error_code: int = INVALID_REQUEST,
         headers: dict[str, str] | None = None,
-        request_id: RequestId = "server-error",
+        request_id: RequestId | None = None,
         data: Any = None,
     ) -> web.Response:
         response_headers = {"Content-Type": CONTENT_TYPE_JSON}
@@ -126,7 +126,7 @@ class StreamableHTTPServerTransport:
             refused.error.message,
             refused.status,
             refused.error.code,
-            request_id="server-error" if refused.request_id is None else refused.request_id,
+            request_id=refused.request_id,
             data=refused.error.data,
         )
 
@@ -199,7 +199,10 @@ class StreamableHTTPServerTransport:
 
             # The session check is not admission: it runs after it, as it depends on whether this is initialize
             is_initialization_request = isinstance(message.root, JSONRPCRequest) and message.root.method == "initialize"
-            error_response = await self._validate_session(request, is_initialization_request=is_initialization_request)
+            read_id = message.root.id if isinstance(message.root, JSONRPCRequest) else None
+            error_response = await self._validate_session(
+                request, is_initialization_request=is_initialization_request, request_id=read_id
+            )
             if error_response is not None:
                 return error_response
 
@@ -423,7 +426,7 @@ class StreamableHTTPServerTransport:
         return self._create_error_response("Method Not Allowed", HTTPStatus.METHOD_NOT_ALLOWED, headers=headers)
 
     async def _validate_session(
-        self, request: web.Request, *, is_initialization_request: bool = False
+        self, request: web.Request, *, is_initialization_request: bool = False, request_id: RequestId | None = None
     ) -> web.Response | None:
         if not self.mcp_session_id:
             return None
@@ -432,12 +435,18 @@ class StreamableHTTPServerTransport:
         if is_initialization_request:
             # initialize opens a session: only another session's ID is wrong
             if request_session_id and request_session_id != self.mcp_session_id:
-                return self._create_error_response("Not Found: Invalid or expired session ID", HTTPStatus.NOT_FOUND)
+                return self._create_error_response(
+                    "Not Found: Invalid or expired session ID", HTTPStatus.NOT_FOUND, request_id=request_id
+                )
             return None
         if not request_session_id:
-            return self._create_error_response("Bad Request: Missing session ID", HTTPStatus.BAD_REQUEST)
+            return self._create_error_response(
+                "Bad Request: Missing session ID", HTTPStatus.BAD_REQUEST, request_id=request_id
+            )
         if request_session_id != self.mcp_session_id:
-            return self._create_error_response("Not Found: Invalid or expired session ID", HTTPStatus.NOT_FOUND)
+            return self._create_error_response(
+                "Not Found: Invalid or expired session ID", HTTPStatus.NOT_FOUND, request_id=request_id
+            )
         return None
 
     async def _replay_events(self, last_event_id: str, request: web.Request) -> web.StreamResponse:  # noqa: C901

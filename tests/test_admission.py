@@ -307,7 +307,7 @@ async def test_refusal_before_parse_is_a_json_rpc_error() -> None:
     assert (response.status, response.content_type, body) == (
         HTTPStatus.NOT_ACCEPTABLE,
         "application/json",
-        {"jsonrpc": "2.0", "id": "server-error", "error": {"code": INVALID_REQUEST, "message": NOT_ACCEPTABLE_POST}},
+        {"jsonrpc": "2.0", "error": {"code": INVALID_REQUEST, "message": NOT_ACCEPTABLE_POST}},
     )
 
 
