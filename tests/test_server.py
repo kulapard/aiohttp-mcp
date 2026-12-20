@@ -676,3 +676,24 @@ class TestContextNotifications:
 
         warnings = [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING]
         assert (finished, warnings) == (["notifying_tool"], [])
+
+
+class TestListCursor:
+    """Pagination, Error Handling (2025-11-25 and 2026-07-28): "Invalid cursors SHOULD result in an error with
+    code -32602 (Invalid params)." Lists are not paginated, so the server has issued no cursor it could accept."""
+
+    @pytest.mark.parametrize("version", ["2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"])
+    @pytest.mark.parametrize("method", ["tools/list", "prompts/list", "resources/list", "resources/templates/list"])
+    @pytest.mark.parametrize("cursor", ["abc", ""], ids=["string", "empty string"])
+    async def test_cursor_is_invalid_params(self, server: MCPServer, version: str, method: str, cursor: str) -> None:
+        result = await _run_request(
+            server,
+            JSONRPCRequest(id=1, method=method, params={"cursor": cursor}),
+            ServerMessageMetadata(served_version=version),
+        )
+        assert result == {"_error": {"code": INVALID_PARAMS, "message": "Invalid params: invalid cursor", "data": None}}
+
+    @pytest.mark.parametrize("method", ["tools/list", "prompts/list", "resources/list", "resources/templates/list"])
+    async def test_list_without_cursor_still_works(self, server: MCPServer, method: str) -> None:
+        result = await _run_request(server, JSONRPCRequest(id=1, method=method, params={}))
+        assert "_error" not in result

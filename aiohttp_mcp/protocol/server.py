@@ -42,6 +42,8 @@ from .versions import dump_for_version
 
 logger = logging.getLogger(__name__)
 
+_LIST_METHODS = frozenset({"tools/list", "prompts/list", "resources/list", "resources/templates/list"})
+
 
 class MCPServer:
     """Native MCP protocol server with JSON-RPC dispatch.
@@ -321,6 +323,10 @@ class MCPServer:
         # server/discover exists only in 2026-07-28: a 2025-xx request gets method not found
         if method == "server/discover" and version in MODERN_PROTOCOL_VERSIONS:
             return self._handle_discover()
+
+        # Lists are not paginated (#194), so the server has issued no cursor it could accept
+        if method in _LIST_METHODS and "cursor" in params:
+            raise _InvalidParamsError("Invalid params: invalid cursor")
 
         if method == "tools/list":
             tools = await self.registry.list_tools(version)
