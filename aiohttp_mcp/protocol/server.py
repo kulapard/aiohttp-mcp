@@ -36,7 +36,7 @@ from .models import (
     ServerCapabilities,
     ToolsCapability,
 )
-from .registry import Registry, ResourceNotFoundError, ToolError
+from .registry import PromptArgumentError, PromptNotFoundError, Registry, ResourceNotFoundError, ToolError
 from .streams import ClosedStreamError, StreamReader, StreamWriter
 from .versions import dump_for_version
 
@@ -350,13 +350,23 @@ class MCPServer:
             return {"prompts": [dump_for_version(p, version) for p in prompts]}
 
         elif method == "prompts/get":
-            name = params.get("name", "")
-            arguments = params.get("arguments")
-            result = await self.registry.get_prompt(name, arguments)
-            return dump_for_version(result, version)
+            return await self._get_prompt(params, version)
 
         else:
             raise _MethodNotFoundError(f"Method not found: {method}")
+
+    async def _get_prompt(self, params: dict[str, Any], version: str) -> dict[str, Any]:
+        name = params.get("name")
+        if not isinstance(name, str):
+            raise _InvalidParamsError("Invalid params: name must be a string")
+        try:
+            result = await self.registry.get_prompt(name, params.get("arguments"))
+        except (PromptNotFoundError, PromptArgumentError) as e:
+            # A prompt function that fails on another prompt is a server error
+            if e.name != name:
+                raise
+            raise _InvalidParamsError(str(e)) from e
+        return dump_for_version(result, version)
 
     async def _read_resource(self, params: dict[str, Any], version: str) -> dict[str, Any]:
         uri = params.get("uri")

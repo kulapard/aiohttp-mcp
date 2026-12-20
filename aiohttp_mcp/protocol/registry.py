@@ -61,6 +61,22 @@ class ResourceNotFoundError(ValueError):
         self.uri = uri
 
 
+class PromptNotFoundError(ValueError):
+    """Raised when no registered prompt has the requested name."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(f"Unknown prompt: {name}")
+        self.name = name
+
+
+class PromptArgumentError(ValueError):
+    """Raised when the arguments do not match the prompt's parameters."""
+
+    def __init__(self, name: str, message: str) -> None:
+        super().__init__(message)
+        self.name = name
+
+
 # ---------------------------------------------------------------------------
 # Internal definitions
 # ---------------------------------------------------------------------------
@@ -107,6 +123,31 @@ class PromptDef:
     is_async: bool
     context_kwarg: str | None
     icons: list[Icon] | None = None
+
+    def parameters(self) -> list[inspect.Parameter]:
+        """The parameters a client passes by name: not positional-only ones, ``*args``, ``**kwargs`` or the context."""
+        return [
+            p
+            for p in inspect.signature(self.fn).parameters.values()
+            if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY) and p.name != self.context_kwarg
+        ]
+
+    def check_arguments(self, arguments: Mapping[str, Any]) -> None:
+        """Raise ``PromptArgumentError`` for a missing required argument, or an unknown one without ``**kwargs``."""
+        params = self.parameters()
+        missing = [p.name for p in params if p.default is p.empty and p.name not in arguments]
+        if missing:
+            raise PromptArgumentError(
+                self.name, f"Missing required argument for prompt '{self.name}': {', '.join(missing)}"
+            )
+        if any(p.kind is p.VAR_KEYWORD for p in inspect.signature(self.fn).parameters.values()):
+            return
+        known = {p.name for p in params}
+        unexpected = [key for key in arguments if key not in known]
+        if unexpected:
+            raise PromptArgumentError(
+                self.name, f"Unexpected argument for prompt '{self.name}': {', '.join(unexpected)}"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -422,18 +463,7 @@ class Registry:
     async def list_prompts(self) -> list[Prompt]:
         prompts: list[Prompt] = []
         for pd in self._prompts.values():
-            # Extract arguments from function signature
-            sig = inspect.signature(pd.fn)
-            args: list[PromptArgument] = []
-            for param in sig.parameters.values():
-                if pd.context_kwarg and param.name == pd.context_kwarg:
-                    continue
-                args.append(
-                    PromptArgument(
-                        name=param.name,
-                        required=param.default is inspect.Parameter.empty,
-                    )
-                )
+            args = [PromptArgument(name=p.name, required=p.default is p.empty) for p in pd.parameters()]
 
             prompts.append(
                 Prompt(
@@ -449,9 +479,10 @@ class Registry:
     async def get_prompt(self, name: str, arguments: dict[str, Any] | None = None) -> GetPromptResult:
         pd = self._prompts.get(name)
         if pd is None:
-            raise ValueError(f"Unknown prompt: {name}")
+            raise PromptNotFoundError(name)
 
         kwargs = dict(arguments or {})
+        pd.check_arguments(kwargs)
         if pd.context_kwarg:
             try:
                 kwargs[pd.context_kwarg] = get_current_context()
