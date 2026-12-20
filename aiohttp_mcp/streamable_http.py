@@ -6,7 +6,6 @@ native asyncio instead of anyio.
 
 import asyncio
 import logging
-import re
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -17,12 +16,12 @@ from typing import Any
 from aiohttp import web
 from aiohttp_sse import sse_response
 
-from .admission import CONTENT_TYPE_JSON, CONTENT_TYPE_SSE, Refused, admit
-from .protocol.messages import EventMessage, EventStore, ServerMessageMetadata, SessionMessage
+from .admission import CONTENT_TYPE_JSON, Refused, admit
+from .protocol.messages import ServerMessageMetadata, SessionMessage
 from .protocol.models import (
     INTERNAL_ERROR,
     INVALID_REQUEST,
-    UNSUPPORTED_PROTOCOL_VERSION,
+    SUPPORTED_PROTOCOL_VERSIONS,
     ErrorData,
     JSONRPCError,
     JSONRPCMessage,
@@ -35,17 +34,6 @@ from .protocol.typedefs import RequestId
 logger = logging.getLogger(__name__)
 
 
-# Header names
-MCP_SESSION_ID_HEADER = "mcp-session-id"
-LAST_EVENT_ID_HEADER = "last-event-id"
-
-# Special key for the standalone GET stream
-GET_STREAM_KEY = "_GET_stream"
-
-# Session ID validation pattern (visible ASCII characters ranging from 0x21 to 0x7E)
-SESSION_ID_PATTERN = re.compile(r"^[\x21-\x7E]+$")
-
-
 class EventType(StrEnum):
     ENDPOINT = "endpoint"
     MESSAGE = "message"
@@ -55,14 +43,34 @@ class EventType(StrEnum):
 class Event:
     event_type: EventType
     data: str
-    event_id: str | None = None
+
+
+def error_response(
+    error_message: str,
+    status_code: HTTPStatus,
+    error_code: int = INVALID_REQUEST,
+    headers: dict[str, str] | None = None,
+    request_id: RequestId | None = None,
+    data: Any = None,
+) -> web.Response:
+    """An HTTP error response whose body is a JSON-RPC error; without ``request_id`` the error has no id."""
+    response_headers = {"Content-Type": CONTENT_TYPE_JSON}
+    if headers:
+        response_headers.update(headers)
+    error = ErrorData(code=error_code, message=error_message, data=data)
+    jsonrpc_error = JSONRPCError(error=error) if request_id is None else JSONRPCError(id=request_id, error=error)
+    return web.Response(
+        body=jsonrpc_error.model_dump_json(by_alias=True, exclude_none=True),
+        status=status_code,
+        headers=response_headers,
+    )
 
 
 class StreamableHTTPServerTransport:
-    """HTTP server transport with session management for MCP.
+    """HTTP server transport for one POST request, answered as JSON or as an SSE stream.
 
-    Supports GET/POST/DELETE for full session lifecycle,
-    SSE streaming and JSON response modes.
+    It keeps no state between requests: the session manager builds one per POST and answers
+    other HTTP methods itself (ADR 0003).
     """
 
     _read_stream_writer: StreamWriter[SessionMessage | Exception] | None = None
@@ -70,56 +78,15 @@ class StreamableHTTPServerTransport:
     _write_stream: StreamWriter[SessionMessage] | None = None
     _write_stream_reader: StreamReader[SessionMessage] | None = None
 
-    def __init__(
-        self,
-        mcp_session_id: str | None,
-        supported_versions: list[str],
-        is_json_response_enabled: bool = False,
-        event_store: EventStore | None = None,
-    ) -> None:
-        if mcp_session_id is not None and not SESSION_ID_PATTERN.fullmatch(mcp_session_id):
-            raise ValueError("Session ID must only contain visible ASCII characters (0x21-0x7E)")
-
-        self.mcp_session_id = mcp_session_id
+    def __init__(self, is_json_response_enabled: bool = False) -> None:
         self.is_json_response_enabled = is_json_response_enabled
-        self._event_store = event_store
-        self._supported_versions = supported_versions
         self._request_streams: dict[
             RequestId,
-            tuple[StreamWriter[EventMessage], StreamReader[EventMessage]],
+            tuple[StreamWriter[JSONRPCMessage], StreamReader[JSONRPCMessage]],
         ] = {}
-        self._terminated = False
-
-    @property
-    def is_terminated(self) -> bool:
-        return self._terminated
-
-    def _create_error_response(
-        self,
-        error_message: str,
-        status_code: HTTPStatus,
-        error_code: int = INVALID_REQUEST,
-        headers: dict[str, str] | None = None,
-        request_id: RequestId | None = None,
-        data: Any = None,
-    ) -> web.Response:
-        response_headers = {"Content-Type": CONTENT_TYPE_JSON}
-        if headers:
-            response_headers.update(headers)
-        # A refused protocol version is served no session: a client must not take up the ID
-        if self.mcp_session_id and error_code != UNSUPPORTED_PROTOCOL_VERSION:
-            response_headers[MCP_SESSION_ID_HEADER] = self.mcp_session_id
-
-        error = ErrorData(code=error_code, message=error_message, data=data)
-        error_response = JSONRPCError(error=error) if request_id is None else JSONRPCError(id=request_id, error=error)
-        return web.Response(
-            body=error_response.model_dump_json(by_alias=True, exclude_none=True),
-            status=status_code,
-            headers=response_headers,
-        )
 
     def _refusal_response(self, refused: Refused) -> web.Response:
-        return self._create_error_response(
+        return error_response(
             refused.error.message,
             refused.status,
             refused.error.code,
@@ -136,8 +103,6 @@ class StreamableHTTPServerTransport:
         response_headers = {"Content-Type": CONTENT_TYPE_JSON}
         if headers:
             response_headers.update(headers)
-        if self.mcp_session_id:
-            response_headers[MCP_SESSION_ID_HEADER] = self.mcp_session_id
 
         return web.Response(
             body=response_message.model_dump_json(by_alias=True, exclude_none=True) if response_message else None,
@@ -145,18 +110,8 @@ class StreamableHTTPServerTransport:
             headers=response_headers,
         )
 
-    @property
-    def _event_stream_prefix(self) -> str:
-        return f"{self.mcp_session_id}/" if self.mcp_session_id else ""
-
-    def _get_session_id(self, request: web.Request) -> str | None:
-        return request.headers.get(MCP_SESSION_ID_HEADER)
-
-    def _create_event_data(self, event_message: EventMessage) -> Event:
-        data = event_message.message.model_dump_json(by_alias=True, exclude_none=True)
-        if event_message.event_id:
-            return Event(data=data, event_type=EventType.MESSAGE, event_id=event_message.event_id)
-        return Event(data=data, event_type=EventType.MESSAGE)
+    def _create_event_data(self, message: JSONRPCMessage) -> Event:
+        return Event(data=message.model_dump_json(by_alias=True, exclude_none=True), event_type=EventType.MESSAGE)
 
     async def _clean_up_memory_streams(self, request_id: RequestId) -> None:
         if request_id in self._request_streams:
@@ -169,17 +124,8 @@ class StreamableHTTPServerTransport:
                 self._request_streams.pop(request_id, None)
 
     async def handle_request(self, request: web.Request) -> web.StreamResponse:
-        if self._terminated:
-            return self._create_error_response("Not Found: Session has been terminated", HTTPStatus.NOT_FOUND)
-
-        if request.method == "POST":
-            return await self._handle_post_request(request)
-        elif request.method == "GET":
-            return await self._handle_get_request(request)
-        elif request.method == "DELETE":
-            return await self._handle_delete_request(request)
-        else:
-            return await self._handle_unsupported_request(request)
+        """Handle a POST request; the session manager answers every other HTTP method with 405."""
+        return await self._handle_post_request(request)
 
     async def _handle_post_request(self, request: web.Request) -> web.StreamResponse:  # noqa: C901
         writer = self._read_stream_writer
@@ -189,22 +135,12 @@ class StreamableHTTPServerTransport:
         rpc_request_id: RequestId | None = None
         try:
             # Inside the try: reading the body can raise, and that gets the 500 below
-            decision = await admit(request, self._supported_versions)
+            decision = await admit(request, SUPPORTED_PROTOCOL_VERSIONS)
             if isinstance(decision, Refused):
                 return self._refusal_response(decision)
             message = decision.message
-            if message is None:
-                raise AssertionError("Admission admitted a POST without its message")
             if isinstance(message.root, JSONRPCRequest):
                 rpc_request_id = message.root.id
-
-            # The session check is not admission: it runs after it, as it depends on whether this is initialize
-            is_initialization_request = isinstance(message.root, JSONRPCRequest) and message.root.method == "initialize"
-            error_response = await self._validate_session(
-                request, is_initialization_request=is_initialization_request, request_id=rpc_request_id
-            )
-            if error_response is not None:
-                return error_response
 
             metadata = ServerMessageMetadata(request=request, served_version=decision.served_version)
 
@@ -224,25 +160,25 @@ class StreamableHTTPServerTransport:
                 await writer.send(session_message)
                 try:
                     response_message = None
-                    async for event_message in request_stream_reader:
-                        if isinstance(event_message.message.root, JSONRPCResponse | JSONRPCError):
-                            response_message = event_message.message
+                    async for stream_message in request_stream_reader:
+                        if isinstance(stream_message.root, JSONRPCResponse | JSONRPCError):
+                            response_message = stream_message
                             break
                         else:
-                            logger.debug("received: %s", event_message.message.root.method)
+                            logger.debug("received: %s", stream_message.root.method)
 
                     if response_message:
                         return self._create_json_response(response_message)
                     else:
                         logger.error("No response message received before stream closed")
-                        return self._create_error_response(
+                        return error_response(
                             "Error processing request: No response received",
                             HTTPStatus.INTERNAL_SERVER_ERROR,
                             request_id=rpc_request_id,
                         )
                 except Exception as e:
                     logger.exception("Error processing JSON response: %s", e)
-                    return self._create_error_response(
+                    return error_response(
                         f"Error processing request: {e!s}",
                         HTTPStatus.INTERNAL_SERVER_ERROR,
                         INTERNAL_ERROR,
@@ -255,10 +191,10 @@ class StreamableHTTPServerTransport:
 
                 async def _sse_writer() -> None:
                     try:
-                        async for event_message in request_stream_reader:
-                            event_data = self._create_event_data(event_message)
+                        async for stream_message in request_stream_reader:
+                            event_data = self._create_event_data(stream_message)
                             await sse_stream_writer.send(event_data)
-                            if isinstance(event_message.message.root, JSONRPCResponse | JSONRPCError):
+                            if isinstance(stream_message.root, JSONRPCResponse | JSONRPCError):
                                 break
                     finally:
                         logger.debug("Closing SSE writer")
@@ -270,7 +206,6 @@ class StreamableHTTPServerTransport:
                     headers = {
                         "Cache-Control": "no-cache, no-transform",
                         "Connection": "keep-alive",
-                        **({MCP_SESSION_ID_HEADER: self.mcp_session_id} if self.mcp_session_id else {}),
                     }
                     async with sse_response(request, headers=headers, allow_all_methods=True) as sse_resp:
                         async with asyncio.TaskGroup() as tg:
@@ -280,10 +215,10 @@ class StreamableHTTPServerTransport:
                                 async for event in sse_stream_reader:
                                     logger.debug("Sending event via SSE: %s", event)
                                     try:
-                                        await sse_resp.send(data=event.data, event=event.event_type, id=event.event_id)
+                                        await sse_resp.send(data=event.data, event=event.event_type)
                                     except ConnectionResetError:
                                         # A closed stream ends the handler, not the request: the tool runs on, and
-                                        # with the stream unregistered a Last-Event-ID resume can follow it live
+                                        # with the stream unregistered its later messages are dropped
                                         logger.debug("Client closed the SSE stream for request id=%s", request_id)
                                         await self._clean_up_memory_streams(request_id)
                                         return
@@ -305,99 +240,16 @@ class StreamableHTTPServerTransport:
 
         except Exception as err:
             logger.exception("Error handling POST request")
-            return self._create_error_response(
+            return error_response(
                 f"Error handling POST request: {err}",
                 HTTPStatus.INTERNAL_SERVER_ERROR,
                 INTERNAL_ERROR,
                 request_id=rpc_request_id,
             )
 
-    async def _handle_get_request(self, request: web.Request) -> web.StreamResponse:  # noqa: C901
-        writer = self._read_stream_writer
-        if writer is None:
-            raise ValueError("No read stream writer available. Ensure connect() is called first.")
-
-        decision = await admit(request, self._supported_versions)
-        if isinstance(decision, Refused):
-            return self._refusal_response(decision)
-        error_response = await self._validate_session(request)
-        if error_response is not None:
-            return error_response
-
-        if last_event_id := request.headers.get(LAST_EVENT_ID_HEADER):
-            return await self._replay_events(last_event_id, request)
-
-        headers = {
-            "Cache-Control": "no-cache, no-transform",
-            "Connection": "keep-alive",
-            "Content-Type": CONTENT_TYPE_SSE,
-        }
-        if self.mcp_session_id:
-            headers[MCP_SESSION_ID_HEADER] = self.mcp_session_id
-
-        if GET_STREAM_KEY in self._request_streams:
-            return self._create_error_response(
-                "Conflict: Only one SSE stream is allowed per session", HTTPStatus.CONFLICT
-            )
-
-        sse_stream_writer, sse_stream_reader = create_memory_stream(0)  # type: ignore[var-annotated]
-
-        async def standalone_sse_writer() -> None:
-            try:
-                self._request_streams[GET_STREAM_KEY] = create_memory_stream(0)
-                standalone_stream_reader = self._request_streams[GET_STREAM_KEY][1]
-
-                async for event_message in standalone_stream_reader:
-                    event_data = self._create_event_data(event_message)
-                    await sse_stream_writer.send(event_data)
-            except Exception as e:
-                logger.exception("Error in standalone SSE writer: %s", e)
-            finally:
-                logger.debug("Closing standalone SSE writer")
-                await sse_stream_writer.aclose()
-                await self._clean_up_memory_streams(GET_STREAM_KEY)
-
-        try:
-            async with sse_response(request, headers=headers) as sse_resp:
-                async with asyncio.TaskGroup() as tg:
-
-                    async def _process_response_inner() -> None:
-                        logger.debug("Starting SSE stream processor")
-                        async for event in sse_stream_reader:
-                            logger.debug("Sending event via SSE: %s", event)
-                            await sse_resp.send(data=event.data, event=event.event_type, id=event.event_id)
-                            logger.debug("Sent event via SSE: %s", event)
-
-                    tg.create_task(_process_response_inner())
-                    tg.create_task(standalone_sse_writer())
-
-                return sse_resp
-        except Exception as e:
-            logger.exception("Error in standalone SSE response: %s", e)
-            await sse_stream_writer.aclose()
-            await sse_stream_reader.aclose()
-            await self._clean_up_memory_streams(GET_STREAM_KEY)
-            raise
-
-    async def _handle_delete_request(self, request: web.Request) -> web.StreamResponse:
-        if not self.mcp_session_id:
-            return self._create_error_response(
-                "Method Not Allowed: Session termination not supported", HTTPStatus.METHOD_NOT_ALLOWED
-            )
-
-        decision = await admit(request, self._supported_versions)
-        if isinstance(decision, Refused):
-            return self._refusal_response(decision)
-        error_response = await self._validate_session(request)
-        if error_response is not None:
-            return error_response
-
-        await self.terminate()
-        return self._create_json_response(None, HTTPStatus.OK)
-
     async def terminate(self) -> None:
-        self._terminated = True
-        logger.info("Terminating session: %s", self.mcp_session_id)
+        """Close the request and connection streams: a message sent after it is dropped."""
+        logger.debug("Terminating transport")
 
         request_stream_keys = list(self._request_streams.keys())
         for key in request_stream_keys:
@@ -419,126 +271,8 @@ class StreamableHTTPServerTransport:
         except Exception as e:
             logger.warning("Error closing streams: %s", e)
 
-    async def _handle_unsupported_request(self, request: web.Request) -> web.StreamResponse:
-        headers = {
-            "Content-Type": CONTENT_TYPE_JSON,
-            "Allow": "GET, POST, DELETE",
-        }
-        if self.mcp_session_id:
-            headers[MCP_SESSION_ID_HEADER] = self.mcp_session_id
-        return self._create_error_response("Method Not Allowed", HTTPStatus.METHOD_NOT_ALLOWED, headers=headers)
-
-    async def _validate_session(
-        self,
-        request: web.Request,
-        *,
-        is_initialization_request: bool = False,
-        request_id: RequestId | None = None,
-    ) -> web.Response | None:
-        """Check the session ID; ``request_id`` is the id of the JSON-RPC request a refusal answers, if any."""
-        if not self.mcp_session_id:
-            return None
-
-        request_session_id = self._get_session_id(request)
-        if is_initialization_request:
-            # initialize opens a session: only another session's ID is wrong
-            if request_session_id and request_session_id != self.mcp_session_id:
-                return self._create_error_response(
-                    "Not Found: Invalid or expired session ID", HTTPStatus.NOT_FOUND, request_id=request_id
-                )
-            return None
-        if not request_session_id:
-            return self._create_error_response(
-                "Bad Request: Missing session ID", HTTPStatus.BAD_REQUEST, request_id=request_id
-            )
-        if request_session_id != self.mcp_session_id:
-            return self._create_error_response(
-                "Not Found: Invalid or expired session ID", HTTPStatus.NOT_FOUND, request_id=request_id
-            )
-        return None
-
-    async def _replay_events(self, last_event_id: str, request: web.Request) -> web.StreamResponse:  # noqa: C901
-        event_store = self._event_store
-        if not event_store:
-            return self._create_error_response(
-                "Internal Server Error: Event store not configured for resumability",
-                HTTPStatus.INTERNAL_SERVER_ERROR,
-                INTERNAL_ERROR,
-            )
-
-        headers = {
-            "Cache-Control": "no-cache, no-transform",
-            "Connection": "keep-alive",
-            "Content-Type": CONTENT_TYPE_SSE,
-        }
-        if self.mcp_session_id:
-            headers[MCP_SESSION_ID_HEADER] = self.mcp_session_id
-
-        sse_stream_writer, sse_stream_reader = create_memory_stream(0)  # type: ignore[var-annotated]
-        live_stream_id: str | None = None
-        live_streams: tuple[StreamWriter[EventMessage], StreamReader[EventMessage]] | None = None
-
-        response_replayed = False
-
-        async def send_event(event_message: EventMessage) -> None:
-            nonlocal response_replayed
-            response_replayed = response_replayed or isinstance(
-                event_message.message.root, JSONRPCResponse | JSONRPCError
-            )
-            await sse_stream_writer.send(self._create_event_data(event_message))
-
-        try:
-            store_stream_id = await event_store.replay_events_after(last_event_id, send_event)
-            prefix = self._event_stream_prefix
-            if store_stream_id is None or not store_stream_id.startswith(prefix):
-                return self._create_error_response("Bad Request: Unknown Last-Event-ID", HTTPStatus.BAD_REQUEST)
-            stream_id = store_stream_id.removeprefix(prefix)
-            if not response_replayed and stream_id not in self._request_streams:
-                live_stream_id = stream_id
-                live_streams = create_memory_stream(0)
-                self._request_streams[stream_id] = live_streams
-
-            async def live_sender() -> None:
-                try:
-                    if live_streams is not None:
-                        async for event_message in live_streams[1]:
-                            await sse_stream_writer.send(self._create_event_data(event_message))
-                            if isinstance(event_message.message.root, JSONRPCResponse | JSONRPCError):
-                                break
-                except Exception as e:
-                    logger.exception("Error in replay sender: %s", e)
-                finally:
-                    await sse_stream_writer.aclose()
-
-            async with sse_response(request, headers=headers) as sse_resp:
-                async with asyncio.TaskGroup() as tg:
-
-                    async def _process_response_inner() -> None:
-                        logger.debug("Starting SSE stream processor")
-                        async for event in sse_stream_reader:
-                            logger.debug("Sending event via SSE: %s", event)
-                            await sse_resp.send(data=event.data, event=event.event_type, id=event.event_id)
-                            logger.debug("Sent event via SSE: %s", event)
-
-                    tg.create_task(_process_response_inner())
-                    tg.create_task(live_sender())
-
-                return sse_resp
-        except Exception as e:
-            logger.exception("Error replaying events: %s", e)
-            return self._create_error_response(
-                f"Error replaying events: {e!s}",
-                HTTPStatus.INTERNAL_SERVER_ERROR,
-                INTERNAL_ERROR,
-            )
-        finally:
-            await sse_stream_writer.aclose()
-            await sse_stream_reader.aclose()
-            if live_stream_id is not None and self._request_streams.get(live_stream_id) is live_streams:
-                await self._clean_up_memory_streams(live_stream_id)
-
     @asynccontextmanager
-    async def connect(  # noqa: C901
+    async def connect(
         self,
     ) -> AsyncGenerator[
         tuple[
@@ -573,26 +307,14 @@ class StreamableHTTPServerTransport:
                         ):
                             target_request_id = str(session_message.metadata.related_request_id)
 
-                    request_stream_id = target_request_id if target_request_id is not None else GET_STREAM_KEY
-
-                    event_id = None
-                    if self._event_store:
-                        event_id = await self._event_store.store_event(
-                            f"{self._event_stream_prefix}{request_stream_id}", message
-                        )
-                        logger.debug("Stored %s from %s", event_id, request_stream_id)
-
-                    if request_stream_id in self._request_streams:
-                        try:
-                            await self._request_streams[request_stream_id][0].send(EventMessage(message, event_id))
-                        except ClosedStreamError:
-                            self._request_streams.pop(request_stream_id, None)
-                    else:
-                        logger.debug(
-                            "Request stream %s not found for message. "
-                            "Still processing message as the client might reconnect and replay.",
-                            request_stream_id,
-                        )
+                    # A message for no request, or for a request whose stream is gone, has nowhere to go
+                    if target_request_id is None or target_request_id not in self._request_streams:
+                        logger.debug("No request stream for message to request %s: dropped", target_request_id)
+                        continue
+                    try:
+                        await self._request_streams[target_request_id][0].send(message)
+                    except ClosedStreamError:
+                        self._request_streams.pop(target_request_id, None)
 
             tg.create_task(message_router())
 

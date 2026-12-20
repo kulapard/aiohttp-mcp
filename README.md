@@ -15,13 +15,12 @@ Implements the MCP protocol natively — no heavy SDK dependencies. Only 3 runti
 
 ## Features
 
-- Native MCP protocol implementation (supports specs 2025-11-25, 2025-06-18, 2025-03-26, and 2026-07-28 in stateless mode: `server/discover` and requests without `initialize`; the rest of 2026-07-28 is tracked in [#104](https://github.com/kulapard/aiohttp-mcp/issues/104))
+- Native MCP protocol implementation (supports specs 2025-11-25, 2025-06-18, 2025-03-26, and 2026-07-28: `server/discover` and requests without `initialize`; the rest of 2026-07-28 is tracked in [#175](https://github.com/kulapard/aiohttp-mcp/issues/175))
 - Streamable HTTP transport with SSE streaming
 - Easy integration with aiohttp web applications
 - Tool, Resource, and Prompt support with decorator-based registration
 - Shared state via `ctx.app` and per-request data via `ctx.request`
-- Stateless by default, with optional stateful mode for server push and resumability
-- Event store support for resumability
+- No sessions: any instance of a multi-instance deployment can serve any request
 - Async-first design with full type hints
 - JSON response mode for non-streaming deployments
 
@@ -102,36 +101,17 @@ setup_mcp_subapp(app, mcp, prefix="/mcp")
 web.run_app(app)
 ```
 
-### Stateful Mode & Resumability
+### No Sessions
 
-By default, the server runs in **stateless mode** — each request creates a fresh transport, making it safe for load-balanced and multi-instance deployments (upgrade all instances at once: see [Protocol 2026-07-28](#protocol-2026-07-28)). Tool notifications (`ctx.info()`) work inline via SSE POST responses.
+The server keeps no state between requests, at every protocol version: it serves each `POST` on its own, never sends an `Mcp-Session-Id` header and ignores one a client sends. Any instance of a load-balanced or multi-instance deployment can serve any request (but upgrade all instances at once: see [Protocol 2026-07-28](#protocol-2026-07-28)). Notifications a tool sends while it runs, such as `ctx.info()` and `ctx.report_progress()`, reach the client on the SSE stream of that tool's request.
 
-For single-instance deployments that need server-initiated push (via GET SSE stream) or SSE resumability, enable **stateful mode**. Session state and events are stored in-process memory — this is not suitable for multi-instance deployments without sticky sessions.
+`GET` and `DELETE` get `405 Method Not Allowed` with `Allow: POST`: there is no standalone `GET` stream for messages outside a request, no session for `DELETE` to end, and no stream to resume with `Last-Event-ID`. MCP 2026-07-28 removes all three, and 2025-11-25 lets a server leave them out.
 
-```python
-from aiohttp_mcp import AiohttpMCP, InMemoryEventStore, build_mcp_app
-
-# Stateful with resumability (single instance only)
-# If client disconnects, it can reconnect with Last-Event-ID to replay missed events
-mcp = AiohttpMCP(event_store=InMemoryEventStore())
-app = build_mcp_app(mcp, path="/mcp", stateless=False)
-```
-
-> **Note:** `InMemoryEventStore` is in-process only. For multi-instance stateful deployments, implement a custom `EventStore` backed by shared storage (e.g., Redis) and use sticky sessions.
-
-`InMemoryEventStore` keeps at most `max_events` events (default `10_000`) across all sessions and evicts the oldest first; a resume from an evicted event gets `400 Bad Request`. Size it to cover the events a client may miss while disconnected: `InMemoryEventStore(max_events=50_000)`.
-
-A stateful session ends when the client sends `DELETE`, when the server stops, or after `session_idle_timeout` seconds (default `1800`) with no request in flight, so clients that vanish without `DELETE` do not keep their sessions in memory. Pass another value to `build_mcp_app()`, `setup_mcp_subapp()` or `AppBuilder`, or `None` to keep sessions until `DELETE`: `build_mcp_app(mcp, stateless=False, session_idle_timeout=600)`. A request being served or an open `GET` stream keeps the session alive, so a connected official `mcp` client, which holds a `GET` stream, never times out; a tool still running after its client dropped the response stream does not. An expired session's ID gets `404 Not Found`: the official client then raises `MCPError: Session terminated`, and a new client starts a new session; a tool that was still running finishes, but its result can no longer be resumed. Set the timeout longer than the time a client may take to reconnect. Stateless mode ignores it.
-
-A resume with an unknown `Last-Event-ID` gets `400 Bad Request`, and an event store error gets `500 Internal Server Error`. A custom `EventStore.replay_events_after` must return the stream ID for any known event ID, even when nothing follows it, and `None` only for an unknown one. Stream IDs passed to the store are scoped by session: a session cannot replay another session's events, and a `Last-Event-ID` from another session gets `400`.
-
-> **Note:** MCP spec [2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/changelog) removes sessions, SSE resumability and the `Last-Event-ID` header, so stateful mode serves only earlier protocol versions: see [Protocol 2026-07-28](#protocol-2026-07-28). `event_store` and `InMemoryEventStore` will go away once those versions are no longer supported.
+> **Upgrading from 0.7.x:** 1.0 removes stateful mode, with no deprecation period. Drop `stateless` from `build_mcp_app()`, `setup_mcp_subapp()` and `AppBuilder`, and `event_store` from `AiohttpMCP`, and stop importing `EventStore`; the 1.0 release candidates' `session_idle_timeout` and `InMemoryEventStore` are gone too. In 0.7.x the Streamable HTTP transport was stateful unless given `stateless=True`, so an application that chose it without that argument loses its sessions as well. An application that needs sessions stays on 0.7.x, which gets security fixes only, for six months after 1.0.0.
 
 ### Protocol 2026-07-28
 
-Only stateless mode serves 2026-07-28. A stateful server refuses it with `400 Bad Request` and a `-32022` error that lists the versions it does serve: 2025-11-25, 2025-06-18 and 2025-03-26. The official `mcp` client in its default `auto` mode then falls back to `initialize` and gets a session. A client that speaks only 2026-07-28, or is pinned to it, needs a stateless server.
-
-The official `mcp` client in its default `auto` mode asks a stateless server for `server/discover` and, when it answers, uses 2026-07-28 for the whole connection. This affects deployments in three ways:
+The official `mcp` client in its default `auto` mode asks the server for `server/discover` and, when it answers, uses 2026-07-28 for the whole connection. This affects deployments in three ways:
 
 - **Upgrades:** replace every instance of a multi-instance deployment at once. During a rolling upgrade, a client that reached an upgraded instance first fails on the instances still running an earlier release, which reject 2026-07-28. After a rollback, connected clients fail until they reconnect. Clients created with `mode="legacy"` are not affected.
 - **Cancellation:** a 2026-07-28 client cancels a request by closing its SSE stream, for example when its read timeout expires. The server then sends nothing more for that request, but the tool still runs to completion: the server cannot cancel a running tool yet.

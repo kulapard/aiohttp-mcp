@@ -3,7 +3,8 @@
 Admission runs before the server handles a request and before any response
 starts, so a refusal carries its own HTTP status (ADR 0002). The terms
 (admission, served version, supported versions) are defined in GLOSSARY.md.
-Admission reads HTTP; nothing in ``protocol/`` does.
+Admission reads HTTP; nothing in ``protocol/`` does. Only a POST reaches it:
+the server answers every other HTTP method with 405 (ADR 0003).
 """
 
 from dataclasses import dataclass
@@ -39,10 +40,10 @@ CONTENT_TYPE_SSE = "text/event-stream"
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Admitted:
-    """A request the server handles at ``served_version``; ``message`` is the parsed body of a POST."""
+    """A request the server handles at ``served_version``; ``message`` is the parsed body of the POST."""
 
     served_version: str
-    message: JSONRPCMessage | None = None
+    message: JSONRPCMessage
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -59,22 +60,10 @@ class Refused:
 
 
 async def admit(request: web.Request, supported_versions: list[str]) -> Admitted | Refused:
-    """Decide whether the server handles ``request``, and at which served version.
+    """Decide whether the server handles the POST ``request``, and at which served version.
 
-    POST: Accept, Content-Type, size, parse, version, ``_meta``. GET: Accept, version.
-    DELETE: version. The transport answers other HTTP methods itself, before admission.
+    Checks, in order: Accept, Content-Type, size, parse, version, ``_meta``.
     """
-    if request.method == "POST":
-        return await _admit_post(request, supported_versions)
-    if request.method == "GET" and not _accepts_sse(request):
-        return _refused(HTTPStatus.NOT_ACCEPTABLE, "Not Acceptable: Client must accept text/event-stream")
-    served_version = _served_version(request, supported_versions, request_id=None)
-    if isinstance(served_version, Refused):
-        return served_version
-    return Admitted(served_version=served_version)
-
-
-async def _admit_post(request: web.Request, supported_versions: list[str]) -> Admitted | Refused:
     if not (_accepts_json(request) and _accepts_sse(request)):
         return _refused(
             HTTPStatus.NOT_ACCEPTABLE,

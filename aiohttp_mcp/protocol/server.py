@@ -69,7 +69,6 @@ class MCPServer:
         raise_exceptions: bool = False,
     ) -> None:
         """Main dispatch loop - reads messages and dispatches to handlers."""
-        negotiated_version: str | None = None
 
         async def send_response(
             msg: JSONRPCResponse | JSONRPCError,
@@ -100,8 +99,6 @@ class MCPServer:
             )
 
         async def handle_message(session_message: SessionMessage) -> None:  # noqa: C901
-            nonlocal negotiated_version
-
             message = session_message.message
             http_request = None
             served_version = None
@@ -142,17 +139,15 @@ class MCPServer:
 
             try:
                 if method == "initialize":
-                    result, negotiated_version = self._handle_initialize(params)
+                    result, _ = self._handle_initialize(params)
                     await send_response(
                         JSONRPCResponse(id=request_id, result=result),
                         metadata=response_metadata,
                     )
                     return
 
-                # In a legacy session the version agreed at initialize wins over the header: a project decision, as
-                # 2025-11-25 (Transports, Protocol Version Header) relies on it only when the header is missing. A
-                # message from outside a transport carries no served version
-                version = negotiated_version or served_version or DEFAULT_NEGOTIATED_VERSION
+                # A message from outside a transport carries no served version
+                version = served_version or DEFAULT_NEGOTIATED_VERSION
 
                 if method == "ping":
                     await send_response(
@@ -174,7 +169,7 @@ class MCPServer:
                     try:
                         await write_stream.send(msg)
                     except ClosedStreamError:
-                        # An ended session closes the stream while its tools run on: the tool must not fail for it
+                        # A terminated transport closes the stream while its tools run on: the tool must not fail for it
                         logger.debug("Client disconnected before %s for id=%s was sent", method_name, request_id)
 
                 ctx: Context = Context(

@@ -3,7 +3,6 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from aiohttp import web
-from aiohttp.test_utils import TestClient
 from pydantic import AnyUrl, BaseModel
 
 from aiohttp_mcp import AiohttpMCP
@@ -84,12 +83,10 @@ def add_content_block_tools(mcp: AiohttpMCP) -> None:
         mcp.add_tool(content_block_tool(block), name=name)
 
 
-def rpc_headers(protocol_version: str | None, session_id: str | None = None) -> dict[str, str]:
+def rpc_headers(protocol_version: str | None) -> dict[str, str]:
     headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
     if protocol_version is not None:
         headers[MCP_PROTOCOL_VERSION_HEADER] = protocol_version
-    if session_id is not None:
-        headers["mcp-session-id"] = session_id
     return headers
 
 
@@ -102,24 +99,6 @@ def rpc_params(protocol_version: str | None, params: dict[str, Any]) -> dict[str
     if protocol_version not in MODERN_PROTOCOL_VERSIONS:
         return params
     return {**params, **request_meta(protocol_version)}
-
-
-async def initialize_session(http: TestClient[Any, Any], protocol_version: str) -> str:
-    response = await http.post(
-        PATH,
-        json={
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": protocol_version,
-                "capabilities": {},
-                "clientInfo": {"name": "test", "version": "1"},
-            },
-        },
-        headers=rpc_headers(None),
-    )
-    return response.headers["mcp-session-id"]
 
 
 @asynccontextmanager
