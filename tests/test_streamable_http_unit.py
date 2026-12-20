@@ -45,6 +45,7 @@ import pytest
 from aiohttp import HttpVersion, web
 
 from aiohttp_mcp.admission import CONTENT_TYPE_JSON, CONTENT_TYPE_SSE, MAXIMUM_MESSAGE_SIZE
+from aiohttp_mcp.protocol.messages import ServerMessageMetadata, SessionMessage
 from aiohttp_mcp.protocol.models import (
     INTERNAL_ERROR,
     INVALID_REQUEST,
@@ -175,6 +176,34 @@ class TestMemoryStreams:
 
             # Response should be created
             assert response is not None
+
+
+class TestMessageRouter:
+    """Each server message goes to the stream of the request it answers or relates to, or nowhere."""
+
+    async def test_message_without_a_request_stream_is_dropped(self, transport: StreamableHTTPServerTransport) -> None:
+        def response(request_id: str) -> SessionMessage:
+            return SessionMessage(JSONRPCMessage(root=JSONRPCResponse(id=request_id, result={})))
+
+        notification = JSONRPCMessage(root=JSONRPCNotification(method="notifications/message", params={}))
+        async with transport.connect() as (_, write_stream):
+            # "_GET_stream" was the key of the standalone GET stream, which took every unscoped message
+            transport._request_streams["_GET_stream"] = create_memory_stream(0)
+            transport._request_streams["7"] = create_memory_stream(0)
+            for message in [
+                SessionMessage(notification),
+                SessionMessage(notification, metadata=ServerMessageMetadata(related_request_id="9")),
+                response("9"),
+                response("_GET_stream"),
+                response("7"),
+            ]:
+                await write_stream.send(message)
+
+            # The router keeps order: a misrouted earlier message would arrive before each stream's own response
+            async with asyncio.timeout(2):
+                received = [await transport._request_streams[key][1].receive() for key in ("_GET_stream", "7")]
+
+        assert received == [response("_GET_stream").message, response("7").message]
 
 
 class TestPostRequestHandling:
