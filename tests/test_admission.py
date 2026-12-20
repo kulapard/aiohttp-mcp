@@ -43,6 +43,7 @@ INITIALIZED = {"jsonrpc": "2.0", "method": "notifications/initialized"}
 # A client's answer to a server request: a response, or an error that could not read that request's id
 CLIENT_RESPONSE = {"jsonrpc": "2.0", "id": 3, "result": {}}
 CLIENT_ERROR_WITHOUT_ID = {"jsonrpc": "2.0", "error": {"code": PARSE_ERROR, "message": "Parse error"}}
+INVALID_REQUEST_ID_MESSAGE = "Invalid Request: id must be a string or an integer"
 NOT_ACCEPTABLE_POST = "Not Acceptable: Client must accept both application/json and text/event-stream"
 
 
@@ -190,6 +191,30 @@ class StartsWith:
             Case(body=CLIENT_ERROR_WITHOUT_ID),
             admitted("2025-11-25", CLIENT_ERROR_WITHOUT_ID),
             id="post-error-response-without-id",
+        ),
+        *[
+            pytest.param(
+                Case(body={**TOOLS_LIST, "id": invalid_id}),
+                refused(HTTPStatus.BAD_REQUEST, INVALID_REQUEST, INVALID_REQUEST_ID_MESSAGE),
+                id=f"post-request-id-{name}",
+            )
+            for name, invalid_id in [
+                ("null", None),
+                ("float", 1.5),
+                ("bool", True),
+                ("list", [1]),
+                ("object", {"a": 1}),
+            ]
+        ],
+        pytest.param(
+            Case(headers=rpc_headers("2099-01-01"), body={**TOOLS_LIST, "id": None}),
+            refused(HTTPStatus.BAD_REQUEST, INVALID_REQUEST, INVALID_REQUEST_ID_MESSAGE),
+            id="post-request-id-checked-before-version",
+        ),
+        pytest.param(
+            Case(body={**TOOLS_LIST, "id": "abc"}),
+            admitted("2025-11-25", {**TOOLS_LIST, "id": "abc"}),
+            id="post-request-id-string",
         ),
         pytest.param(
             Case(body={**CLIENT_ERROR_WITHOUT_ID, "id": None}),

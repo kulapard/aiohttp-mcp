@@ -26,6 +26,7 @@ from .protocol.models import (
     UNSUPPORTED_PROTOCOL_VERSION,
     ErrorData,
     JSONRPCMessage,
+    JSONRPCNotification,
     JSONRPCRequest,
 )
 from .protocol.typedefs import RequestId
@@ -62,7 +63,7 @@ class Refused:
 async def admit(request: web.Request, supported_versions: list[str]) -> Admitted | Refused:
     """Decide whether the server handles the POST ``request``, and at which served version.
 
-    Checks, in order: Accept, Content-Type, size, parse, version, ``_meta``.
+    Checks, in order: Accept, Content-Type, size, parse, request id, version, ``_meta``.
     """
     if not (_accepts_json(request) and _accepts_sse(request)):
         return _refused(
@@ -84,6 +85,11 @@ async def admit(request: web.Request, supported_versions: list[str]) -> Admitted
         if any(err["type"] == "json_invalid" for err in e.errors()):
             return _refused(HTTPStatus.BAD_REQUEST, f"Parse error: {e!s}", PARSE_ERROR)
         return _refused(HTTPStatus.BAD_REQUEST, f"Validation error: {e!s}", INVALID_PARAMS)
+
+    # Basic, Requests: "Requests MUST include a string or integer ID. Unlike base JSON-RPC, the ID MUST NOT be null."
+    # A message with an id that is not a valid request matches JSONRPCNotification, which keeps the id as an extra
+    if isinstance(message.root, JSONRPCNotification) and "id" in (message.root.model_extra or {}):
+        return _refused(HTTPStatus.BAD_REQUEST, "Invalid Request: id must be a string or an integer")
 
     # A refused notification or response answers no request of the client: its error has no id
     request_id = message.root.id if isinstance(message.root, JSONRPCRequest) else None

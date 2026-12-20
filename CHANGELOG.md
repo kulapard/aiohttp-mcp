@@ -50,6 +50,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Header validation fell through on `aiohttp` < 3.10, where an error response is falsy: unsupported protocol versions reached the handler
 - A request cancelled during startup or handling no longer leaves a server task behind
 - Tools returning Pydantic models or dataclasses no longer produce ugly `str()` repr — they are serialized as proper JSON
+- A request whose `id` is `null`, a float, a boolean, a list or an object was dropped: the server answered `202 Accepted` with an empty body and never ran it, so the client got no response. It now gets `400 Bad Request` with `-32600` (Invalid Request) and no `id` in the error, at every version, since the spec requires a request's id to be a string or an integer and not null (issue #185)
 
 ### Changed
 - `GET`, `DELETE` and every other HTTP method except `POST` get `405 Method Not Allowed` with `Allow: POST` and a JSON-RPC error without an `id`, at every protocol version and before the server builds a transport for the request (issue #177). 2025-11-25 lets a server answer `GET` and `DELETE` with 405 (Streamable HTTP, Listening for Messages from the Server and Session Management), and 2026-07-28 has no `GET` stream and no sessions. In 0.7.x a stateless `GET` opened an SSE stream that never received an event and leaked a server task
