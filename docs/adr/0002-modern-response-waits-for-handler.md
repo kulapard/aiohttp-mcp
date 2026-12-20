@@ -16,5 +16,5 @@ Two errors change the status: `-32601` gets 404, and `-32021`, for a client capa
 ## Consequences
 
 - No handler returns `-32021` yet. Whatever adds it, such as input requests, must find the missing capability before the timer starts, as the dispatcher finds `-32601`.
-- Legacy responses do not change: their SSE stream opens at once, and in stateful mode with an `event_store` their events are stored for resumption. By ADR 0001, only stateless mode serves modern requests, so only stateless mode waits.
+- Legacy responses wait the same way, so one path serves every version. Their errors keep status 200: a client of a legacy version must accept either content type (2025-11-25, Streamable HTTP, Sending Messages, item 5), and that revision ties no status to an error code.
 - Once the stream is open, a later error goes out as an SSE event under status 200. Neither `-32601` nor `-32021` can come that late.
