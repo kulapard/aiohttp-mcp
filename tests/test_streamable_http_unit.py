@@ -39,7 +39,7 @@ import asyncio
 import json
 from http import HTTPStatus
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from aiohttp import HttpVersion, web
@@ -205,6 +205,16 @@ class TestMessageRouter:
 
         assert received == [response("_GET_stream").message, response("7").message]
 
+    async def test_closed_request_stream_is_unregistered(self, transport: StreamableHTTPServerTransport) -> None:
+        async with transport.connect() as (_, write_stream):
+            transport._request_streams["7"] = create_memory_stream(0)
+            await transport._request_streams["7"][0].aclose()
+            await write_stream.send(SessionMessage(JSONRPCMessage(root=JSONRPCResponse(id="7", result={}))))
+
+            async with asyncio.timeout(2):
+                while "7" in transport._request_streams:
+                    await asyncio.sleep(0.01)
+
 
 class TestPostRequestHandling:
     """Test POST request handling with various scenarios."""
@@ -333,6 +343,30 @@ class TestErrorResponseIds:
                 "jsonrpc": "2.0",
                 "id": 7,
                 "error": {"code": INTERNAL_ERROR, "message": "Error handling POST request: Stream writer is closed"},
+            },
+        )
+
+    async def test_failure_after_the_response_arrived_carries_the_request_id(
+        self, transport_json_mode: StreamableHTTPServerTransport
+    ) -> None:
+        request = create_mock_request(
+            method="POST", headers=POST_HEADERS, body_text='{"jsonrpc": "2.0", "id": 7, "method": "tools/list"}'
+        )
+        with patch.object(transport_json_mode, "_create_json_response", side_effect=RuntimeError("boom")):
+            async with transport_json_mode.connect() as (_, write_stream):
+                handling = asyncio.create_task(transport_json_mode.handle_request(request))
+                async with asyncio.timeout(2):
+                    while "7" not in transport_json_mode._request_streams:
+                        await asyncio.sleep(0.01)
+                await write_stream.send(SessionMessage(JSONRPCMessage(root=JSONRPCResponse(id=7, result={}))))
+                response = await asyncio.wait_for(handling, 2)
+
+        assert (response.status, error_body(response)) == (
+            HTTPStatus.INTERNAL_SERVER_ERROR,
+            {
+                "jsonrpc": "2.0",
+                "id": 7,
+                "error": {"code": INTERNAL_ERROR, "message": "Error processing request: boom"},
             },
         )
 

@@ -55,7 +55,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from http import HTTPStatus
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from aiohttp import ClientSession, HttpVersion, web
@@ -426,6 +426,32 @@ class TestSessionManagerEdgeCases:
         )
         with pytest.raises(RuntimeError, match="Task group is not initialized"):
             await manager.handle_request(request)
+
+    async def test_failed_server_task_is_logged_and_forgotten(self, caplog: pytest.LogCaptureFixture) -> None:
+        mcp = AiohttpMCP()
+        manager = StreamableHTTPSessionManager(server=mcp.server, json_response=True)
+        request = create_mock_request(
+            method="POST",
+            headers={"accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}", "content-type": CONTENT_TYPE_JSON},
+            body_text='{"jsonrpc": "2.0", "method": "tools/list", "id": "1"}',
+        )
+        with patch.object(mcp.server, "run", AsyncMock(side_effect=RuntimeError("boom"))):
+            async with manager.run():
+                response = await asyncio.wait_for(manager.handle_request(request), 2)
+                async with asyncio.timeout(2):
+                    while manager._tasks:
+                        await asyncio.sleep(0.01)
+
+        assert response.status == HTTPStatus.INTERNAL_SERVER_ERROR
+        [failure] = [
+            r for r in caplog.records if r.name == "aiohttp_mcp.streamable_http_manager" and r.levelno >= logging.ERROR
+        ]
+        assert failure.getMessage().startswith("Server task failed")
+        # The transport's task group wraps the server's error
+        assert isinstance(failure.exc_info, tuple)
+        error = failure.exc_info[1]
+        assert isinstance(error, ExceptionGroup)
+        assert error.subgroup(lambda e: str(e) == "boom") is not None
 
 
 METHOD_NOT_ALLOWED_BODY = {"jsonrpc": "2.0", "error": {"code": -32600, "message": "Method Not Allowed"}}
