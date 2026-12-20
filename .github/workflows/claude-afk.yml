@@ -85,6 +85,7 @@ jobs:
         run: uv sync --all-extras
 
       - name: Run Claude
+        id: claude
         uses: anthropics/claude-code-action@v1
         env:
           CLAUDE_BRANCH: ${{ env.BRANCH }}
@@ -106,9 +107,29 @@ jobs:
             --max-turns 80
             --allowedTools "Edit,Write,Read,Glob,Grep,Bash(make lint),Bash(make test),Bash(uv run pytest:*),Bash(uv run mypy:*),Bash(uv run pre-commit:*),Bash(uvx ty check:*),Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git add:*),Bash(git commit:*),Bash(git push -u origin ${{ env.BRANCH }}),Bash(gh pr create --draft:*)"
 
+      # The action hides Claude's messages, but the prompt asks Claude to explain in its
+      # final message why it opened no PR. Show only that message and the tool calls the
+      # allow list denied, not the tool results.
+      - name: Show Claude's final message and denied tool calls
+        if: always() && steps.claude.outputs.execution_file != ''
+        env:
+          EXECUTION_FILE: ${{ steps.claude.outputs.execution_file }}
+        run: |
+          # Claude's text is untrusted: stop GitHub from reading workflow commands in it.
+          stop="stop-$(openssl rand -hex 16)"
+          echo "::stop-commands::$stop"
+          jq -r '
+            [.[] | select(.type == "result")] | last // empty
+            | "Result: \(.subtype), \(.num_turns) turns", "",
+              (.result // "(no final message)"), "",
+              (.permission_denials // [] | if length == 0 then "Denied tool calls: none"
+               else "Denied tool calls:", (.[] | "- \(.tool_name): \(.tool_input | tostring | .[0:300])") end)
+          ' "$EXECUTION_FILE"
+          echo "::$stop::"
+
       - name: Fail when no draft PR was opened
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           open_prs=$(gh pr list -R "$REPO" --head "$BRANCH" --state open --json number --jq length)
-          [ "$open_prs" != 0 ] || { echo "::error::No pull request from $BRANCH; read the Run Claude step"; exit 1; }
+          [ "$open_prs" != 0 ] || { echo "::error::No pull request from $BRANCH; see Claude's final message above"; exit 1; }
