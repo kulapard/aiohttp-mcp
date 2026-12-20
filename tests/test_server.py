@@ -352,6 +352,38 @@ class TestPrompts:
         )
         assert result["messages"][0]["content"]["text"] == "Write about cats"
 
+    @pytest.mark.parametrize("version", ["2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"])
+    @pytest.mark.parametrize(
+        ("params", "message"),
+        [
+            ({"name": "nope"}, "Unknown prompt: nope"),
+            ({"name": "writer"}, "Missing required argument for prompt 'writer': topic"),
+            ({"name": "writer", "arguments": {}}, "Missing required argument for prompt 'writer': topic"),
+        ],
+    )
+    async def test_prompts_get_bad_params_is_invalid_params(
+        self, server: MCPServer, version: str, params: dict[str, Any], message: str
+    ) -> None:
+        result = await _run_request(
+            server,
+            JSONRPCRequest(id=1, method="prompts/get", params=params),
+            ServerMessageMetadata(served_version=version),
+        )
+        assert result == {"_error": {"code": INVALID_PARAMS, "message": message, "data": None}}
+
+    async def test_prompts_get_type_error_inside_prompt_is_internal_error(self) -> None:
+        reg = Registry()
+
+        def broken(x: str) -> str:
+            raise TypeError("inner")
+
+        reg.register_prompt(broken)
+        server = MCPServer(name="test-server", version="1.0.0", registry=reg)
+        result = await _run_request(
+            server, JSONRPCRequest(id=1, method="prompts/get", params={"name": "broken", "arguments": {"x": "a"}})
+        )
+        assert result["_error"]["code"] == INTERNAL_ERROR
+
 
 class TestMethodNotFound:
     async def test_unknown_method_returns_method_not_found(self, server: MCPServer) -> None:

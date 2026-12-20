@@ -61,6 +61,23 @@ class ResourceNotFoundError(ValueError):
         self.uri = uri
 
 
+class PromptNotFoundError(ValueError):
+    """Raised when no registered prompt has the requested name."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(f"Unknown prompt: {name}")
+        self.name = name
+
+
+class PromptArgumentError(ValueError):
+    """Raised when a required prompt argument is missing."""
+
+    def __init__(self, name: str, missing: list[str]) -> None:
+        super().__init__(f"Missing required argument for prompt '{name}': {', '.join(missing)}")
+        self.name = name
+        self.missing = missing
+
+
 # ---------------------------------------------------------------------------
 # Internal definitions
 # ---------------------------------------------------------------------------
@@ -449,9 +466,19 @@ class Registry:
     async def get_prompt(self, name: str, arguments: dict[str, Any] | None = None) -> GetPromptResult:
         pd = self._prompts.get(name)
         if pd is None:
-            raise ValueError(f"Unknown prompt: {name}")
+            raise PromptNotFoundError(name)
 
         kwargs = dict(arguments or {})
+        missing = [
+            p.name
+            for p in inspect.signature(pd.fn).parameters.values()
+            if p.default is inspect.Parameter.empty
+            and p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)
+            and p.name != pd.context_kwarg
+            and p.name not in kwargs
+        ]
+        if missing:
+            raise PromptArgumentError(name, missing)
         if pd.context_kwarg:
             try:
                 kwargs[pd.context_kwarg] = get_current_context()
