@@ -201,6 +201,7 @@ class StartsWith:
             for name, invalid_id in [
                 ("null", None),
                 ("float", 1.5),
+                ("whole-float", 1.0),
                 ("bool", True),
                 ("list", [1]),
                 ("object", {"a": 1}),
