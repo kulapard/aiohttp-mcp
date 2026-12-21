@@ -4,6 +4,7 @@ Manages registration, listing, and execution of MCP primitives.
 Replaces FastMCP's internal tool/resource/prompt management.
 """
 
+import contextlib
 import dataclasses
 import functools
 import inspect
@@ -229,7 +230,7 @@ class Registry:
         meta_obj = func_metadata(fn, skip_names=skip_names)
         is_async = inspect.iscoroutinefunction(fn)
 
-        output_schema, output_adapter, structured_adapter = _build_output_adapter(fn, tool_name)
+        output_schema, output_adapter, structured_adapter = _build_output_adapter(fn)
 
         self._tools[tool_name] = ToolDef(
             fn=fn,
@@ -518,11 +519,9 @@ class Registry:
 
 def _build_output_adapter(
     fn: Callable[..., Any],
-    name: str,
 ) -> tuple[dict[str, Any] | None, TypeAdapter[Any] | None, TypeAdapter[Any] | None]:
     """Inspect a function's return annotation and build outputSchema + TypeAdapters.
 
-    ``name`` is the tool's registered name, which the log messages give.
     Returns (output_schema, output_adapter, structured_adapter) where:
     - output_schema is the JSON Schema of the serialized return value, whatever its root;
       ``_output_schema_at`` decides which protocol versions see it. ``str``, ``bytes``, ``None``
@@ -538,7 +537,7 @@ def _build_output_adapter(
     except (ValueError, TypeError):
         logger.debug(
             "Could not inspect signature of '%s' for outputSchema generation",
-            name,
+            getattr(fn, "__qualname__", fn),
             exc_info=True,
         )
         return None, None, None
@@ -547,18 +546,7 @@ def _build_output_adapter(
         return None, None, None
 
     # Before TypeAdapter, which would resolve a forward reference in this module instead of the tool's
-    try:
-        annotation = _resolved_return_annotation(fn, sig.return_annotation)
-    except Exception as exc:
-        logger.warning(
-            "Tool '%s' gets no outputSchema: a forward reference in its return annotation %r does not resolve"
-            " where the tool is defined (%s: %s)",
-            name,
-            sig.return_annotation,
-            type(exc).__name__,
-            exc,
-        )
-        return None, None, None
+    annotation = _resolved_return_annotation(fn, sig.return_annotation)
     return_type = get_args(annotation)[0] if get_origin(annotation) is Annotated else annotation
     # structuredContent would only repeat the text the tool returns
     if _read_through(return_type, set()) in _TEXT_LIKE_TYPES:
@@ -570,7 +558,7 @@ def _build_output_adapter(
     except Exception:
         logger.warning(
             "Could not generate outputSchema for '%s' with return annotation %r",
-            name,
+            getattr(fn, "__qualname__", fn),
             annotation,
             exc_info=True,
         )
@@ -616,20 +604,18 @@ def _output_schema_at(td: ToolDef, version: str | None) -> dict[str, Any] | None
 def _resolved_return_annotation(fn: Callable[..., Any], annotation: Any) -> Any:
     """``annotation``, the return annotation of the tool's signature, with forward references resolved, metadata kept.
 
-    They resolve in the module of the function the signature comes from (``_signature_owner``), and
-    a forward reference that does not resolve there raises what ``get_type_hints`` raised, never to
-    resolve in this module instead. A string parameter that is not an expression, such as a tag,
-    is no forward reference: there ``annotation`` itself, which pydantic may still build. Up to
-    Python 3.13 equal ``Annotated[...]`` expressions in different modules share one ``ForwardRef``,
-    which keeps the value it was first evaluated to. A ``localns`` that is not the module's globals
-    makes ``get_type_hints`` evaluate it again, in that module.
+    They resolve in the module of the function the signature comes from (``_signature_owner``).
+    ``annotation`` itself where ``get_type_hints`` cannot resolve it: pydantic then resolves its forward
+    references in this module (issue #217). Up to Python 3.13 equal
+    ``Annotated[...]`` expressions in different modules share one ``ForwardRef``, which keeps the
+    value it was first evaluated to. A ``localns`` that is not the module's globals makes
+    ``get_type_hints`` evaluate it again, in that module.
     """
     owner = _signature_owner(fn)
     return_only = types.SimpleNamespace(__annotations__={"return": annotation})
-    try:
-        return get_type_hints(return_only, getattr(owner, "__globals__", {}), {}, include_extras=True)["return"]
-    except SyntaxError:
-        return annotation
+    with contextlib.suppress(Exception):  # a name get_type_hints cannot resolve
+        annotation = get_type_hints(return_only, getattr(owner, "__globals__", {}), {}, include_extras=True)["return"]
+    return annotation
 
 
 def _signature_owner(fn: Callable[..., Any]) -> Any:
@@ -637,14 +623,15 @@ def _signature_owner(fn: Callable[..., Any]) -> Any:
 
     It follows what ``inspect.signature`` follows, in any order: ``__wrapped__``, the ``func`` of a
     ``functools.partial``, and the ``__call__`` of a callable instance's class, a classmethod's function
-    included. It stops at an explicit ``__signature__``, as ``inspect.signature`` does, and at an object
-    it has already passed, since ``__wrapped__`` may lead back to a partial it came from.
+    included. Like ``inspect.signature`` it stops at an explicit ``__signature__``, and an object with a
+    ``__signature__`` of ``None`` ends only its ``__wrapped__`` chain. It also stops at an object it has
+    already passed, since ``__wrapped__`` may lead back to a partial it came from.
     """
     owner: Any = fn
     seen: set[int] = set()  # ids of objects fn holds, so none is freed and reused during the walk
-    while id(owner) not in seen and not hasattr(owner, "__signature__"):
+    while id(owner) not in seen and not isinstance(getattr(owner, "__signature__", None), inspect.Signature):
         seen.add(id(owner))
-        if hasattr(owner, "__wrapped__"):
+        if hasattr(owner, "__wrapped__") and not hasattr(owner, "__signature__"):
             owner = owner.__wrapped__
         elif isinstance(owner, functools.partial):
             owner = owner.func

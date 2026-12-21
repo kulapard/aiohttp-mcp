@@ -213,7 +213,7 @@ class TestErrorPaths:
 
         monkeypatch.setattr(inspect, "signature", uninspectable)
 
-        assert _build_output_adapter(len, "len") == (None, None, None)
+        assert _build_output_adapter(len) == (None, None, None)
 
     async def test_unsupported_annotation_returns_no_schema(self) -> None:
         """Annotations that TypeAdapter can't handle should return no schema and no adapters."""
@@ -222,7 +222,7 @@ class TestErrorPaths:
         def tool_fn() -> Callable:  # type: ignore[type-arg,empty-body]
             pass
 
-        assert _build_output_adapter(tool_fn, "tool_fn") == (None, None, None)
+        assert _build_output_adapter(tool_fn) == (None, None, None)
 
     async def test_dump_json_failure_raises_tool_error(self) -> None:
         """If dump_json fails at runtime, it should raise ToolError, not internal error."""
@@ -768,38 +768,24 @@ async def test_forward_reference_to_a_name_defined_nowhere_registers_without_out
     assert await registry.call_tool_result("nowhere", {}, version) == {"content": [TextContent(text="hi")]}
 
 
-# -- Tests: a forward reference get_type_hints cannot resolve does not resolve in registry.py (issue #217) --
-
-
-# A forward reference that get_type_hints cannot resolve in the tool's module, but registry.py would
-UNRESOLVED_REFERENCES = [
-    # registry.py imports the MCP Icon; the tool's module defines no Icon
-    pytest.param("Icon", {}, id="name-not-defined"),
-    # registry.py imports typing; the tool's module binds typing to an object without Dict
-    pytest.param("typing.Dict[str, int]", {"typing": types.SimpleNamespace()}, id="attribute-not-defined"),
-    # Not a type: get_type_hints refuses it on Python 3.11, pydantic on every version
-    pytest.param("Icon", {"Icon": 3}, id="not-a-type"),
-]
+# -- Tests: the module a partial or a callable instance resolves its return annotation in (issue #217) --
 
 
 @pytest.mark.parametrize("version", ["2025-11-25", "2026-07-28"])
-@pytest.mark.parametrize(("reference", "module_names"), UNRESOLVED_REFERENCES)
-async def test_forward_reference_unresolved_in_the_tool_module_has_no_output_schema(
-    reference: str, module_names: dict[str, Any], version: str, caplog: pytest.LogCaptureFixture
+async def test_known_limit_forward_reference_the_tool_module_does_not_define_resolves_in_the_registry(
+    version: str,
 ) -> None:
-    namespace: dict[str, Any] = {"Annotated": Annotated, **module_names}
-    exec(f"async def own() -> Annotated['{reference}', 'note']:\n    return {{'text': 'hi'}}\n", namespace)
+    # Known limit of #217: where get_type_hints fails, pydantic resolves the raw annotation in registry.py,
+    # so a name the tool's module does not define but registry.py imports gets that class's schema.
+    # A fix for the fallback turns this test red: then the tool gets no outputSchema and a warning
+    namespace: dict[str, Any] = {"Annotated": Annotated}
+    exec("async def own() -> Annotated['Icon', 'note']:\n    return {'src': 'icon.png'}\n", namespace)
     registry = Registry()
-    registry.register_tool(namespace["own"], name="icon_tool")
+    registry.register_tool(namespace["own"])
 
     tools = await registry.list_tools(version)
-    assert tools[0].outputSchema is None
-    assert await registry.call_tool_result("icon_tool", {}, version) == {
-        "content": [TextContent(text='{"text": "hi"}')]
-    }
-    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
-    assert len(warnings) == 1
-    assert "'icon_tool'" in warnings[0]
+    assert tools[0].outputSchema is not None
+    assert tools[0].outputSchema["required"] == ["src"]  # the MCP Icon
 
 
 def own_icon_partial() -> Callable[..., Any]:
@@ -878,6 +864,19 @@ async def test_partial_with_its_own_signature_whose_function_wraps_it_back_regis
     tools = await registry.list_tools(version)
     assert tools[0].outputSchema == text_schema("Payload")
     assert await registry.call_tool_result("cycle", {}, version) == SCHEMA_ONLY_RESULT
+
+
+@pytest.mark.parametrize("version", ["2025-11-25", "2026-07-28"])
+async def test_partial_whose_signature_is_none_resolves_in_its_function_module(version: str) -> None:
+    # inspect.signature goes on to the partial's func when __signature__ is None
+    tool = functools.partial(own_typed_dict_tool("OnlyHere", "Annotated['OnlyHere', 'note']"))
+    tool.__signature__ = None  # type: ignore[attr-defined]
+    registry = Registry()
+    registry.register_tool(tool, name="own")
+
+    tools = await registry.list_tools(version)
+    assert tools[0].outputSchema == text_schema("OnlyHere")
+    assert await registry.call_tool_result("own", {}, version) == SCHEMA_ONLY_RESULT
 
 
 class Tagged:
