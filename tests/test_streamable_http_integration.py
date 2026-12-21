@@ -32,6 +32,7 @@ from aiohttp_mcp.admission import CONTENT_TYPE_JSON, CONTENT_TYPE_SSE
 from aiohttp_mcp.protocol.models import LOG_LEVEL_META_KEY, MCP_PROTOCOL_VERSION_HEADER
 
 from .utils import (
+    STALE_CANCEL_COUNT_MIDDLEWARES,
     no_task_left,
     register_mcp_resources,
     response_messages,
@@ -879,3 +880,23 @@ class TestResponseThatCannotBeSerialized:
             [log_message("one")],
         )
         assert (last["id"], last["error"]["code"]) == (1, -32603)
+
+
+@pytest.mark.parametrize("json_response", [False, True])
+@pytest.mark.parametrize("middleware", STALE_CANCEL_COUNT_MIDDLEWARES)
+async def test_cancel_count_left_by_a_middleware_does_not_change_the_response(
+    middleware: Middleware, json_response: bool
+) -> None:
+    """A middleware may leave the handler's task with a cancel count that is not the handler's, as a TaskGroup that
+    handled a child's failure does on Python 3.11: the request still gets its notifications and its result, and the
+    stream ends cleanly."""
+    app = build_mcp_app(build_notifying_mcp(), path=TEST_PATH, json_response=json_response)
+    app.middlewares.append(middleware)
+    async with TestClient(TestServer(app)) as http, asyncio.timeout(5.0):
+        response = await http.post(TEST_PATH, json=tools_call("notifying"), headers=rpc_headers(None))
+        # Reads to the end: a stream cut short raises here
+        messages = await response_messages(response)
+
+    result = {"jsonrpc": "2.0", "id": 1, "result": DONE}
+    expected = [result] if json_response else [log_message("one"), log_message("two"), result]
+    assert (response.status, messages) == (HTTPStatus.OK, expected)

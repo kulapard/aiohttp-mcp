@@ -4,18 +4,27 @@ Serves each POST request in one handler and keeps no state between requests (ADR
 """
 
 import asyncio
+import functools
 import logging
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from http import HTTPStatus
 from typing import Any
 
 from aiohttp import web
 
-from .admission import Refused, admit
-from .protocol.models import INTERNAL_ERROR, VERSION_RULES, JSONRPCError, JSONRPCRequest, JSONRPCResponse
-from .protocol.server import MCPServer
+from .admission import AdmittedBatch, Refused, admit
+from .protocol.models import INTERNAL_ERROR, VERSION_RULES, ErrorData, JSONRPCError, JSONRPCRequest, JSONRPCResponse
+from .protocol.server import MCPServer, NotificationSink
 from .protocol.typedefs import RequestId
-from .streamable_http import error_response, json_response, respond, response_status
+from .streamable_http import (
+    error_response,
+    json_batch_response,
+    json_response,
+    respond,
+    respond_batch,
+    response_status,
+    run_all,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -73,7 +82,8 @@ class StreamableHTTPSessionManager:
     def _cancel(self, task: asyncio.Task[JSONRPCResponse | JSONRPCError]) -> None:
         """Cancel ``task`` once. Not ``task.cancelling()``: that counts the tool's own cancels too, such as one of
         its ``asyncio.timeout``, and a cancel skipped while the tool unwinds one would be lost."""
-        if task not in self._cancelled:
+        # A finished task's done callbacks have run: one added to _cancelled now would stay there, with its result
+        if task not in self._cancelled and not task.done():
             self._cancelled.add(task)
             task.cancel()
 
@@ -138,6 +148,8 @@ class StreamableHTTPSessionManager:
                     request_id=decision.request_id,
                     data=decision.error.data,
                 )
+            if isinstance(decision, AdmittedBatch):
+                return await self._handle_batch(request, decision)
             rpc_request = decision.message.root
             if not isinstance(rpc_request, JSONRPCRequest):
                 # A notification or a response answers nothing. A legacy notifications/cancelled is ignored too:
@@ -181,3 +193,76 @@ class StreamableHTTPSessionManager:
                 INTERNAL_ERROR,
                 request_id=rpc_request_id,
             )
+
+    async def _handle_batch(self, request: web.Request, batch: AdmittedBatch) -> web.StreamResponse:
+        """Handle the requests of a batch concurrently, and answer each.
+
+        JSON-RPC 2.0, Batch: the server "MAY process a batch rpc call as a set of concurrent tasks". Each request
+        goes through ``_handle_until_disconnect``, as a single one does: shutdown and an application's cancel of the
+        handler cancel it, and a disconnect does not, since ``disconnect_cancels`` is false at 2025-03-26
+        (Streamable HTTP, Sending Messages to the Server, item 6: "Disconnection **SHOULD NOT** be interpreted as the
+        client cancelling its request").
+        """
+        if not batch.elements:
+            # Sending Messages to the Server, item 4: only notifications or responses get 202 with no body
+            return json_response(None, HTTPStatus.ACCEPTED)
+        if self.json_response:
+            # Each response in its request's place; the requests' notifications are dropped
+            responses = await run_all(
+                [self._answer_element(request, element, batch.served_version) for element in batch.elements]
+            )
+            return json_batch_response(responses)
+        return await respond_batch(
+            request,
+            [
+                functools.partial(self._answer_element, request, element, batch.served_version)
+                for element in batch.elements
+            ],
+        )
+
+    async def _answer_element(
+        self,
+        request: web.Request,
+        element: JSONRPCRequest | JSONRPCError,
+        served_version: str,
+        send_notification: NotificationSink | None = None,
+        method_found: Callable[[], None] | None = None,
+    ) -> JSONRPCResponse | JSONRPCError:
+        """The response to one element of a batch: the error admission answered it with, or its request's."""
+        if isinstance(element, JSONRPCError):
+            return element
+        return await self._handle_until_disconnect(
+            request,
+            self._handle_element(request, element, served_version, send_notification, method_found),
+            disconnect_cancels=VERSION_RULES[served_version].disconnect_cancels,
+        )
+
+    async def _handle_element(
+        self,
+        request: web.Request,
+        element: JSONRPCRequest,
+        served_version: str,
+        send_notification: NotificationSink | None,
+        method_found: Callable[[], None] | None,
+    ) -> JSONRPCResponse | JSONRPCError:
+        """Handle one request of a batch, in the task ``_handle_until_disconnect`` runs it in.
+
+        A request that ends with ``CancelledError`` though this manager did not cancel its task, as a tool awaiting a
+        future someone else cancelled or cancelling its own task does, gets ``-32603``: the batch's other responses
+        still go out. Shutdown or a cancelled handler cancels this task through ``_cancel``, and that cancellation
+        propagates.
+        """
+        try:
+            return await self.server.handle_request(
+                element,
+                served_version,
+                http_request=request,
+                send_notification=send_notification,
+                method_found=method_found,
+            )
+        except asyncio.CancelledError:
+            # Not task.cancelling(): that counts the tool's own cancels too, as of its own task
+            if asyncio.current_task() in self._cancelled:
+                raise
+            logger.warning("Request %r of a batch was cancelled on its own", element.id)
+            return JSONRPCError(id=element.id, error=ErrorData(code=INTERNAL_ERROR, message="Request cancelled"))
