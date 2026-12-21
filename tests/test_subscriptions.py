@@ -23,6 +23,7 @@ from .utils import no_task_left, rpc_headers, rpc_params, run_on_default_runner
 
 PATH = "/mcp"
 MODERN = "2026-07-28"
+# Spelled out, not imported: the test pins the key the spec names
 SUBSCRIPTION_ID_META_KEY = "io.modelcontextprotocol/subscriptionId"
 # Short enough that a test sees pings and the close without waiting aiohttp-sse's default 15 s
 PING_INTERVAL = 0.05
@@ -174,7 +175,9 @@ async def test_shutdown_ends_the_subscription_with_its_completion_result(
 
 @pytest.mark.parametrize("json_response", [False, True])
 @pytest.mark.parametrize("notifications", [None, [], "all", True], ids=["missing", "list", "string", "bool"])
-async def test_listen_without_a_notifications_object_gets_invalid_params(notifications: Any, json_response: bool) -> None:
+async def test_listen_without_a_notifications_object_gets_invalid_params(
+    notifications: Any, json_response: bool
+) -> None:
     """The spec names no error for a request without a filter; -32602 is this project's choice (#181)."""
     app = build_mcp_app(AiohttpMCP(), path=PATH, json_response=json_response)
     async with TestClient(TestServer(app)) as http:

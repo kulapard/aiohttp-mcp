@@ -144,8 +144,9 @@ class MCPServer:
         """Accept a ``subscriptions/listen`` request, or refuse it with ``-32602`` if it has no ``notifications``.
 
         None for any other request, and for ``subscriptions/listen`` at a version without it: ``handle_request``
-        answers those. The server supports no notification type yet (#189), so the acknowledgement grants none:
-        Subscriptions, Acknowledgment: "Notification types the server does not support are omitted."
+        answers those. Call it before ``handle_request``, which answers ``-32601`` to every ``subscriptions/listen``.
+        The server supports no notification type yet (#189), so the acknowledgement grants none: Subscriptions,
+        Acknowledgment: "Notification types the server does not support are omitted."
         """
         if request.method != SUBSCRIPTIONS_LISTEN or not VERSION_RULES[served_version].subscriptions:
             return None

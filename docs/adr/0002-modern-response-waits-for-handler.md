@@ -18,3 +18,4 @@ Two errors change the status: `-32601` gets 404, and `-32021`, for a client capa
 - No handler returns `-32021` yet. Whatever adds it, such as input requests, must find the missing capability before the timer starts, as the dispatcher finds `-32601`.
 - Legacy responses wait the same way, so one path serves every version. Their errors keep status 200: a client of a legacy version must accept either content type (2025-11-25, Streamable HTTP, Sending Messages, item 5), and that revision ties no status to an error code.
 - Once the stream is open, a later error goes out as an SSE event under status 200. Neither `-32601` nor `-32021` can come that late.
+- A 2026-07-28 `subscriptions/listen` is always an SSE stream, also with `json_response=True`: a subscription is a stream of messages that outlives its first one (#181). Its first message is the acknowledgement, so it opens with 200 at once; a request refused with `-32602` gets its error as `application/json`.

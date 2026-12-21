@@ -91,38 +91,45 @@ async def sse_stream(
     return sse
 
 
-async def subscription_stream(
-    request: web.Request, subscription: Subscription, open_streams: set[EventSourceResponse]
-) -> web.StreamResponse:
-    """Open a subscription's SSE stream, send its acknowledgement, and keep the stream open until it ends.
+class SubscriptionStreams:
+    """The SSE streams of the subscriptions open now, so that application shutdown can end them.
 
-    The client ends the subscription by closing the stream (Subscriptions, Cancellation): aiohttp-sse's pings,
-    which keep the connection alive meanwhile, find that out at the next ping, and nothing more is sent. The
-    server ends it with ``end_subscriptions``, and the stream then gets the completion result.
+    Not session state (ADR 0003): a stream is here only while its subscription lasts.
     """
-    async with sse_response(request, headers=SSE_HEADERS, allow_all_methods=True) as sse:
-        open_streams.add(sse)
-        try:
-            if await _send(sse, subscription.acknowledgement):
-                await sse.wait()
-        finally:
-            ended_by_server = sse not in open_streams
-            open_streams.discard(sse)
-        if ended_by_server:
-            await _send(sse, subscription.completion)
-    return sse
 
+    def __init__(self) -> None:
+        # A stream leaves the set when its subscription ends; one ``end_all`` took out was ended by the server
+        self._open: set[EventSourceResponse] = set()
 
-def end_subscriptions(open_streams: set[EventSourceResponse]) -> None:
-    """End every subscription in ``open_streams``: each stream sends its completion result and closes.
+    async def serve(self, request: web.Request, subscription: Subscription) -> web.StreamResponse:
+        """Open the subscription's SSE stream, send its acknowledgement, and keep the stream open until it ends.
 
-    Subscriptions, Graceful Closure: "When the server ends a subscription on its own initiative (for example,
-    during shutdown), it **SHOULD** respond to the original ``subscriptions/listen`` request with a completion
-    result before closing the stream."
-    """
-    while open_streams:
-        # Out of the set marks the stream as ended by the server; stopping its pings ends its wait
-        open_streams.pop().stop_streaming()
+        The client ends the subscription by closing the stream (Subscriptions, Cancellation): aiohttp-sse's pings,
+        which keep the connection alive meanwhile, find that out at the next ping, and nothing more is sent. The
+        server ends it with ``end_all``, and the stream then gets the completion result.
+        """
+        async with sse_response(request, headers=SSE_HEADERS, allow_all_methods=True) as sse:
+            self._open.add(sse)
+            try:
+                if await _send(sse, subscription.acknowledgement):
+                    await sse.wait()
+            finally:
+                ended_by_server = sse not in self._open
+                self._open.discard(sse)
+            if ended_by_server:
+                await _send(sse, subscription.completion)
+        return sse
+
+    def end_all(self) -> None:
+        """End every open subscription: each stream sends its completion result and closes.
+
+        Subscriptions, Graceful Closure: "When the server ends a subscription on its own initiative (for example,
+        during shutdown), it **SHOULD** respond to the original ``subscriptions/listen`` request with a completion
+        result before closing the stream."
+        """
+        while self._open:
+            # Stopping its pings ends the stream's wait
+            self._open.pop().stop_streaming()
 
 
 async def _send(sse: EventSourceResponse, message: JSONRPCNotification | JSONRPCResponse) -> bool:
