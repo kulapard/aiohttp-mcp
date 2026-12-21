@@ -971,6 +971,8 @@ BUILDER_LOCALS = [
     "adapter",
     "annotation",
     "argument",
+    "arguments",
+    "built",
     "caller",
     "e",
     "fn",

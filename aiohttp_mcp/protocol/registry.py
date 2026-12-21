@@ -558,20 +558,10 @@ def _build_output_adapter(
     if _read_through(return_type, set()) in _TEXT_LIKE_TYPES:
         return None, None, None
 
-    try:
-        adapter = _type_adapter(annotation, namespace)
-        schema = adapter.json_schema(mode="serialization")
-    except PydanticUndefinedAnnotation as e:
-        # Decision of 2026-12-21 (issue #217): refused, where it once got the schema of a name registry.py imports
-        raise InvalidSignature(f"Unable to resolve the return annotation of {name!r}: {e.message}") from e
-    except Exception:
-        logger.warning(
-            "Could not generate outputSchema for '%s' with return annotation %r",
-            getattr(fn, "__qualname__", fn),
-            annotation,
-            exc_info=True,
-        )
+    built = _adapter_and_schema(annotation, namespace, fn, name)
+    if built is None:
         return None, None, None
+    adapter, schema = built
 
     # Content blocks are the tool's content, not a value to describe with a schema
     if _returns_content_blocks(return_type, adapter.core_schema):
@@ -587,6 +577,30 @@ def _build_output_adapter(
     serialization_adapter = adapter if (is_model or is_dc) else None
 
     return schema, serialization_adapter, adapter
+
+
+def _adapter_and_schema(
+    annotation: Any, namespace: dict[str, Any], fn: Callable[..., Any], name: str
+) -> tuple[TypeAdapter[Any], dict[str, Any]] | None:
+    """The adapter of ``annotation`` and the JSON Schema of what it serializes, or None where pydantic builds neither.
+
+    Raises ``InvalidSignature`` for a name pydantic reads in the annotation and cannot resolve. Any other
+    failure is logged as a warning, and the tool ``name`` then registers without an ``outputSchema``.
+    """
+    try:
+        adapter = _type_adapter(annotation, namespace)
+        return adapter, adapter.json_schema(mode="serialization")
+    except PydanticUndefinedAnnotation as e:
+        # Decision of 2026-12-21 (issue #217): refused, where it once got the schema of a name registry.py imports
+        raise InvalidSignature(f"Unable to resolve the return annotation of {name!r}: {e.message}") from e
+    except Exception:
+        logger.warning(
+            "Could not generate outputSchema for '%s' with return annotation %r",
+            getattr(fn, "__qualname__", fn),
+            annotation,
+            exc_info=True,
+        )
+        return None
 
 
 def _check_version(version: str) -> None:
