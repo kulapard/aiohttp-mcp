@@ -1,3 +1,4 @@
+import logging
 from collections.abc import Callable
 from typing import Any
 
@@ -365,17 +366,35 @@ def test_version_that_is_not_a_string_raises_at_construction() -> None:
         AiohttpMCP(version=version)
 
 
-async def test_three_positionals_and_every_keyword() -> None:
-    """name, instructions and debug stay positional, at the places 0.7.x had them; the rest are keywords."""
-    mcp = AiohttpMCP(
-        "weather",
-        "Use the tools",
-        False,
-        warn_on_duplicate_resources=True,
-        warn_on_duplicate_tools=True,
-        warn_on_duplicate_prompts=True,
-        version="2.3.4",
-    )
+async def test_three_positionals_and_every_keyword(caplog: pytest.LogCaptureFixture) -> None:
+    """name, instructions and debug stay positional, at the places 0.7.x had them; the rest are keywords.
+
+    The flags differ from each other and debug from its default, so each one shows where it went."""
+    package_logger = logging.getLogger("aiohttp_mcp")
+    previous_level = package_logger.level
+    try:
+        mcp = AiohttpMCP(
+            "weather",
+            "Use the tools",
+            True,
+            warn_on_duplicate_resources=False,
+            warn_on_duplicate_tools=True,
+            warn_on_duplicate_prompts=False,
+            version="2.3.4",
+        )
+        assert package_logger.level == logging.DEBUG
+    finally:
+        package_logger.setLevel(previous_level)
+
+    def forecast() -> str:
+        return "sunny"
+
+    with caplog.at_level(logging.WARNING, logger="aiohttp_mcp"):
+        for _ in range(2):
+            mcp.add_tool(forecast)
+            mcp.add_resource(forecast, "weather://forecast")
+            mcp.add_prompt(forecast)
+    assert [record.getMessage() for record in caplog.records] == ["Tool 'forecast' is already registered, overwriting"]
     assert (mcp.server.name, mcp.server.version) == ("weather", "2.3.4")
 
     response = await mcp.server.handle_request(JSONRPCRequest(id=1, method="server/discover"), "2026-07-28")
