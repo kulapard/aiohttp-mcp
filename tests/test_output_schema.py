@@ -626,8 +626,10 @@ OWN_TYPED_DICT_TOOLS = [
 ]
 
 
-def own_typed_dict_tool(class_name: str, annotation: str) -> Callable[..., Any]:
-    namespace: dict[str, Any] = {"Annotated": Annotated, "Field": Field, "TypedDict": typing_extensions.TypedDict}
+def own_typed_dict_tool(
+    class_name: str, annotation: str, typed_dict: Any = typing_extensions.TypedDict
+) -> Callable[..., Any]:
+    namespace: dict[str, Any] = {"Annotated": Annotated, "Field": Field, "TypedDict": typed_dict}
     exec(
         f"class {class_name}(TypedDict):\n"
         "    text: str\n"
@@ -694,17 +696,8 @@ async def test_annotated_metadata_shapes_the_schema_of_a_forward_reference() -> 
 async def test_forward_reference_to_a_typing_typed_dict_before_python_3_12_has_no_output_schema(
     version: str, caplog: pytest.LogCaptureFixture
 ) -> None:
-    namespace: dict[str, Any] = {"Annotated": Annotated, "TypedDict": TypedDict}
-    exec(
-        "class TextContent(TypedDict):\n"
-        "    text: str\n"
-        "\n"
-        "async def own() -> Annotated['TextContent', 'note']:\n"
-        "    return {'text': 'hi'}\n",
-        namespace,
-    )
     registry = Registry()
-    registry.register_tool(namespace["own"])
+    registry.register_tool(own_typed_dict_tool("TextContent", "Annotated['TextContent', 'note']", TypedDict))
 
     tools = await registry.list_tools(version)
     assert tools[0].outputSchema is None
