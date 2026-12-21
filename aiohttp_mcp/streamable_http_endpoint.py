@@ -207,45 +207,7 @@ class StreamableHTTPEndpoint:
                 logger.debug("Ignoring a posted %s", type(rpc_request).__name__)
                 return json_response(None, HTTPStatus.ACCEPTED)
             rpc_request_id = rpc_request.id
-
-            served_version = decision.served_version
-            disconnect_cancels = VERSION_RULES[served_version].disconnect_cancels
-            subscription = self.server.open_subscription(rpc_request, served_version)
-            if isinstance(subscription, JSONRPCError):
-                return json_response(subscription, response_status(subscription, served_version))
-            if subscription is not None:
-                # Always SSE, also in JSON mode: its acknowledgement opens the stream, which carries the completion
-                # result when the subscription ends
-                return await respond(
-                    request,
-                    lambda send, method_found: self._handle_until_disconnect(
-                        request, self._listen(request, subscription, send), disconnect_cancels=disconnect_cancels
-                    ),
-                    served_version,
-                )
-            if self.json_response:
-                # A JSON response carries only the response: the request's notifications are dropped
-                response = await self._handle_until_disconnect(
-                    request,
-                    self.server.handle_request(rpc_request, served_version, http_request=request),
-                    disconnect_cancels=disconnect_cancels,
-                )
-                return json_response(response, response_status(response, served_version))
-            return await respond(
-                request,
-                lambda send, method_found: self._handle_until_disconnect(
-                    request,
-                    self.server.handle_request(
-                        rpc_request,
-                        served_version,
-                        http_request=request,
-                        send_notification=send,
-                        method_found=method_found,
-                    ),
-                    disconnect_cancels=disconnect_cancels,
-                ),
-                served_version,
-            )
+            return await self._handle_single(request, rpc_request, decision.served_version)
         except Exception as err:
             logger.exception("Error handling POST request")
             return error_response(
@@ -254,6 +216,51 @@ class StreamableHTTPEndpoint:
                 INTERNAL_ERROR,
                 request_id=rpc_request_id,
             )
+
+    async def _handle_single(
+        self, request: web.Request, rpc_request: JSONRPCRequest, served_version: str
+    ) -> web.StreamResponse:
+        """Handle a request that is not in a batch: a subscription, or a request answered as JSON or by ``respond``.
+
+        ``handle_request`` answers what this raises with 500.
+        """
+        disconnect_cancels = VERSION_RULES[served_version].disconnect_cancels
+        subscription = self.server.open_subscription(rpc_request, served_version)
+        if isinstance(subscription, JSONRPCError):
+            return json_response(subscription, response_status(subscription, served_version))
+        if subscription is not None:
+            # Always SSE, also in JSON mode: its acknowledgement opens the stream, which carries the completion
+            # result when the subscription ends
+            return await respond(
+                request,
+                lambda send, method_found: self._handle_until_disconnect(
+                    request, self._listen(request, subscription, send), disconnect_cancels=disconnect_cancels
+                ),
+                served_version,
+            )
+        if self.json_response:
+            # A JSON response carries only the response: the request's notifications are dropped
+            response = await self._handle_until_disconnect(
+                request,
+                self.server.handle_request(rpc_request, served_version, http_request=request),
+                disconnect_cancels=disconnect_cancels,
+            )
+            return json_response(response, response_status(response, served_version))
+        return await respond(
+            request,
+            lambda send, method_found: self._handle_until_disconnect(
+                request,
+                self.server.handle_request(
+                    rpc_request,
+                    served_version,
+                    http_request=request,
+                    send_notification=send,
+                    method_found=method_found,
+                ),
+                disconnect_cancels=disconnect_cancels,
+            ),
+            served_version,
+        )
 
     async def _handle_batch(self, request: web.Request, batch: AdmittedBatch) -> web.StreamResponse:
         """Handle the requests of a batch concurrently, and answer each.
