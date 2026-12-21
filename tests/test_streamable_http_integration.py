@@ -141,7 +141,7 @@ class TestOneHandlerPerRequest:
         call["params"] = rpc_params(protocol_version, call["params"])
         call["params"].setdefault("_meta", {})["progressToken"] = "progress"
         async with TestClient(TestServer(app)) as http:
-            response = await http.post(TEST_PATH, json=call, headers=rpc_headers(protocol_version))
+            response = await http.post(TEST_PATH, json=call, headers=rpc_headers(protocol_version, call))
             body = await response.text()
 
         assert (response.status, response.content_type) == (HTTPStatus.OK, CONTENT_TYPE_SSE)
