@@ -18,7 +18,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from .protocol.models import (
     CLIENT_CAPABILITIES_META_KEY,
-    DEFAULT_NEGOTIATED_VERSION,
+    DEFAULT_SERVED_VERSION,
     HEADER_MISMATCH,
     INVALID_PARAMS,
     INVALID_REQUEST,
@@ -84,7 +84,7 @@ class AdmittedBatch:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Refused:
-    """A request the server refuses: the transport answers it with ``status`` and ``error``.
+    """A request the server refuses: the endpoint answers it with ``status`` and ``error``.
 
     ``request_id`` is the id of the refused JSON-RPC request, or None when the message is a notification
     or a response, or admission could not read it: the error then has no id.
@@ -105,8 +105,8 @@ async def admit(request: web.Request, supported_versions: list[str]) -> Admitted
     if refused is not None:
         return refused
 
-    body = await request.text()
-    if len(body) > MAXIMUM_MESSAGE_SIZE:
+    body = await _read_body(request)
+    if body is None:
         return _refused(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Payload Too Large: Message exceeds maximum size")
 
     try:
@@ -249,7 +249,7 @@ def _served_version(request: web.Request, supported_versions: list[str], request
     2026-07-28, Streamable HTTP, Protocol Version Header: a server that supports clients
     earlier than 2025-06-18 "MAY treat a request that omits the header as protocol version 2025-03-26".
     """
-    values = request.headers.getall(MCP_PROTOCOL_VERSION_HEADER, [DEFAULT_NEGOTIATED_VERSION])
+    values = request.headers.getall(MCP_PROTOCOL_VERSION_HEADER, [DEFAULT_SERVED_VERSION])
     if len(values) > 1:
         # Admission would serve the first and a gateway may read the last: a 2026-07-28 request whose Mcp-Method and
         # Mcp-Name it trusts would then be served at a legacy version that does not check them
@@ -397,6 +397,19 @@ def _accepts_sse(request: web.Request) -> bool:
 
 def _accepted_types(request: web.Request) -> list[str]:
     return [media_type.strip() for media_type in request.headers.get("accept", "").split(",")]
+
+
+async def _read_body(request: web.Request) -> str | None:
+    """The body of ``request``, or None when it is larger than the server takes.
+
+    aiohttp enforces the application's ``client_max_size`` (1 MiB by default) while it reads the body, before
+    ``MAXIMUM_MESSAGE_SIZE`` can be checked.
+    """
+    try:
+        body = await request.text()
+    except web.HTTPRequestEntityTooLarge:
+        return None
+    return None if len(body) > MAXIMUM_MESSAGE_SIZE else body
 
 
 def _is_json_content(request: web.Request) -> bool:

@@ -9,7 +9,7 @@ import pytest
 
 from aiohttp_mcp.protocol.context import Context, get_current_context
 from aiohttp_mcp.protocol.models import (
-    DEFAULT_NEGOTIATED_VERSION,
+    DEFAULT_SERVED_VERSION,
     INTERNAL_ERROR,
     INVALID_PARAMS,
     LATEST_PROTOCOL_VERSION,
@@ -25,7 +25,7 @@ from aiohttp_mcp.protocol.server import MCPServer
 
 
 async def _run_request_with_notifications(
-    server: MCPServer, request: JSONRPCRequest, version: str = DEFAULT_NEGOTIATED_VERSION
+    server: MCPServer, request: JSONRPCRequest, version: str = DEFAULT_SERVED_VERSION
 ) -> tuple[dict[str, Any], list[JSONRPCNotification]]:
     """Helper: handle a request and return (response_result, notifications)."""
     notifications: list[JSONRPCNotification] = []
@@ -38,7 +38,7 @@ async def _run_request_with_notifications(
 
 
 async def _run_request(
-    server: MCPServer, request: JSONRPCRequest, version: str = DEFAULT_NEGOTIATED_VERSION
+    server: MCPServer, request: JSONRPCRequest, version: str = DEFAULT_SERVED_VERSION
 ) -> dict[str, Any]:
     """Helper: handle a single request and return the response result."""
     return _result(await server.handle_request(request, version))
@@ -156,7 +156,7 @@ class TestMethodFound:
         registry.register_tool(noted)
         await MCPServer(registry=registry).handle_request(
             JSONRPCRequest(id=1, method="tools/call", params={"name": "noted", "arguments": {}}),
-            DEFAULT_NEGOTIATED_VERSION,
+            DEFAULT_SERVED_VERSION,
             method_found=lambda: events.append("found"),
         )
 
@@ -164,7 +164,7 @@ class TestMethodFound:
 
     @pytest.mark.parametrize(
         ("method", "version"),
-        [("no/such/method", DEFAULT_NEGOTIATED_VERSION), ("server/discover", "2025-11-25"), ("ping", "2026-07-28")],
+        [("no/such/method", DEFAULT_SERVED_VERSION), ("server/discover", "2025-11-25"), ("ping", "2026-07-28")],
     )
     async def test_not_reported_for_an_unknown_method(self, server: MCPServer, method: str, version: str) -> None:
         events: list[str] = []

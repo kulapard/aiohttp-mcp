@@ -23,10 +23,10 @@ from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 from aiohttp_mcp import AiohttpMCP, build_mcp_app
 from aiohttp_mcp.admission import Admitted, AdmittedBatch, Refused, admit
 from aiohttp_mcp.protocol.models import (
-    HANDSHAKE_PROTOCOL_VERSIONS,
     HEADER_MISMATCH,
     INVALID_PARAMS,
     INVALID_REQUEST,
+    LEGACY_PROTOCOL_VERSIONS,
     PARSE_ERROR,
     SUPPORTED_PROTOCOL_VERSIONS,
     UNSUPPORTED_PROTOCOL_VERSION,
@@ -129,6 +129,9 @@ class Case:
     headers: Mapping[str, str] | list[tuple[str, str]] = field(default_factory=lambda: rpc_headers("2025-11-25"))
     body: Any = None
     supported_versions: list[str] = field(default_factory=lambda: SUPPORTED_PROTOCOL_VERSIONS)
+    # Above MAXIMUM_MESSAGE_SIZE, so that admission's own size check is reached; a case of aiohttp's default
+    # (1 MiB) sets it
+    client_max_size: int = 2**24
 
 
 def build_request(case: Case) -> web.Request:
@@ -136,8 +139,9 @@ def build_request(case: Case) -> web.Request:
     payload = StreamReader(mock.Mock(), 2**16, loop=asyncio.get_running_loop())
     payload.feed_data(body)
     payload.feed_eof()
-    # aiohttp refuses bodies over client_max_size itself: raise it so admission sees the oversized ones
-    return make_mocked_request("POST", PATH, headers=case.headers, payload=payload, client_max_size=2**24)
+    return make_mocked_request(
+        "POST", PATH, headers=case.headers, payload=payload, client_max_size=case.client_max_size
+    )
 
 
 def with_params(message: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
@@ -245,6 +249,14 @@ class StartsWith:
             id="post-over-4-mib",
         ),
         pytest.param(
+            # aiohttp's default client_max_size, which request.text() enforces before admission's own check
+            Case(body=b" " * (1024**2 + 1), client_max_size=1024**2),
+            refused(
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE, INVALID_REQUEST, "Payload Too Large: Message exceeds maximum size"
+            ),
+            id="post-over-the-application-s-client-max-size",
+        ),
+        pytest.param(
             Case(body=b"{not json"),
             refused(HTTPStatus.BAD_REQUEST, PARSE_ERROR, StartsWith("Parse error: ")),
             id="post-not-json-text",
@@ -260,7 +272,7 @@ class StartsWith:
             id="post-unsupported-version",
         ),
         pytest.param(
-            Case(headers=rpc_headers("2026-07-28"), body=TOOLS_LIST, supported_versions=HANDSHAKE_PROTOCOL_VERSIONS),
+            Case(headers=rpc_headers("2026-07-28"), body=TOOLS_LIST, supported_versions=LEGACY_PROTOCOL_VERSIONS),
             refused(
                 HTTPStatus.BAD_REQUEST,
                 UNSUPPORTED_PROTOCOL_VERSION,

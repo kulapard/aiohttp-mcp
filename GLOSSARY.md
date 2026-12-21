@@ -24,6 +24,10 @@ _Avoid_: accepted versions, advertised versions
 
 ### Serving
 
+**Endpoint**:
+The one HTTP path at which an application serves MCP, the specification's MCP endpoint, and `StreamableHTTPEndpoint`, which serves it: it answers POST, and every other HTTP method with 405.
+_Avoid_: session manager, handler (aiohttp's request handler)
+
 **Subscription**:
 A `subscriptions/listen` request together with the stream of notifications the server sends for it; it lasts until either side closes the stream.
 _Avoid_: listen stream, GET stream

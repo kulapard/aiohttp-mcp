@@ -22,7 +22,7 @@ INVALID_REQUEST: int = -32600
 METHOD_NOT_FOUND: int = -32601
 INVALID_PARAMS: int = -32602
 INTERNAL_ERROR: int = -32603
-# 2025-xx only: 2026-07-28 answers an unknown resource with INVALID_PARAMS
+# Legacy versions only: 2026-07-28 answers an unknown resource with INVALID_PARAMS
 RESOURCE_NOT_FOUND: int = -32002
 # 2026-07-28 error codes; UnsupportedProtocolVersion was renumbered from -32004
 # (see https://modelcontextprotocol.io/specification/2026-07-28/changelog)
@@ -131,7 +131,7 @@ VERSION_RULES: dict[str, VersionRules] = {
 LATEST_PROTOCOL_VERSION: str = "2025-11-25"
 # Revisions without initialize: each request carries its version in params["_meta"]
 MODERN_PROTOCOL_VERSIONS: list[str] = [version for version, rules in VERSION_RULES.items() if rules.request_meta]
-HANDSHAKE_PROTOCOL_VERSIONS: list[str] = [version for version, rules in VERSION_RULES.items() if not rules.request_meta]
+LEGACY_PROTOCOL_VERSIONS: list[str] = [version for version, rules in VERSION_RULES.items() if not rules.request_meta]
 SUPPORTED_PROTOCOL_VERSIONS: list[str] = list(VERSION_RULES)
 # 2026-07-28 request fields, required in every request's params["_meta"]
 PROTOCOL_VERSION_META_KEY: str = "io.modelcontextprotocol/protocolVersion"
@@ -150,8 +150,8 @@ SUBSCRIPTION_ID_META_KEY: str = "io.modelcontextprotocol/subscriptionId"
 CACHEABLE_METHODS: frozenset[str] = frozenset(
     {"server/discover", "tools/list", "prompts/list", "resources/list", "resources/templates/list", "resources/read"}
 )
-# Assumed when a request carries no MCP-Protocol-Version header and no handshake preceded it
-DEFAULT_NEGOTIATED_VERSION: str = "2025-03-26"
+# The served version of a request without an MCP-Protocol-Version header (GLOSSARY.md, Served version)
+DEFAULT_SERVED_VERSION: str = "2025-03-26"
 MCP_PROTOCOL_VERSION_HEADER: str = "mcp-protocol-version"
 MCP_METHOD_HEADER: str = "Mcp-Method"
 MCP_NAME_HEADER: str = "Mcp-Name"

@@ -21,7 +21,7 @@ from aiohttp_mcp import (
     build_mcp_app,
     setup_mcp_subapp,
     streamable_http,
-    streamable_http_manager,
+    streamable_http_endpoint,
 )
 from aiohttp_mcp.protocol.models import INVALID_PARAMS, METHOD_NOT_FOUND, SERVER_INFO_META_KEY
 
@@ -36,7 +36,7 @@ SUBSCRIPTION_ID_META_KEY = "io.modelcontextprotocol/subscriptionId"
 @pytest.fixture(autouse=True)
 def check_often(monkeypatch: pytest.MonkeyPatch) -> None:
     """Check that the client is still there often enough that a test does not wait for it."""
-    monkeypatch.setattr(streamable_http_manager, "CONNECTION_CHECK_INTERVAL", 0.05)
+    monkeypatch.setattr(streamable_http_endpoint, "CONNECTION_CHECK_INTERVAL", 0.05)
 
 
 class FastPings(EventSourceResponse):
@@ -140,14 +140,14 @@ async def test_stream_stays_open_with_pings_until_the_client_closes_it(monkeypat
             await handled.wait()
         assert await no_task_left(before)
         assert open_subscriptions(builder) == 0
-        # The manager cancelled the request: it keeps no record of that either
-        manager = builder._session_manager
-        assert (manager._running, manager._cancelled) == ({}, set())
+        # The endpoint cancelled the request: it keeps no record of that either
+        endpoint = builder._endpoint
+        assert (endpoint._running, endpoint._cancelled) == ({}, set())
 
 
 def open_subscriptions(builder: AppBuilder) -> int:
     """How many subscriptions ``builder`` remembers: none once they have ended (ADR 0003)."""
-    return len(builder._session_manager._subscriptions)
+    return len(builder._endpoint._subscriptions)
 
 
 async def start(app: web.Application, shutdown_timeout: float = 10.0) -> tuple[web.AppRunner, str]:

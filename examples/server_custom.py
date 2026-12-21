@@ -26,15 +26,11 @@ async def get_time(timezone: str) -> str:
     return datetime.datetime.now(tz).isoformat()
 
 
-app = app_builder.build()
-
-# Override the default route with our custom handler
-# Note: This replaces the auto-configured routes from build()
-# For more control, build the app manually:
-# app = web.Application()
-# app.router.add_route("*", "/mcp", custom_handler)
-# # End subscriptions and cancel the requests still running at shutdown, before the app's own clean-up
-# # (build() does this)
-# app_builder.end_requests_on_shutdown(app)
+# Route the MCP path to the custom handler instead of calling app_builder.build()
+app = web.Application()
+app.router.add_route("*", app_builder.path, custom_handler)
+# build() would do this: end subscriptions and cancel the requests still running at shutdown, before the app's own
+# clean-up
+app_builder.end_requests_on_shutdown(app)
 
 web.run_app(app)

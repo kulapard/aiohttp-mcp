@@ -1,4 +1,4 @@
-"""Streamable HTTP handler for MCP servers.
+"""The MCP endpoint of the Streamable HTTP transport.
 
 Serves each POST request in one handler and keeps no state between requests (ADR 0003).
 """
@@ -50,11 +50,12 @@ def _cancelled_on_disconnect(request: web.Request) -> bool:
     return exception is not None and not isinstance(exception, asyncio.CancelledError)
 
 
-class StreamableHTTPSessionManager:
-    """Serves each POST request in one handler: admission, then ``MCPServer``, then a JSON or SSE response.
+class StreamableHTTPEndpoint:
+    """The MCP endpoint (Streamable HTTP): serves each POST request in one handler, which runs admission, then
+    ``MCPServer``, then a JSON or SSE response.
 
-    Every other HTTP method gets 405: without sessions there is no standalone GET stream
-    and nothing for DELETE to end (ADR 0003).
+    It keeps no sessions (ADR 0003), only the requests and subscriptions that are running. Every other HTTP method
+    gets 405: without sessions there is no standalone GET stream and nothing for DELETE to end.
     """
 
     def __init__(self, server: MCPServer, json_response: bool = False) -> None:
@@ -64,7 +65,7 @@ class StreamableHTTPSessionManager:
         # (request.match_info.apps): cancel_requests(app) ends them, and a legacy request that runs on after aiohttp
         # cancelled its handler has no other reference (asyncio keeps only weak ones)
         self._running: dict[asyncio.Task[JSONRPCResponse | JSONRPCError], tuple[web.Application, ...]] = {}
-        # The tasks of _running this manager has cancelled: a second cancel from it would interrupt the tool's own
+        # The tasks of _running this endpoint has cancelled: a second cancel from it would interrupt the tool's own
         # clean-up, as when aiohttp has cancelled the handler at shutdown and the application's clean-up follows
         self._cancelled: set[asyncio.Task[JSONRPCResponse | JSONRPCError]] = set()
         # The open subscriptions, each by the event that ends it, with the applications its request was routed
@@ -307,7 +308,7 @@ class StreamableHTTPSessionManager:
     ) -> JSONRPCResponse | JSONRPCError:
         """Handle one request of a batch, in the task ``_handle_until_disconnect`` runs it in.
 
-        A request that ends with ``CancelledError`` though this manager did not cancel its task, as a tool awaiting a
+        A request that ends with ``CancelledError`` though this endpoint did not cancel its task, as a tool awaiting a
         future someone else cancelled or cancelling its own task does, gets ``-32603``: the batch's other responses
         still go out. Shutdown or a cancelled handler cancels this task through ``_cancel``, and that cancellation
         propagates.

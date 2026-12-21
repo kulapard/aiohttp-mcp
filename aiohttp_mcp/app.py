@@ -5,7 +5,7 @@ from aiohttp import web
 
 from .core import AiohttpMCP
 from .origin import OriginCheck
-from .streamable_http_manager import StreamableHTTPSessionManager
+from .streamable_http_endpoint import StreamableHTTPEndpoint
 from .utils.discover import discover_modules
 
 __all__ = ["AppBuilder", "build_mcp_app", "setup_mcp_subapp"]
@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 class AppBuilder:
     """Aiohttp application builder for MCP server (Streamable HTTP transport)."""
 
-    __slots__ = ("_mcp", "_origin_check", "_path", "_session_manager")
+    __slots__ = ("_endpoint", "_mcp", "_origin_check", "_path")
 
     def __init__(
         self,
@@ -30,7 +30,7 @@ class AppBuilder:
         self._path = path
         self._origin_check = OriginCheck(allowed_origins)
 
-        self._session_manager = StreamableHTTPSessionManager(server=self._mcp.server, json_response=json_response)
+        self._endpoint = StreamableHTTPEndpoint(server=self._mcp.server, json_response=json_response)
 
     @property
     def path(self) -> str:
@@ -74,10 +74,10 @@ class AppBuilder:
         """
 
         async def end_subscriptions(app: web.Application) -> None:
-            self._session_manager.end_subscriptions(app)
+            self._endpoint.end_subscriptions(app)
 
         async def cancel_requests(app: web.Application) -> None:
-            await self._session_manager.cancel_requests(app)
+            await self._endpoint.cancel_requests(app)
 
         app.on_shutdown.append(end_subscriptions)
         app.on_cleanup.insert(0, cancel_requests)
@@ -90,7 +90,7 @@ class AppBuilder:
         """
         if not self._origin_check.allows(request):
             return OriginCheck.forbidden()
-        return await self._session_manager.handle_request(request)
+        return await self._endpoint.handle_request(request)
 
 
 def build_mcp_app(
