@@ -8,9 +8,11 @@ import functools
 import inspect
 import json
 import types
+import typing
 from collections.abc import Callable, Iterator, Sequence
-from typing import Annotated, Any, ForwardRef, Literal, get_args, get_origin, get_type_hints
+from typing import Annotated, Any, ForwardRef, Literal, Union, get_args, get_origin, get_type_hints
 
+import typing_extensions  # not declared: every pydantic>=2.11.0,<3 requires it (2.11.0: >=4.12.2)
 from pydantic import BaseModel, ConfigDict, Field, WithJsonSchema, create_model
 from pydantic.errors import PydanticUndefinedAnnotation
 from pydantic.fields import FieldInfo
@@ -139,7 +141,13 @@ async def call_awaiting(fn: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
     return result
 
 
-# Rule 3 of #217: how to write what a string in a type position stood for
+# Rule 3 of #217: typing (Python 3.12+) and typing_extensions each have their own type alias class
+_TYPE_ALIASES = (typing_extensions.TypeAliasType, getattr(typing, "TypeAliasType", typing_extensions.TypeAliasType))
+# Rule 5 of #217: what rule 3 supports, and how to write what a string left in a type position stood for
+_SUPPORTED = (
+    "annotate with a class, None, Any, a generic of a class such as list[X], a union, Annotated, Literal, a type "
+    "alias or a NewType"
+)
 _FIXES = (
     "pass the class itself to a generic pydantic model, as in Box[Payload], and define a recursive alias as "
     'type JSON = ... (Python 3.12+) or JSON = TypeAliasType("JSON", "dict[str, JSON] | list[JSON] | str")'
@@ -153,8 +161,8 @@ def resolved_signature(fn: Callable[..., Any], label: str) -> inspect.Signature:
     callable it cannot read has no signature (#226). The strings left inside an annotation, such as the one of
     ``list["Payload"]``, are then evaluated in the globals of the tool module, the module of the function the
     signature comes from (``_signature_owner``), with the function's own type parameters (PEP 695). Whatever does
-    not resolve refuses ``fn``, and so does a string left in a type position (``_left_unresolved``). ``label`` names
-    what is registered in the error, as ``Tool 'name'``.
+    not resolve refuses ``fn``, and so does an annotation rule 3 of #217 does not support in a type position
+    (``_unsupported``). ``label`` names what is registered in the error, as ``Tool 'name'``.
     """
     try:
         signature = inspect.signature(fn, eval_str=True)
@@ -186,36 +194,66 @@ def _resolved(annotation: Any, place: str, globalns: dict[str, Any], type_params
         resolved = get_type_hints(holder, globalns, dict(type_params), include_extras=True)["annotation"]
     except Exception as e:  # any exception a string inside the annotation raises
         raise InvalidSignature(f"{place} {annotation!r} does not resolve in its tool module: {e}") from e
-    if (left := _left_unresolved(resolved)) is not None:
-        name = left.__forward_arg__ if isinstance(left, ForwardRef) else left
+    if (unsupported := _unsupported(resolved)) is None:
+        return resolved
+    if isinstance(unsupported, str | ForwardRef):
+        name = unsupported.__forward_arg__ if isinstance(unsupported, ForwardRef) else unsupported
         raise InvalidSignature(f"{place} keeps {name!r} as a string: {_FIXES}")
-    return resolved
+    raise InvalidSignature(f"{place} holds the unsupported annotation {unsupported!r}: {_SUPPORTED}")
 
 
-def _left_unresolved(annotation: Any) -> Any:
-    """The first ``str`` or ``ForwardRef`` in a type position of ``annotation``, or None (rule 3 of #217).
+def _unsupported(annotation: Any) -> Any:
+    """The first annotation in a type position of ``annotation`` that rule 3 of #217 does not support, or None.
 
-    ``get_type_hints`` leaves one in a recursive alias such as ``JSON = dict[str, "JSON"] | str``, and in the
-    parameters of a generic pydantic model, which is a class it does not look into.
+    Anything outside the list of ``_supported`` is refused without looking into it: a ``TypeVar`` is refused, not
+    checked through its bound. ``get_type_hints`` leaves a string in a recursive alias such as
+    ``JSON = dict[str, "JSON"] | str``, and in the parameters of a generic pydantic model, a class it does not look
+    into; neither is supported.
     """
-    if isinstance(annotation, str | ForwardRef):
+    if not _supported(annotation):
         return annotation
-    return next((left for arg in _type_arguments(annotation) if (left := _left_unresolved(arg)) is not None), None)
+    return next((found for arg in _type_arguments(annotation) if (found := _unsupported(arg)) is not None), None)
+
+
+def _supported(annotation: Any) -> bool:
+    """Whether rule 3 of #217 supports ``annotation`` itself, its type arguments aside.
+
+    A class, ``None`` or ``Any``; a generic whose origin is a class; a union, ``Annotated`` or ``Literal``; a type
+    alias or its parametrization; a ``NewType``. ``collections.abc.Callable`` is a class, but no ``Callable`` is
+    supported.
+    """
+    origin = get_origin(annotation)
+    return (
+        annotation is None
+        or annotation is Any
+        or _is_class(annotation)
+        or _is_class(origin)
+        or origin in (Annotated, Literal, Union)
+        or isinstance(annotation, typing.NewType)
+        or isinstance(annotation, _TYPE_ALIASES)
+        or isinstance(origin, _TYPE_ALIASES)
+    )
+
+
+def _is_class(form: Any) -> bool:
+    return isinstance(form, type) and form is not Callable
 
 
 def _type_arguments(annotation: Any) -> tuple[Any, ...]:
-    """The arguments of ``annotation`` in type positions: not ``Literal`` values or ``Annotated`` metadata.
+    """The arguments of ``annotation`` in type positions: not ``Literal`` values, ``Annotated`` metadata or the
+    ``...`` of ``tuple[X, ...]``.
 
     A generic pydantic model, such as ``Box["Payload"]``, keeps the parameters it was given as written.
     """
     model = getattr(annotation, "__pydantic_generic_metadata__", None) if isinstance(annotation, type) else None
     if model and model["origin"] is not None:
         return tuple(model["args"])
-    if get_origin(annotation) is Literal:
+    origin = get_origin(annotation)
+    if origin is Literal:
         return ()
-    if get_origin(annotation) is Annotated:
+    if origin is Annotated:
         return get_args(annotation)[:1]
-    return get_args(annotation)
+    return tuple(arg for arg in get_args(annotation) if not (origin is tuple and arg is Ellipsis))
 
 
 def _signature_owner(fn: Callable[..., Any]) -> Any:

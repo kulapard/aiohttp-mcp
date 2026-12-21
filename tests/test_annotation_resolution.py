@@ -528,21 +528,176 @@ async def test_field_does_not_resolve_in_the_tool_module(monkeypatch: pytest.Mon
     await assert_refused(monkeypatch, source, undefined_in_a_type("Icon"))
 
 
-# -- Row: def tool[T]() -> list["T"] --------------------------------------------------------------------------------
+# -- Rows: annotations rule 3 does not support ------------------------------------------------------------------------
 
 
-@pytest.mark.skipif(sys.version_info < (3, 12), reason="type parameter syntax needs Python 3.12")
-async def test_quoted_type_parameter_of_the_tool_gets_the_schema_of_the_parameter(
+def unsupported(place: str, annotation: str) -> str:
+    """The message of a refusal for an annotation rule 3 does not support, ``annotation`` a pattern."""
+    return re.escape(f"Tool 'own' {place} holds the unsupported annotation ") + annotation + SUPPORTED
+
+
+SUPPORTED = re.escape(
+    ": annotate with a class, None, Any, a generic of a class such as list[X], a union, Annotated, Literal, a type "
+    "alias or a NewType"
+)
+
+
+PEP_695 = pytest.mark.skipif(sys.version_info < (3, 12), reason="type parameter syntax needs Python 3.12")
+TYPE_VARIABLES = [
+    # Row: T = TypeVar("T", bound="Icon") with def echo(x: T) -> T (Codex review of #242): refused, its bound unread
+    pytest.param(
+        "T = TypeVar('T', bound='Icon')\n\ndef own(x: T) -> T:\n    return x\n",
+        "parameter x annotation",
+        id="quoted-bound",
+    ),
+    pytest.param(
+        ICON + "T = TypeVar('T', bound='Icon')\n\ndef own() -> T:\n    return {}\n",
+        "return annotation",
+        id="quoted-bound-of-a-module-class",
+    ),
+    pytest.param(
+        "T = TypeVar('T', 'Icon', int)\n\ndef own() -> T:\n    return 1\n", "return annotation", id="constraints"
+    ),
+    pytest.param(
+        "import typing_extensions\n\nT = typing_extensions.TypeVar('T', default='Icon')\n\n"
+        "def own() -> list[T]:\n    return []\n",
+        "return annotation",
+        id="default",
+    ),
+    # Row: def tool[T]() -> list["T"]
+    pytest.param("def own[T]() -> list['T']:\n    return []\n", "return annotation", marks=PEP_695, id="quoted"),
+    # Row: def own[T: Missing](x: T) -> T, whose bound raises NameError when it is read
+    pytest.param(
+        "def own[T: Missing](x: T) -> T:\n    return x\n",
+        "parameter x annotation",
+        marks=PEP_695,
+        id="bound-of-nothing",
+    ),
+    pytest.param(
+        PAYLOAD + "def own[T: Payload](x: T) -> int:\n    return 1\n",
+        "parameter x annotation",
+        marks=PEP_695,
+        id="bound-of-a-class",
+    ),
+    pytest.param(
+        "def own[T: list[T]](x: T) -> int:\n    return 1\n",
+        "parameter x annotation",
+        marks=PEP_695,
+        id="bound-of-itself",
+    ),
+]
+
+
+@pytest.mark.parametrize(("source", "place"), TYPE_VARIABLES)
+async def test_type_variable_is_refused_without_reading_its_bound(
+    source: str, place: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await assert_refused(monkeypatch, PRELUDE + source, unsupported(place, "~?T"))  # a PEP 695 parameter prints as T
+
+
+async def test_method_of_a_generic_class_returning_its_type_variable_is_refused(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    quoted = module(monkeypatch, "def own[Item]() -> list['Item']:\n    return [3]\n")["own"]
-    plain = module(monkeypatch, "def own[Item]() -> list[Item]:\n    return [3]\n", "plain_of_217")["own"]
-    registry = Registry()
-    registry.register_tool(quoted, name="quoted")
-    registry.register_tool(plain, name="plain")
+    # Row: a method of Producer[Icon] that returns T (Codex review of #242)
+    source = (
+        PRELUDE
+        + ICON
+        + "T = TypeVar('T', bound='Icon')\n"
+        + "\n"
+        + "class Producer(Generic[T]):\n"
+        + "    def __init__(self, value: T) -> None:\n"
+        + "        self.value = value\n"
+        + "\n"
+        + "    def own(self) -> T:\n"
+        + "        return self.value\n"
+        + "\n"
+        + "own = Producer[Icon]({'text': 'hi'}).own\n"
+    )
+    await assert_refused(monkeypatch, source, unsupported("return annotation", "~T"))
 
-    tools = await registry.list_tools("2026-07-28")
-    assert tools[0].outputSchema == tools[1].outputSchema == {"items": {}, "type": "array"}
+
+@pytest.mark.parametrize("kind", ["resource", "prompt"])
+async def test_type_variable_is_refused_for_resources_and_prompts(kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    source = PRELUDE + "T = TypeVar('T', bound='Icon')\n\ndef own(x: T) -> str:\n    return 'hi'\n"
+    reason = re.escape("parameter x annotation holds the unsupported annotation ~T") + SUPPORTED
+    await assert_kind_refused(kind, module(monkeypatch, source)["own"], reason)
+
+
+UNSUPPORTED_FORMS = [
+    # Row: Callable[[int], str], Self, LiteralString or Never as a parameter or return annotation
+    pytest.param("typing.Callable[[int], str]", r"typing\.Callable\[\[int\], str\]", id="typing-Callable"),
+    pytest.param("abc.Callable[[int], str]", r"collections\.abc\.Callable\[\[int\], str\]", id="abc-Callable"),
+    pytest.param("abc.Callable", re.escape("<class 'collections.abc.Callable'>"), id="bare-abc-Callable"),
+    pytest.param("list[typing.Callable]", r"typing\.Callable", id="Callable-inside"),
+    pytest.param("typing.Self", r"typing\.Self", id="Self"),
+    pytest.param("typing.LiteralString", r"typing\.LiteralString", id="LiteralString"),
+    pytest.param("typing.Never", r"typing\.Never", id="Never"),
+    pytest.param("int | typing.Never", r"typing\.Never", id="Never-in-a-union"),
+]
+UNSUPPORTED_IMPORTS = "import collections.abc as abc\nimport typing\n\n"
+
+
+@pytest.mark.parametrize(("annotation", "shown"), UNSUPPORTED_FORMS)
+async def test_unsupported_form_is_refused_as_a_parameter(
+    annotation: str, shown: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = UNSUPPORTED_IMPORTS + f"def own(x: {annotation}) -> int:\n    return 1\n"
+    await assert_refused(monkeypatch, source, unsupported("parameter x annotation", shown))
+
+
+@pytest.mark.parametrize(("annotation", "shown"), UNSUPPORTED_FORMS)
+async def test_unsupported_form_is_refused_as_a_return_annotation(
+    annotation: str, shown: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await assert_refused(
+        monkeypatch, UNSUPPORTED_IMPORTS + returns(annotation), unsupported("return annotation", shown)
+    )
+
+
+async def test_tuple_of_any_length_and_new_type_get_a_schema(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Row: tuple[int, ...]; UserId = NewType("UserId", int)
+    source = (
+        "from typing import NewType\n"
+        "\n"
+        "UserId = NewType('UserId', int)\n"
+        "\n"
+        "def own(ids: tuple[int, ...], user: UserId) -> tuple[UserId, ...]:\n"
+        "    return (user, *ids)\n"
+    )
+    registry = Registry()
+    registry.register_tool(module(monkeypatch, source)["own"], name="own")
+
+    [tool] = await registry.list_tools("2026-07-28")
+    result = await registry.call_tool_result("own", {"ids": [2, 3], "user": 1}, "2026-07-28")
+    assert tool.inputSchema["properties"]["ids"] == {"items": {"type": "integer"}, "title": "Ids", "type": "array"}
+    assert tool.inputSchema["properties"]["user"] == {"title": "User", "type": "integer"}
+    assert tool.outputSchema == {"items": {"type": "integer"}, "type": "array"}
+    assert result.get("structuredContent") == [1, 2, 3]
+
+
+PAIRS = [
+    pytest.param("Pair = TypeAliasType('Pair', tuple[T, T], type_params=(T,))\n\n", id="TypeAliasType"),
+    pytest.param(
+        "type Pair[X] = tuple[X, X]\n\n",
+        marks=pytest.mark.skipif(sys.version_info < (3, 12), reason="type statement needs Python 3.12"),
+        id="type-statement",
+    ),
+]
+
+
+@pytest.mark.parametrize("alias", PAIRS)
+async def test_parametrized_alias_gets_the_schema_of_its_value(alias: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Rule 3: a type alias and its parametrization
+    source = PRELUDE + alias + "def own(x: Pair[int]) -> Pair[str]:\n    return ('a', str(x[0]))\n"
+    registry = Registry()
+    registry.register_tool(module(monkeypatch, source)["own"], name="own")
+
+    [tool] = await registry.list_tools("2026-07-28")
+    result = await registry.call_tool_result("own", {"x": [1, 2]}, "2026-07-28")
+    pair = {"maxItems": 2, "minItems": 2, "type": "array"}
+    assert tool.inputSchema["$defs"] == {"Pair_int_": {**pair, "prefixItems": [{"type": "integer"}] * 2}}
+    assert tool.outputSchema == {**pair, "prefixItems": [{"type": "string"}] * 2}
+    assert result.get("structuredContent") == ["a", "1"]
 
 
 # -- Rows: parameters -----------------------------------------------------------------------------------------------

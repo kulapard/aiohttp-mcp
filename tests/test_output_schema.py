@@ -26,7 +26,7 @@ from pydantic import (
 
 from aiohttp_mcp import AiohttpMCP, CallToolResult
 from aiohttp_mcp.protocol.models import Content, TextContent
-from aiohttp_mcp.protocol.registry import Registry, ToolError, _build_output_adapter, _build_structured_content
+from aiohttp_mcp.protocol.registry import Registry, ToolError, _build_structured_content
 
 from .utils import CONTENT_BLOCKS, MAYBE_COUNT_SCHEMA, NODE_SCHEMA, RESOURCE_LINK_AS_TEXT, Node, content_block_tool
 
@@ -204,14 +204,21 @@ def _no_annotation_tool(msg: str):  # type: ignore[no-untyped-def]
 class TestErrorPaths:
     """Test error/failure paths in _build_output_adapter and call_tool serialization."""
 
-    async def test_unsupported_annotation_returns_no_schema(self) -> None:
-        """Annotations that TypeAdapter can't handle should return no schema and no adapters."""
+    async def test_unsupported_annotation_returns_no_schema(self, caplog: pytest.LogCaptureFixture) -> None:
+        """A class pydantic has no schema for gives a tool no outputSchema, with a warning (#217's table)."""
 
-        # Bare Callable without args is not schema-able
-        def tool_fn() -> Callable:  # type: ignore[type-arg,empty-body]
+        class Opaque:
             pass
 
-        assert _build_output_adapter(inspect.signature(tool_fn), "Tool 'tool_fn'") == (None, None, None)
+        def tool_fn() -> Opaque:
+            return Opaque()
+
+        registry = Registry()
+        registry.register_tool(tool_fn)
+
+        [tool] = await registry.list_tools("2026-07-28")
+        assert tool.outputSchema is None
+        assert "Could not generate outputSchema for Tool 'tool_fn'" in caplog.text
 
     async def test_dump_json_failure_raises_tool_error(self) -> None:
         """If dump_json fails at runtime, it should raise ToolError, not internal error."""
