@@ -4,12 +4,14 @@ import dataclasses
 import datetime
 import decimal
 import enum
+import functools
 import inspect
 import json
+import logging
 import math
 import sys
 from collections.abc import Callable, Iterable, Sequence
-from typing import Annotated, Any, Literal, TypedDict
+from typing import Annotated, Any, Literal, TypedDict, cast
 
 import pydantic
 import pytest
@@ -591,7 +593,7 @@ async def test_alias_pydantic_cannot_resolve_registers_without_output_schema(sta
 
 async def test_own_class_named_like_a_content_block_is_not_one() -> None:
     # A tool module with its own TextContent, which registry.py's namespace must not override
-    namespace: dict[str, Any] = {"Annotated": Annotated, "TypedDict": TypedDict}
+    namespace: dict[str, Any] = {"Annotated": Annotated, "TypedDict": typing_extensions.TypedDict}
     exec(
         "class TextContent(TypedDict):\n"
         "    text: str\n"
@@ -614,7 +616,7 @@ async def test_same_forward_reference_in_two_modules_resolves_in_each(first: str
     source = "async def tool() -> Annotated['TextContent', 'note']:\n    return {result}\n"
     namespaces: dict[str, dict[str, Any]] = {
         "block": {"Annotated": Annotated, "TextContent": TextContent},
-        "own": {"Annotated": Annotated, "TypedDict": TypedDict},
+        "own": {"Annotated": Annotated, "TypedDict": typing_extensions.TypedDict},
     }
     exec(source.format(result="TextContent(text='hi')"), namespaces["block"])
     exec("class TextContent(TypedDict):\n    text: str\n\n" + source.format(result="{'text': 'hi'}"), namespaces["own"])
@@ -627,6 +629,145 @@ async def test_same_forward_reference_in_two_modules_resolves_in_each(first: str
     assert schemas == {"block": False, "own": True}
     assert await registry.call_tool_result("block", {}, "2025-11-25") == {"content": [TextContent(text="hi")]}
     assert "structuredContent" in own_result
+
+
+# A tool module whose return annotation names its own TypedDict in a forward reference (issue #150).
+# The tool modules here use typing_extensions.TypedDict, which pydantic requires before Python 3.12
+OWN_TYPED_DICT_TOOLS = [
+    # Shares its name with a content block that registry.py imports
+    pytest.param("TextContent", "Annotated['TextContent', 'note']", id="named-like-a-content-block"),
+    # Defined nowhere but in the tool's module
+    pytest.param("OnlyHere", "Annotated['OnlyHere', 'note']", id="defined-only-in-the-tool-module"),
+]
+
+
+def own_typed_dict_tool(
+    class_name: str, annotation: str, typed_dict: Any = typing_extensions.TypedDict
+) -> Callable[..., Any]:
+    namespace: dict[str, Any] = {"Annotated": Annotated, "Field": Field, "TypedDict": typed_dict}
+    exec(
+        f"class {class_name}(TypedDict):\n"
+        "    text: str\n"
+        "\n"
+        f"async def own() -> {annotation}:\n"
+        "    return {'text': 'hi'}\n",
+        namespace,
+    )
+    return cast("Callable[..., Any]", namespace["own"])
+
+
+def text_schema(title: str) -> dict[str, Any]:
+    return {
+        "properties": {"text": {"title": "Text", "type": "string"}},
+        "required": ["text"],
+        "title": title,
+        "type": "object",
+    }
+
+
+@pytest.mark.parametrize("version", ["2025-11-25", "2026-07-28"])
+@pytest.mark.parametrize(("class_name", "annotation"), OWN_TYPED_DICT_TOOLS)
+async def test_forward_reference_in_return_type_resolves_in_the_tool_module(
+    class_name: str, annotation: str, version: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    registry = Registry()
+    registry.register_tool(own_typed_dict_tool(class_name, annotation))
+
+    tools = await registry.list_tools(version)
+    result = await registry.call_tool_result("own", {}, version)
+    assert tools[0].outputSchema == text_schema(class_name)
+    assert result == {"content": [TextContent(text='{"text":"hi"}')], "structuredContent": {"text": "hi"}}
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+@pytest.mark.parametrize(("class_name", "annotation"), OWN_TYPED_DICT_TOOLS)
+async def test_forward_reference_in_return_type_has_no_output_schema_at_2025_03_26(
+    class_name: str, annotation: str
+) -> None:
+    registry = Registry()
+    registry.register_tool(own_typed_dict_tool(class_name, annotation))
+
+    tools = await registry.list_tools("2025-03-26")
+    result = await registry.call_tool_result("own", {}, "2025-03-26")
+    assert tools[0].outputSchema is None
+    assert "structuredContent" not in result
+
+
+async def test_annotated_metadata_shapes_the_schema_of_a_forward_reference() -> None:
+    annotation = "Annotated['OnlyHere', Field(description='A note')]"
+    registry = Registry()
+    registry.register_tool(own_typed_dict_tool("OnlyHere", annotation))
+
+    tools = await registry.list_tools("2026-07-28")
+    assert tools[0].outputSchema == {
+        "$defs": {"OnlyHere": text_schema("OnlyHere")},
+        "$ref": "#/$defs/OnlyHere",
+        "description": "A note",
+    }
+
+
+@pytest.mark.skipif(sys.version_info >= (3, 12), reason="pydantic takes typing.TypedDict from Python 3.12")
+@pytest.mark.parametrize("version", ["2025-11-25", "2026-07-28"])
+async def test_forward_reference_to_a_typing_typed_dict_before_python_3_12_has_no_output_schema(
+    version: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    registry = Registry()
+    registry.register_tool(own_typed_dict_tool("TextContent", "Annotated['TextContent', 'note']", TypedDict))
+
+    tools = await registry.list_tools(version)
+    assert tools[0].outputSchema is None
+    assert await registry.call_tool_result("own", {}, version) == {"content": [TextContent(text='{"text": "hi"}')]}
+    assert "typing_extensions.TypedDict" in caplog.text
+
+
+class Payload(typing_extensions.TypedDict):
+    text: str
+
+
+SCHEMA_ONLY_RESULT = {"content": [TextContent(text='{"text":"hi"}')], "structuredContent": {"text": "hi"}}
+
+
+@pytest.mark.parametrize("version", ["2025-11-25", "2026-07-28"])
+async def test_return_type_comes_from_an_explicit_signature(version: str) -> None:
+    async def tool() -> dict[str, object]:
+        return {"text": "hi", "internal": 42}
+
+    tool.__signature__ = inspect.signature(tool).replace(return_annotation=Payload)  # type: ignore[attr-defined]
+    registry = Registry()
+    registry.register_tool(tool)
+
+    tools = await registry.list_tools(version)
+    assert tools[0].outputSchema == text_schema("Payload")
+    assert await registry.call_tool_result("tool", {}, version) == SCHEMA_ONLY_RESULT
+
+
+@pytest.mark.parametrize("version", ["2025-11-25", "2026-07-28"])
+async def test_return_type_of_a_wrapper_comes_from_the_wrapped_function_module(version: str) -> None:
+    # The wrapped function's forward reference names a class its own module defines, the wrapper's does not
+    original = own_typed_dict_tool("OnlyHere", "Annotated['OnlyHere', 'note']")
+
+    @functools.wraps(original, assigned=())
+    async def tool() -> dict[str, object]:
+        return {"text": "hi", "internal": 42}
+
+    registry = Registry()
+    registry.register_tool(tool, name="tool")
+
+    tools = await registry.list_tools(version)
+    assert tools[0].outputSchema == text_schema("OnlyHere")
+    assert await registry.call_tool_result("tool", {}, version) == SCHEMA_ONLY_RESULT
+
+
+@pytest.mark.parametrize("version", ["2025-11-25", "2026-07-28"])
+async def test_forward_reference_to_a_name_defined_nowhere_registers_without_output_schema(version: str) -> None:
+    namespace: dict[str, Any] = {"Annotated": Annotated}
+    exec("async def nowhere() -> Annotated['Nowhere', 'note']:\n    return 'hi'\n", namespace)
+    registry = Registry()
+    registry.register_tool(namespace["nowhere"])
+
+    tools = await registry.list_tools(version)
+    assert tools[0].outputSchema is None
+    assert await registry.call_tool_result("nowhere", {}, version) == {"content": [TextContent(text="hi")]}
 
 
 # -- Tests: structured results for any return type at 2026-07-28 (issue #101) --

@@ -546,12 +546,12 @@ def _build_output_adapter(
         )
         return None, None, None
 
-    annotation = sig.return_annotation
-    if annotation is inspect.Parameter.empty:
+    if sig.return_annotation is inspect.Parameter.empty:
         return None, None, None
 
-    # Before TypeAdapter: up to Python 3.13 a forward reference keeps the first value it resolves to
-    return_type = _resolved_return_type(fn, annotation)
+    # Before TypeAdapter, which would resolve a forward reference in this module instead of the tool's
+    annotation = _resolved_return_annotation(fn, sig.return_annotation)
+    return_type = get_args(annotation)[0] if get_origin(annotation) is Annotated else annotation
     # structuredContent would only repeat the text the tool returns
     if _read_through(return_type, set()) in _TEXT_LIKE_TYPES:
         return None, None, None
@@ -605,26 +605,30 @@ def _output_schema_at(td: ToolDef, version: str | None) -> dict[str, Any] | None
     return None
 
 
-def _resolved_return_type(fn: Callable[..., Any], annotation: Any) -> Any:
-    """The return annotation with forward references resolved in the tool's module and ``Annotated`` looked through.
+def _resolved_return_annotation(fn: Callable[..., Any], annotation: Any) -> Any:
+    """``annotation``, the return annotation of the tool's signature, with forward references resolved, metadata kept.
 
-    Up to Python 3.13 equal ``Annotated[...]`` expressions in different modules share one
-    ``ForwardRef``, which keeps the value it was first evaluated to. A ``localns`` that is not
-    the module's globals makes ``get_type_hints`` evaluate it again, in this tool's module.
+    They resolve in the module of the function the signature comes from: ``fn``, or the function its
+    ``__wrapped__`` chain reaches, stopping as ``inspect.signature`` does at an explicit ``__signature__``.
+    ``annotation`` itself where ``get_type_hints`` cannot resolve it. Up to Python 3.13 equal
+    ``Annotated[...]`` expressions in different modules share one ``ForwardRef``, which keeps the
+    value it was first evaluated to. A ``localns`` that is not the module's globals makes
+    ``get_type_hints`` evaluate it again, in that module.
     """
-    with contextlib.suppress(Exception):  # a callable or a name get_type_hints cannot read
-        annotation = get_type_hints(fn, localns={}, include_extras=True).get("return", annotation)
-    return get_args(annotation)[0] if get_origin(annotation) is Annotated else annotation
+    owner = inspect.unwrap(fn, stop=lambda f: hasattr(f, "__signature__"))
+    return_only = types.SimpleNamespace(__annotations__={"return": annotation})
+    with contextlib.suppress(Exception):  # a name get_type_hints cannot resolve
+        annotation = get_type_hints(return_only, getattr(owner, "__globals__", {}), {}, include_extras=True)["return"]
+    return annotation
 
 
 def _returns_content_blocks(return_type: Any, core_schema: Mapping[str, Any]) -> bool:
     """Whether a tool's return type is a content block, or a list, sequence or union that holds one, however spelled.
 
     The resolved return type decides where it can be read, and a class always decides: that holds
-    when a validator or a pydantic release before 2.4 wraps the model in its core schema, and when
-    the tool's own class shares a content block's name, which pydantic may resolve in this module
-    instead. Anything else, such as a generic type alias or a forward reference inside an alias,
-    is settled by pydantic's core schema.
+    when a validator or a pydantic release before 2.4 wraps the model in its core schema. Anything
+    else, such as a generic type alias or a forward reference inside an alias, is settled by
+    pydantic's core schema.
     """
     if _holds_content_block(return_type, set()):
         return True
