@@ -153,6 +153,9 @@ class _HeldResponse:
         # The handler's task: once it is being cancelled, as by a middleware's deadline, nothing opens the stream, so
         # that the response the cancellation leads to is the only one, however long the requests take to stop
         self._handler = asyncio.current_task()
+        # The handler's cancel count before this response: a cancel a middleware took and did not uncancel(), as a
+        # TaskGroup that handled a child's failure leaves on Python 3.11, is not the handler's
+        self._cancels_before = self._handler.cancelling() if self._handler is not None else 0
         self._sse = EventSourceResponse(headers=SSE_HEADERS, allow_all_methods=True)
         # Prepares the SSE stream: started once, by the first notification or by the timer, awaited by every write
         self._opening: asyncio.Task[Any] | None = None
@@ -250,7 +253,13 @@ class _HeldResponse:
             self._opening.add_done_callback(self._stop_pings)
             await asyncio.wait({self._opening})
         if self._streaming:
-            await self._sse.wait()
+            try:
+                await self._sse.wait()
+            except asyncio.CancelledError:
+                # aiohttp-sse re-raises its pings' cancel whenever the task's cancel count is above 0, even for a
+                # cancel that is not the handler's: the stream would end cut short
+                if self._handler_cancelling():
+                    raise
 
     def _stop_pings(self, opening: asyncio.Task[Any]) -> None:
         if self._streaming:
@@ -274,7 +283,7 @@ class _HeldResponse:
         self._streaming = True
 
     def _handler_cancelling(self) -> bool:
-        return self._handler is not None and self._handler.cancelling() > 0
+        return self._handler is not None and self._handler.cancelling() > self._cancels_before
 
     async def _write(self, data: str) -> None:
         self._open_stream()

@@ -26,7 +26,7 @@ from yarl import URL
 from aiohttp_mcp import AiohttpMCP, Context, build_mcp_app, streamable_http_manager
 from aiohttp_mcp.admission import CONTENT_TYPE_JSON, CONTENT_TYPE_SSE
 
-from .utils import no_task_left, response_messages, rpc_headers, run_on_default_runner
+from .utils import STALE_CANCEL_COUNT_MIDDLEWARES, no_task_left, response_messages, rpc_headers, run_on_default_runner
 
 TEST_PATH = "/mcp"
 INITIALIZED = {"jsonrpc": "2.0", "method": "notifications/initialized"}
@@ -491,21 +491,29 @@ async def test_request_cancelled_on_its_own_gets_an_error_in_its_place(json_resp
     ]
 
 
-async def test_timer_does_not_open_the_stream_while_a_cancelled_batch_stops(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A middleware's deadline cancels the handler, and the requests take longer to stop than is left of the ping
-    interval: the stream must not open meanwhile, so that only the middleware's response goes out."""
-    monkeypatch.setattr(EventSourceResponse, "DEFAULT_PING_INTERVAL", 0.08)
+@pytest.mark.parametrize("notify_in_cleanup", [False, True])
+@pytest.mark.parametrize("batch", [False, True])
+async def test_nothing_opens_the_stream_while_a_cancelled_handler_waits_for_its_requests(
+    batch: bool, notify_in_cleanup: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A middleware's deadline cancels the handler, which waits for its requests to stop. Neither the ping
+    interval's timer, when the clean-up outlasts it, nor a notification sent from the clean-up may open the stream
+    meanwhile: only the middleware's response goes out. The same holds for a single request (#205, #206)."""
+    if not notify_in_cleanup:
+        monkeypatch.setattr(EventSourceResponse, "DEFAULT_PING_INTERVAL", 0.08)
     prepared: list[int] = []
     mcp = AiohttpMCP()
 
     @mcp.tool()
     async def slow_to_stop(ctx: Context) -> str:
-        """Outlast the deadline, then clean up past the ping interval, notifying on the way"""
+        """Outlast the deadline, then clean up past the ping interval, or notify from the clean-up"""
         try:
             await asyncio.sleep(10)
         except asyncio.CancelledError:
-            await asyncio.sleep(0.2)
-            await ctx.info("cleaned up")
+            if notify_in_cleanup:
+                await ctx.info("cleaning up")
+            else:
+                await asyncio.sleep(0.2)
             raise
         return "done"
 
@@ -523,12 +531,11 @@ async def test_timer_does_not_open_the_stream_while_a_cancelled_batch_stops(monk
     app = build_mcp_app(mcp, path=TEST_PATH)
     app.middlewares.append(deadline)
     app.on_response_prepare.append(record_prepared)
+    body: Any = (
+        [tools_call("slow_to_stop", 1), tools_call("slow_to_stop", 2)] if batch else tools_call("slow_to_stop", 1)
+    )
     async with TestClient(TestServer(app)) as http, asyncio.timeout(5.0):
-        response = await http.post(
-            TEST_PATH,
-            json=[tools_call("slow_to_stop", 1), tools_call("slow_to_stop", 2)],
-            headers=rpc_headers(None),
-        )
+        response = await http.post(TEST_PATH, json=body, headers=rpc_headers(None))
         await response.read()
 
     assert (response.status, prepared) == (HTTPStatus.GATEWAY_TIMEOUT, [HTTPStatus.GATEWAY_TIMEOUT])
@@ -666,3 +673,31 @@ async def test_shutdown_cancels_every_request_of_a_batch_before_the_application_
         assert await no_task_left(before)
 
     assert (cancelled_before_cleanup, tools.finished) == ([[0, 1]], [])
+
+
+@pytest.mark.parametrize("json_response", [False, True])
+@pytest.mark.parametrize("middleware", STALE_CANCEL_COUNT_MIDDLEWARES)
+async def test_cancel_count_left_by_a_middleware_does_not_lose_the_batch(middleware: Any, json_response: bool) -> None:
+    """A middleware may leave the handler's task with a cancel count that is not the handler's, as a TaskGroup that
+    handled a child's failure does on Python 3.11: every request of the batch still gets its notifications and its
+    response, and the stream ends cleanly."""
+    mcp = AiohttpMCP()
+
+    @mcp.tool()
+    async def notifying(ctx: Context) -> str:
+        """Notify, then finish"""
+        await ctx.info("working")
+        return "done"
+
+    app = build_mcp_app(mcp, path=TEST_PATH, json_response=json_response)
+    app.middlewares.append(middleware)
+    async with TestClient(TestServer(app)) as http, asyncio.timeout(5.0):
+        response = await http.post(
+            TEST_PATH, json=[tools_call("notifying", 1), tools_call("notifying", 2)], headers=rpc_headers(None)
+        )
+        # Reads to the end: a stream cut short raises here
+        messages = await response.json() if json_response else await response_messages(response)
+
+    results = [text_result(1, "done"), text_result(2, "done")]
+    expected = results if json_response else [log_message("working"), log_message("working"), *results]
+    assert (response.status, sorted(messages, key=json.dumps)) == (HTTPStatus.OK, sorted(expected, key=json.dumps))
