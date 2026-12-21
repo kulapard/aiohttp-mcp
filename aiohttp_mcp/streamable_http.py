@@ -101,6 +101,8 @@ class _HeldResponse:
         # Prepares the SSE stream: started once, by the first notification or by the timer, awaited by every write
         self._opening: asyncio.Task[Any] | None = None
         self._timer: asyncio.TimerHandle | None = None
+        # True once the stream's headers went out: it then has pings to stop, and the handler returns it
+        self._opened = False
         # False once the response is decided or the client is gone: nothing is sent after that
         self._open = True
 
@@ -131,6 +133,9 @@ class _HeldResponse:
                 error = ErrorData(code=INTERNAL_ERROR, message=f"Cannot serialize the response: {err}")
                 data = JSONRPCError(id=response.id, error=error).model_dump_json(by_alias=True, exclude_none=True)
             await self._write(data)
+        if not self._opened:
+            # The client left before the stream could open: aiohttp drops this response unsent
+            return web.Response()
         return self._sse
 
     async def close(self) -> None:
@@ -138,15 +143,22 @@ class _HeldResponse:
         if self._timer is not None:
             self._timer.cancel()
         if self._opening is not None:
-            # Wait for an opening still under way: only a prepared stream has pings to stop
+            # Wait for an opening still under way: only an opened stream has pings to stop
             await asyncio.wait({self._opening})
-            if not self._opening.cancelled() and self._opening.exception() is None:
-                self._sse.stop_streaming()
-                await self._sse.wait()
+        if self._opened:
+            self._sse.stop_streaming()
+            await self._sse.wait()
 
     def _open_stream(self) -> None:
         if self._opening is None:
-            self._opening = asyncio.ensure_future(self._sse.prepare(self._request))
+            self._opening = asyncio.ensure_future(self._prepare())
+
+    async def _prepare(self) -> None:
+        if self._request.transport is None:
+            # aiohttp-sse asserts a transport on Linux, where it sets TCP_USER_TIMEOUT: a gone client must not reach it
+            raise ConnectionResetError("Client is gone")
+        await self._sse.prepare(self._request)
+        self._opened = True
 
     async def _write(self, data: str) -> None:
         self._open_stream()
