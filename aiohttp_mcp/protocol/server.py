@@ -221,9 +221,11 @@ class MCPServer:
         capabilities = ServerCapabilities(
             # Logging, Capabilities: "Servers that emit log message notifications MUST declare the logging capability"
             logging=LoggingCapability(),
-            prompts=PromptsCapability(listChanged=True),
-            resources=ResourcesCapability(subscribe=False, listChanged=True),
-            tools=ToolsCapability(listChanged=True),
+            # No listChanged or subscribe: without sessions nothing reaches a legacy client outside its own request
+            # (ADR 0003), so the server sends no list_changed or resources/updated notification (#145)
+            prompts=PromptsCapability(),
+            resources=ResourcesCapability(),
+            tools=ToolsCapability(),
         )
 
         server_info = Implementation(
