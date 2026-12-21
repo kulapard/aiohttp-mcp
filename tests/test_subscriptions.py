@@ -39,6 +39,12 @@ def listen(request_id: int | str, notifications: Any, protocol_version: str = MO
     }
 
 
+def listen_post(request_id: int | str, notifications: Any, protocol_version: str = MODERN) -> dict[str, Any]:
+    """The JSON body and headers of a POST of ``subscriptions/listen``."""
+    message = listen(request_id, notifications, protocol_version)
+    return {"json": message, "headers": rpc_headers(protocol_version, message)}
+
+
 async def next_event(response: ClientResponse) -> dict[str, Any]:
     """The data of the next SSE event, skipping comments such as pings."""
     data: list[str] = []
@@ -66,9 +72,7 @@ async def test_acknowledgement_comes_first_and_carries_the_request_id(
     app = build_mcp_app(AiohttpMCP(), path=PATH, json_response=json_response)
     async with TestClient(TestServer(app)) as http:
         response = await http.post(
-            PATH,
-            json=listen(request_id, {"toolsListChanged": True, "resourceSubscriptions": ["file:///a"]}),
-            headers=rpc_headers(MODERN),
+            PATH, **listen_post(request_id, {"toolsListChanged": True, "resourceSubscriptions": ["file:///a"]})
         )
         assert (response.status, response.content_type) == (HTTPStatus.OK, "text/event-stream")
         assert await next_event(response) == {
@@ -104,7 +108,7 @@ async def test_stream_stays_open_with_pings_until_the_client_closes_it() -> None
     with patch("aiohttp_mcp.streamable_http.sse_response", partial(sse_response, ping_interval=PING_INTERVAL)):
         async with run_on_default_runner(app, PATH) as url, ClientSession() as session:
             before = asyncio.all_tasks()
-            response = await session.post(url, json=listen(1, {}), headers=rpc_headers(MODERN))
+            response = await session.post(url, **listen_post(1, {}))
             await next_event(response)
             async with asyncio.timeout(5.0):
                 assert await response.content.readline() == b": ping\r\n"
@@ -155,10 +159,7 @@ async def test_shutdown_ends_every_subscription_and_leaves_no_task() -> None:
     try:
         before = asyncio.all_tasks()
         async with ClientSession() as session:
-            responses = [
-                await session.post(url, json=listen(request_id, {}), headers=rpc_headers(MODERN))
-                for request_id in range(3)
-            ]
+            responses = [await session.post(url, **listen_post(request_id, {})) for request_id in range(3)]
             for response in responses:
                 await next_event(response)
             assert open_streams(builder) == 3
@@ -182,8 +183,8 @@ async def test_shutting_down_one_app_leaves_the_subscriptions_of_another_open() 
     runner_b, url_b = await start(builder.build())
     try:
         async with ClientSession() as session:
-            on_a = await session.post(url_a, json=listen("a", {}), headers=rpc_headers(MODERN))
-            on_b = await session.post(url_b, json=listen("b", {}), headers=rpc_headers(MODERN))
+            on_a = await session.post(url_a, **listen_post("a", {}))
+            on_b = await session.post(url_b, **listen_post("b", {}))
             await next_event(on_a)
             await next_event(on_b)
 
@@ -215,7 +216,7 @@ async def test_app_with_its_own_handler_ends_subscriptions_with_end_subscription
     runner, url = await start(app, shutdown_timeout=30.0)
     try:
         async with ClientSession() as session:
-            response = await session.post(url, json=listen(5, {}), headers=rpc_headers(MODERN))
+            response = await session.post(url, **listen_post(5, {}))
             await next_event(response)
             async with asyncio.timeout(5.0):
                 await runner.cleanup()
@@ -255,9 +256,7 @@ async def test_shutdown_ends_the_subscription_with_its_completion_result(
     await site.start()
     host, port = runner.addresses[0][:2]
     async with ClientSession() as session:
-        response = await session.post(
-            f"http://{host}:{port}{PATH}", json=listen(request_id, {}), headers=rpc_headers(MODERN)
-        )
+        response = await session.post(f"http://{host}:{port}{PATH}", **listen_post(request_id, {}))
         await next_event(response)
 
         async with asyncio.timeout(5.0):
@@ -288,7 +287,7 @@ async def test_listen_without_a_notifications_object_gets_invalid_params(
     """The spec names no error for a request without a filter; -32602 is this project's choice (#181)."""
     app = build_mcp_app(AiohttpMCP(), path=PATH, json_response=json_response)
     async with TestClient(TestServer(app)) as http:
-        response = await http.post(PATH, json=listen(3, notifications), headers=rpc_headers(MODERN))
+        response = await http.post(PATH, **listen_post(3, notifications))
         body = await response.json()
 
     assert (response.status, body["id"], body["error"]["code"]) == (HTTPStatus.OK, 3, INVALID_PARAMS)
@@ -298,7 +297,7 @@ async def test_listen_without_a_notifications_object_gets_invalid_params(
 async def test_listen_is_unknown_at_legacy_versions(protocol_version: str) -> None:
     app = build_mcp_app(AiohttpMCP(), path=PATH, json_response=True)
     async with TestClient(TestServer(app)) as http:
-        response = await http.post(PATH, json=listen(3, {}, protocol_version), headers=rpc_headers(protocol_version))
+        response = await http.post(PATH, **listen_post(3, {}, protocol_version))
         body = await response.json()
 
     assert body == {"jsonrpc": "2.0", "id": 3, "error": {"code": METHOD_NOT_FOUND, "message": ANY}}
@@ -315,7 +314,7 @@ async def test_subscription_ends_when_the_acknowledgement_cannot_be_sent(error: 
     app = build_mcp_app(AiohttpMCP(), path=PATH)
     with patch.object(EventSourceResponse, "send", fail):
         async with TestClient(TestServer(app)) as http:
-            response = await http.post(PATH, json=listen(1, {}), headers=rpc_headers(MODERN))
+            response = await http.post(PATH, **listen_post(1, {}))
             async with asyncio.timeout(5.0):
                 body = await response.read()
 

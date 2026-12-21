@@ -49,6 +49,9 @@ class VersionRules:
     # A modern version (GLOSSARY.md): every request carries its protocol version and client capabilities in
     # params["_meta"], and there is no initialize handshake
     request_meta: bool
+    # Every request carries Mcp-Method, and tools/call, resources/read and prompts/get Mcp-Name, which must match
+    # the body (Streamable HTTP, Standard Request Headers)
+    standard_headers: bool
     # server/discover exists
     discover: bool
     # subscriptions/listen exists
@@ -65,6 +68,7 @@ class VersionRules:
 
 _LEGACY = VersionRules(
     request_meta=False,
+    standard_headers=False,
     discover=False,
     subscriptions=False,
     result_fields=False,
@@ -77,6 +81,7 @@ _LEGACY = VersionRules(
 VERSION_RULES: dict[str, VersionRules] = {
     "2026-07-28": VersionRules(
         request_meta=True,
+        standard_headers=True,
         discover=True,
         subscriptions=True,
         result_fields=True,
@@ -116,6 +121,8 @@ CACHEABLE_METHODS: frozenset[str] = frozenset(
 # Assumed when a request carries no MCP-Protocol-Version header and no handshake preceded it
 DEFAULT_NEGOTIATED_VERSION: str = "2025-03-26"
 MCP_PROTOCOL_VERSION_HEADER: str = "mcp-protocol-version"
+MCP_METHOD_HEADER: str = "Mcp-Method"
+MCP_NAME_HEADER: str = "Mcp-Name"
 
 # ---------------------------------------------------------------------------
 # JSON-RPC 2.0 message types
