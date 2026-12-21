@@ -123,6 +123,32 @@ class TestOneHandlerPerRequest:
         assert [line for line in body.splitlines() if line.startswith(("id:", "retry:"))] == []
         assert [line for line in body.splitlines() if line.startswith("event:")] == ["event: message"] * 3
 
+    @pytest.mark.parametrize("protocol_version", [None, "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"])
+    async def test_sse_response_tells_proxies_not_to_buffer(self, protocol_version: str | None) -> None:
+        """2026-07-28, Streamable HTTP, Receiving Messages: "When initiating an SSE stream, servers **SHOULD** include
+        the `X-Accel-Buffering: no` header in the HTTP response." Sent at every version (#186). aiohttp-sse sets the
+        header, not this library: a future aiohttp-sse that drops it fails here."""
+        mcp = AiohttpMCP()
+
+        @mcp.tool()
+        async def progressing(ctx: Context) -> str:
+            """Report progress and finish"""
+            await ctx.report_progress(1)
+            return "done"
+
+        app = build_mcp_app(mcp, path=TEST_PATH)
+        call = tools_call("progressing")
+        call["params"] = rpc_params(protocol_version, call["params"])
+        call["params"].setdefault("_meta", {})["progressToken"] = "progress"
+        async with TestClient(TestServer(app)) as http:
+            response = await http.post(TEST_PATH, json=call, headers=rpc_headers(protocol_version))
+            body = await response.text()
+
+        assert (response.status, response.content_type) == (HTTPStatus.OK, CONTENT_TYPE_SSE)
+        # A notification before the result: what makes the response a stream
+        assert sse_messages(body)[0]["method"] == "notifications/progress"
+        assert response.headers.getall("X-Accel-Buffering") == ["no"]
+
     @pytest.mark.parametrize("json_response", [False, True])
     async def test_posted_notification_gets_202(self, json_response: bool) -> None:
         app = build_mcp_app(AiohttpMCP(), path=TEST_PATH, json_response=json_response)
