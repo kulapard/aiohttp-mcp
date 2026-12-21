@@ -30,7 +30,8 @@ from mcp.types import (
 from multidict import CIMultiDict
 from pydantic import BaseModel, Field, TypeAdapter
 
-from aiohttp_mcp import AiohttpMCP, AppBuilder, build_mcp_app, get_current_context
+from aiohttp_mcp import AiohttpMCP, AppBuilder, Context, build_mcp_app, get_current_context
+from aiohttp_mcp.protocol.models import Content, GetPromptResult, PromptMessage
 from aiohttp_mcp.protocol.models import TextContent as ServerTextContent
 
 from .utils import (
@@ -40,7 +41,9 @@ from .utils import (
     PATH,
     Node,
     add_content_block_tools,
+    content_block_wire,
     no_task_left,
+    response_messages,
     rpc_headers,
     rpc_params,
 )
@@ -607,7 +610,57 @@ async def test_content_block_tool_returns_the_block_over_http(protocol_version: 
             results.append((result["content"], result["isError"], "structuredContent" in result))
 
     assert [(t["name"], "outputSchema" in t) for t in tools] == [(name, False) for name in CONTENT_BLOCKS]
-    assert results == [([wire], False, False) for _, wire in CONTENT_BLOCKS.values()]
+    assert results == [([content_block_wire(name, protocol_version)], False, False) for name in CONTENT_BLOCKS]
+
+
+def build_resource_link_app(json_response: bool) -> web.Application:
+    mcp = AiohttpMCP()
+    link, _ = CONTENT_BLOCKS["resource-link"]
+
+    @mcp.tool()
+    async def notes_link(ctx: Context) -> Content:
+        # A log message opens the SSE stream at a legacy version in SSE mode, so the result goes out as an event
+        await ctx.info("linking the notes")
+        return link
+
+    @mcp.prompt()
+    async def notes() -> GetPromptResult:
+        return GetPromptResult(
+            description="Read the notes",
+            messages=[
+                PromptMessage(role="user", content=ServerTextContent(text="Summarize these notes")),
+                PromptMessage(role="assistant", content=link),
+            ],
+        )
+
+    return build_mcp_app(mcp, path=PATH, json_response=json_response)
+
+
+@pytest.mark.parametrize("json_response", [False, True])
+@pytest.mark.parametrize("protocol_version", [None, "2026-07-28"])
+async def test_resource_link_over_http(protocol_version: str | None, json_response: bool) -> None:
+    async with TestClient(TestServer(build_resource_link_app(json_response))) as http:
+        results = []
+        calls: list[tuple[str, dict[str, Any]]] = [
+            ("tools/call", {"name": "notes_link", "arguments": {}}),
+            ("prompts/get", {"name": "notes"}),
+        ]
+        for method, params in calls:
+            message = {"jsonrpc": "2.0", "id": 1, "method": method, "params": rpc_params(protocol_version, params)}
+            response = await http.post(PATH, json=message, headers=rpc_headers(protocol_version, message))
+            results.append((response.content_type, (await response_messages(response))[-1]["result"]))
+
+    wire = content_block_wire("resource-link", protocol_version)
+    stream = "text/event-stream" if protocol_version is None and not json_response else "application/json"
+    (tool_type, tool_result), (prompt_type, prompt_result) = results
+    assert (tool_type, tool_result["content"]) == (stream, [wire])
+    assert (prompt_type, prompt_result["messages"]) == (
+        "application/json",
+        [
+            {"role": "user", "content": {"type": "text", "text": "Summarize these notes"}},
+            {"role": "assistant", "content": wire},
+        ],
+    )
 
 
 @pytest.mark.parametrize(("mode", "expected_version"), [("auto", "2026-07-28"), ("legacy", "2025-11-25")])

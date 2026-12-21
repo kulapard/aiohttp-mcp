@@ -77,6 +77,10 @@ class VersionRules:
     error_statuses: Mapping[int, HTTPStatus]
     # A client that disconnects cancels its request; otherwise the request runs on and its messages are dropped
     disconnect_cancels: bool
+    # A resource_link content block exists. 2025-03-26 has none: CallToolResult.content and PromptMessage.content
+    # allow only text, image, audio and embedded resource blocks (schema/2025-03-26/schema.ts), so a ResourceLink
+    # goes out as a text block "<name>: <uri>", which keeps the link visible to the model (issue #152)
+    resource_links: bool
 
 
 _LEGACY = VersionRules(
@@ -95,6 +99,7 @@ _LEGACY = VersionRules(
     # 2025-11-25, Streamable HTTP, Sending Messages to the Server, item 6: "Disconnection SHOULD NOT be interpreted
     # as the client cancelling its request"
     disconnect_cancels=False,
+    resource_links=True,
 )
 
 # Every version the server speaks, newest first, and how a request served at it is handled
@@ -121,10 +126,11 @@ VERSION_RULES: dict[str, VersionRules] = {
         # 2026-07-28, Streamable HTTP, Cancellation: "Closing the SSE response stream MUST be treated by the server
         # as cancellation of that request"
         disconnect_cancels=True,
+        resource_links=True,
     ),
     "2025-11-25": _LEGACY,
     "2025-06-18": _LEGACY,
-    "2025-03-26": replace(_LEGACY, structured_output=StructuredOutput.NONE, batches=True),
+    "2025-03-26": replace(_LEGACY, structured_output=StructuredOutput.NONE, batches=True, resource_links=False),
 }
 
 # Latest version the initialize handshake can negotiate
