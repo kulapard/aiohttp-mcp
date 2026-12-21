@@ -23,8 +23,8 @@ from pydantic import AnyUrl, BaseModel, TypeAdapter
 from .context import Context, find_context_kwarg, get_current_context
 from .func_metadata import FuncMetadata, func_metadata
 from .models import (
-    MODERN_PROTOCOL_VERSIONS,
     SUPPORTED_PROTOCOL_VERSIONS,
+    VERSION_RULES,
     Annotations,
     AudioContent,
     CallToolResult,
@@ -39,6 +39,7 @@ from .models import (
     Resource,
     ResourceLink,
     ResourceTemplate,
+    StructuredOutput,
     TextContent,
     TextResourceContents,
     Tool,
@@ -289,8 +290,7 @@ class Registry:
         if td.structured_adapter is None or _output_schema_at(td, version) is None:
             return {"content": _build_content(td, result)}
 
-        # Legacy versions define structuredContent as a JSON object; 2026-07-28 allows any JSON value
-        object_only = version not in MODERN_PROTOCOL_VERSIONS
+        object_only = VERSION_RULES[version].structured_output is StructuredOutput.OBJECT
         structured = _build_structured_content(td.structured_adapter, result, object_only=object_only)
         text = _json_module.dumps(structured, ensure_ascii=False, separators=(",", ":"))
         return {"content": [TextContent(text=text)], "structuredContent": structured}
@@ -593,9 +593,10 @@ def _output_schema_at(td: ToolDef, version: str | None) -> dict[str, Any] | None
     2025-03-26 has no ``outputSchema``. Legacy versions up to 2025-11-25 require ``type: "object"`` at the root,
     and clients reject the whole ``tools/list`` otherwise; 2026-07-28 allows any JSON Schema.
     """
-    if td.output_schema is None or version == "2025-03-26":
+    rule = VERSION_RULES[version].structured_output if version is not None else StructuredOutput.OBJECT
+    if td.output_schema is None or rule is StructuredOutput.NONE:
         return None
-    if version in MODERN_PROTOCOL_VERSIONS or td.output_schema.get("type") == "object":
+    if rule is StructuredOutput.ANY or td.output_schema.get("type") == "object":
         return td.output_schema
     return None
 

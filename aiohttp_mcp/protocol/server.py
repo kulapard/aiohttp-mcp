@@ -15,10 +15,9 @@ from .models import (
     INVALID_PARAMS,
     LATEST_PROTOCOL_VERSION,
     METHOD_NOT_FOUND,
-    MODERN_PROTOCOL_VERSIONS,
-    RESOURCE_NOT_FOUND,
     SERVER_INFO_META_KEY,
     SUPPORTED_PROTOCOL_VERSIONS,
+    VERSION_RULES,
     DiscoverResult,
     ErrorData,
     Implementation,
@@ -62,6 +61,9 @@ class MCPServer:
         self.version = version
         self.instructions = instructions
         self.registry = registry or Registry()
+        # The versions the server serves: admission checks each request against this list, and server/discover
+        # returns it, so the two never differ
+        self.supported_versions: list[str] = list(SUPPORTED_PROTOCOL_VERSIONS)
 
     async def handle_request(
         self,
@@ -131,7 +133,7 @@ class MCPServer:
         in ``_meta`` is a SHOULD. 2025-xx results are left untouched so their
         exact shape is preserved for existing clients and tests.
         """
-        if version not in MODERN_PROTOCOL_VERSIONS:
+        if not VERSION_RULES[version].result_fields:
             return result
         meta = result.get("_meta")
         if not isinstance(meta, dict):
@@ -189,7 +191,7 @@ class MCPServer:
             tools=ToolsCapability(),
         )
         result = DiscoverResult(
-            supportedVersions=SUPPORTED_PROTOCOL_VERSIONS,
+            supportedVersions=self.supported_versions,
             capabilities=capabilities,
             instructions=self.instructions,
         )
@@ -198,7 +200,7 @@ class MCPServer:
     async def _dispatch(self, method: str, params: dict[str, Any], version: str) -> dict[str, Any]:
         """Dispatch a JSON-RPC method to the appropriate handler."""
         # server/discover exists only in 2026-07-28: a 2025-xx request gets method not found
-        if method == "server/discover" and version in MODERN_PROTOCOL_VERSIONS:
+        if method == "server/discover" and VERSION_RULES[version].discover:
             return self._handle_discover()
 
         if method == "tools/list":
@@ -252,9 +254,7 @@ class MCPServer:
             # A resource function that reads another unknown URI is a server error, not a missing resource
             if e.uri != uri:
                 raise
-            # 2026-07-28 retired -32002 for -32602 (SEP-2164); 2025-xx clients keep -32002
-            code = INVALID_PARAMS if version in MODERN_PROTOCOL_VERSIONS else RESOURCE_NOT_FOUND
-            raise _ResourceNotFoundError(e.uri, code) from e
+            raise _ResourceNotFoundError(e.uri, VERSION_RULES[version].unknown_resource_code) from e
         return {
             "contents": [dump_for_version(c, version) for c in contents],
         }

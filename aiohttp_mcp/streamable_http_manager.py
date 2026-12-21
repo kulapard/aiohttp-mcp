@@ -9,7 +9,7 @@ from http import HTTPStatus
 from aiohttp import web
 
 from .admission import Refused, admit
-from .protocol.models import INTERNAL_ERROR, SUPPORTED_PROTOCOL_VERSIONS, JSONRPCRequest
+from .protocol.models import INTERNAL_ERROR, JSONRPCRequest
 from .protocol.server import MCPServer
 from .protocol.typedefs import RequestId
 from .streamable_http import error_response, json_response, sse_stream
@@ -38,7 +38,7 @@ class StreamableHTTPSessionManager:
         rpc_request_id: RequestId | None = None
         try:
             # Inside the try: reading the body can raise, and that gets the 500 below
-            decision = await admit(request, SUPPORTED_PROTOCOL_VERSIONS)
+            decision = await admit(request, self.server.supported_versions)
             if isinstance(decision, Refused):
                 return error_response(
                     decision.error.message,

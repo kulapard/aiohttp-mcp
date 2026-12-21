@@ -264,3 +264,16 @@ async def test_discover_is_not_found_before_2026(protocol_version: str | None) -
         HTTPStatus.OK,
         {"jsonrpc": "2.0", "id": 7, "error": {"code": -32601, "message": "Method not found: server/discover"}},
     )
+
+
+async def test_discover_lists_the_versions_admission_serves() -> None:
+    """2026-07-28, server/discover: supportedVersions are the versions the server supports, the same list a
+    -32022 error gives in data.supported (Streamable HTTP, Protocol Version Header)."""
+    mcp = AiohttpMCP(name="test-server")
+    mcp.server.supported_versions = ["2026-07-28", "2025-11-25"]
+    async with TestClient(TestServer(build_mcp_app(mcp, path=PATH, json_response=True))) as http:
+        _, discovered = await post(http, "server/discover", request_meta(MODERN), MODERN)
+        status, refused = await post(http, "tools/list", {}, "2025-06-18")
+
+    assert (status, refused["error"]["data"]["supported"]) == (HTTPStatus.BAD_REQUEST, ["2026-07-28", "2025-11-25"])
+    assert discovered["result"]["supportedVersions"] == ["2026-07-28", "2025-11-25"]
