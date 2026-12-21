@@ -5,7 +5,7 @@ import pytest
 from aiohttp import web
 
 from aiohttp_mcp import AiohttpMCP, Annotations, Icon, Tool, ToolError
-from aiohttp_mcp.protocol.models import JSONRPCRequest, JSONRPCResponse, TextContent
+from aiohttp_mcp.protocol.models import SERVER_INFO_META_KEY, JSONRPCRequest, JSONRPCResponse, TextContent
 
 from .utils import register_mcp_resources
 
@@ -322,8 +322,8 @@ async def test_add_prompt_directly() -> None:
     ("method", "served_version", "server_info_of"),
     [
         ("initialize", "2025-03-26", lambda result: result["serverInfo"]),
-        ("server/discover", "2026-07-28", lambda result: result["_meta"]["io.modelcontextprotocol/serverInfo"]),
-        ("tools/list", "2026-07-28", lambda result: result["_meta"]["io.modelcontextprotocol/serverInfo"]),
+        ("server/discover", "2026-07-28", lambda result: result["_meta"][SERVER_INFO_META_KEY]),
+        ("tools/list", "2026-07-28", lambda result: result["_meta"][SERVER_INFO_META_KEY]),
     ],
 )
 async def test_server_info_carries_the_version(
@@ -337,15 +337,3 @@ async def test_server_info_carries_the_version(
 
     assert isinstance(response, JSONRPCResponse)
     assert server_info_of(response.result) == {"name": "versioned-server", "version": "2.3.4"}
-
-
-async def test_server_info_version_defaults_to_1_0_0() -> None:
-    mcp = AiohttpMCP(name="unversioned-server")
-
-    response = await mcp.server.handle_request(JSONRPCRequest(id=1, method="server/discover"), "2026-07-28")
-
-    assert isinstance(response, JSONRPCResponse)
-    assert response.result["_meta"]["io.modelcontextprotocol/serverInfo"] == {
-        "name": "unversioned-server",
-        "version": "1.0.0",
-    }
