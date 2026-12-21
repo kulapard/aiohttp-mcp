@@ -97,6 +97,8 @@ class ToolDef:
     output_schema: dict[str, Any] | None = None
     output_adapter: TypeAdapter[Any] | None = None
     structured_adapter: TypeAdapter[Any] | None = None
+    # Whether call_tool_result validates the JSON it sends with structured_adapter (#160)
+    checks_sent_json: bool = False
 
 
 @dataclass
@@ -244,6 +246,7 @@ class Registry:
             output_schema=output_schema,
             output_adapter=output_adapter,
             structured_adapter=structured_adapter,
+            checks_sent_json=structured_adapter is not None and _checks_sent_json(structured_adapter),
         )
 
     def remove_tool(self, name: str) -> None:
@@ -291,8 +294,9 @@ class Registry:
             return {"content": _content_at(_build_content(td, result), version)}
 
         object_only = VERSION_RULES[version].structured_output is StructuredOutput.OBJECT
-        structured = _build_structured_content(td.structured_adapter, result, object_only=object_only)
-        text = _json_module.dumps(structured, ensure_ascii=False, separators=(",", ":"))
+        structured, text = _build_structured_content(
+            td.structured_adapter, result, object_only=object_only, check_sent_json=td.checks_sent_json
+        )
         return {"content": [TextContent(text=text)], "structuredContent": structured}
 
     async def _call_tool(self, name: str, arguments: dict[str, Any]) -> tuple[ToolDef, Any]:
@@ -740,21 +744,49 @@ def _build_content(td: ToolDef, result: Any) -> list[Content]:
     return _convert_to_content(result)
 
 
-def _build_structured_content(adapter: TypeAdapter[Any], result: Any, *, object_only: bool) -> Any:
-    """The return value as ``structuredContent``: any JSON value, or only an object when ``object_only``."""
+def _build_structured_content(
+    adapter: TypeAdapter[Any], result: Any, *, object_only: bool, check_sent_json: bool
+) -> tuple[Any, str]:
+    """The return value as ``structuredContent`` and its JSON text.
+
+    ``structuredContent`` is any JSON value, or only an object when ``object_only``.
+    """
     try:
         validated = adapter.validate_python(result)
         # Pydantic only warns when a model was mutated into a value its schema forbids
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             structured = adapter.dump_python(validated, mode="json", by_alias=True)
+        # JSON has no NaN or Infinity: pydantic would send null against the schema, json.dumps invalid JSON (#158)
+        text = _json_module.dumps(structured, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        # An existing model instance passes validate_python without its fields being checked again (#160)
+        if check_sent_json:
+            adapter.validate_json(text)
     except Exception as e:
         raise ToolError(f"Tool output does not match its output schema: {e}") from e
 
     if object_only and not isinstance(structured, dict):
         raise ToolError("Tool output does not match its output schema: not an object")
 
-    return structured
+    return structured, text
+
+
+def _checks_sent_json(adapter: TypeAdapter[Any]) -> bool:
+    """Whether validating the JSON a return type sends checks it against the type's ``outputSchema``.
+
+    The ``outputSchema`` is the serialization schema, and validation reads the validation schema; where the two are
+    equal the type validates what it serializes, as for constrained fields, models, dataclasses and lists of them.
+    Where they differ, validation would reject a value that conforms: a ``serialization_alias``, a ``computed_field``
+    on a model that forbids extra fields, a ``field_serializer`` that declares its return type. Those types keep only
+    the check of the Python value. A ``field_serializer`` without a return annotation, or a ``mode="before"``
+    validator that cannot read what the type serializes, leaves the two schemas equal and makes a conforming value
+    a tool error.
+    """
+    try:
+        return adapter.json_schema(mode="validation") == adapter.json_schema(mode="serialization")
+    except Exception:
+        # A type with a serialization schema but none for validation, such as a callable with a PlainSerializer
+        return False
 
 
 _CONTENT_TYPES = (TextContent, ImageContent, AudioContent, EmbeddedResource, ResourceLink)

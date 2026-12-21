@@ -5,13 +5,24 @@ import datetime
 import enum
 import inspect
 import json
+import math
 import sys
 from collections.abc import Callable, Iterable, Sequence
 from typing import Annotated, Any, Literal, TypedDict
 
 import pytest
 import typing_extensions
-from pydantic import AfterValidator, BaseModel, TypeAdapter, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    PlainSerializer,
+    TypeAdapter,
+    computed_field,
+    field_serializer,
+    model_validator,
+)
 
 from aiohttp_mcp import AiohttpMCP, CallToolResult
 from aiohttp_mcp.protocol.models import Content, TextContent
@@ -889,4 +900,156 @@ async def test_recursive_type_alias_is_structured_only_at_2026_07_28() -> None:
 
 def test_structured_content_must_be_an_object() -> None:
     with pytest.raises(ToolError, match="not an object"):
-        _build_structured_content(TypeAdapter(list[int]), [1], object_only=True)
+        _build_structured_content(TypeAdapter(list[int]), [1], object_only=True, check_sent_json=True)
+
+
+# -- Tests: a structured result must conform to its outputSchema (issues #158, #160) --
+# 2026-07-28, Tools, Output Schema: "Servers **MUST** provide structured results that conform to this schema."
+
+STRUCTURED_VERSIONS = ["2025-06-18", "2025-11-25", "2026-07-28"]
+
+
+class Reading(BaseModel):
+    x: float
+
+
+async def test_non_finite_float_result_is_a_tool_error_at_2026_07_28() -> None:
+    mcp = AiohttpMCP()
+
+    @mcp.tool()
+    def ratio() -> float:
+        return math.nan
+
+    legacy = [await mcp.call_tool("ratio", {}, version=v) for v in LEGACY_VERSIONS]
+    with pytest.raises(ToolError, match="does not match its output schema"):
+        await mcp.call_tool("ratio", {}, version="2026-07-28")
+
+    assert legacy == [{"content": [TextContent(text="nan")]}] * 3
+
+
+@pytest.mark.parametrize("version", STRUCTURED_VERSIONS)
+@pytest.mark.parametrize("value", [math.inf, -math.inf, math.nan])
+async def test_non_finite_float_in_a_model_is_a_tool_error(version: str, value: float) -> None:
+    mcp = AiohttpMCP()
+
+    @mcp.tool()
+    def reading() -> Reading:
+        return Reading(x=value)
+
+    with pytest.raises(ToolError, match="does not match its output schema"):
+        await mcp.call_tool("reading", {}, version=version)
+
+
+class Count(BaseModel):
+    n: int = Field(gt=0)
+
+
+@pytest.mark.parametrize("version", STRUCTURED_VERSIONS)
+async def test_model_changed_to_break_a_constraint_is_a_tool_error(version: str) -> None:
+    mcp = AiohttpMCP()
+
+    @mcp.tool()
+    def count() -> Count:
+        x = Count(n=1)
+        x.n = -1
+        return x
+
+    with pytest.raises(ToolError, match="does not match its output schema"):
+        await mcp.call_tool("count", {}, version=version)
+
+
+async def test_list_of_models_changed_to_break_a_constraint_is_a_tool_error_at_2026_07_28() -> None:
+    mcp = AiohttpMCP()
+
+    @mcp.tool()
+    def counts() -> list[Count]:
+        x = Count(n=1)
+        x.n = -1
+        return [Count(n=2), x]
+
+    legacy = [await mcp.call_tool("counts", {}, version=v) for v in LEGACY_VERSIONS]
+    with pytest.raises(ToolError, match="does not match its output schema"):
+        await mcp.call_tool("counts", {}, version="2026-07-28")
+
+    assert legacy == [{"content": [TextContent(text='{"n":2}'), TextContent(text='{"n":-1}')]}] * 3
+
+
+class Closed(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    a: int
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def b(self) -> int:
+        return self.a + 1
+
+
+class Renamed(BaseModel):
+    value: int = Field(serialization_alias="wireValue")
+
+
+class Stamped(BaseModel):
+    t: datetime.datetime
+
+    @field_serializer("t")
+    def show(self, t: datetime.datetime) -> str:
+        return t.strftime("%d %b %Y")
+
+
+def closed() -> Closed:
+    return Closed(a=1)
+
+
+def renamed() -> Renamed:
+    return Renamed(value=1)
+
+
+def stamped() -> Stamped:
+    return Stamped(t=datetime.datetime(2027, 1, 1))
+
+
+def called() -> Annotated[Callable[[], int], PlainSerializer(lambda f: f(), return_type=int)]:
+    return lambda: 3
+
+
+# Types whose serialization schema differs from their validation schema: validating what they send would reject a
+# value that conforms, so they keep the check of the Python value
+@pytest.mark.parametrize(
+    ("fn", "versions", "structured", "text"),
+    [
+        pytest.param(closed, STRUCTURED_VERSIONS, {"a": 1, "b": 2}, '{"a":1,"b":2}', id="computed-field-extra-forbid"),
+        pytest.param(renamed, STRUCTURED_VERSIONS, {"wireValue": 1}, '{"wireValue":1}', id="serialization-alias"),
+        pytest.param(stamped, STRUCTURED_VERSIONS, {"t": "01 Jan 2027"}, '{"t":"01 Jan 2027"}', id="field-serializer"),
+        pytest.param(called, ["2026-07-28"], 3, "3", id="no-validation-schema"),
+    ],
+)
+async def test_result_of_a_type_that_does_not_validate_what_it_sends_is_unchanged(
+    fn: Callable[..., Any], versions: list[str], structured: Any, text: str
+) -> None:
+    mcp = AiohttpMCP()
+    mcp.add_tool(fn, name="tool")
+
+    results = [await mcp.call_tool("tool", {}, version=v) for v in versions]
+
+    assert results == [{"content": [TextContent(text=text)], "structuredContent": structured}] * len(versions)
+
+
+class Untyped(BaseModel):
+    t: datetime.datetime
+
+    @field_serializer("t")
+    def show(self, t: datetime.datetime):  # type: ignore[no-untyped-def]
+        return t.strftime("%d %b %Y")
+
+
+async def test_field_serializer_without_return_type_that_validation_cannot_read_is_a_tool_error() -> None:
+    """The residual risk of validating the JSON sent: without a return annotation the serializer leaves the schema of
+    the field as it was, so validation reads what it writes, and fails here."""
+    mcp = AiohttpMCP()
+
+    @mcp.tool()
+    def untyped() -> Untyped:
+        return Untyped(t=datetime.datetime(2027, 1, 1))
+
+    with pytest.raises(ToolError, match="does not match its output schema"):
+        await mcp.call_tool("untyped", {}, version="2025-11-25")

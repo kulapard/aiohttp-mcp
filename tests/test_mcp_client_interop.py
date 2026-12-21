@@ -3,6 +3,7 @@
 import asyncio
 import datetime
 import json
+import math
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from http import HTTPStatus
@@ -725,3 +726,18 @@ async def test_cancelled_request_leaves_no_task() -> None:
     await asyncio.wait([handler])
 
     assert await no_task_left(before)
+
+
+async def test_official_client_gets_a_tool_error_for_a_non_finite_float() -> None:
+    """Issue #158: the client used to reject ``"structuredContent": null`` against ``{"type": "number"}``."""
+    mcp = AiohttpMCP()
+
+    @mcp.tool()
+    async def ratio() -> float:
+        return math.nan
+
+    async with run_server(AppBuilder(mcp=mcp, path=PATH)) as url, Client(url) as client:
+        version = client.protocol_version
+        result = await client.call_tool("ratio", {})
+
+    assert (version, result.is_error, result.structured_content) == ("2026-07-28", True, None)
