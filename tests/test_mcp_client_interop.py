@@ -29,7 +29,7 @@ from mcp.types import (
     ToolsCapability,
 )
 from multidict import CIMultiDict
-from pydantic import BaseModel, Field, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from aiohttp_mcp import AiohttpMCP, AppBuilder, Context, build_mcp_app, get_current_context
 from aiohttp_mcp.protocol.models import Content, GetPromptResult, PromptMessage
@@ -741,3 +741,25 @@ async def test_official_client_gets_a_tool_error_for_a_non_finite_float() -> Non
         result = await client.call_tool("ratio", {})
 
     assert (version, result.is_error, result.structured_content) == ("2026-07-28", True, None)
+
+
+class CheckedCount(BaseModel):
+    model_config = ConfigDict(validate_assignment=True)
+    n: int = Field(gt=0)
+
+
+@pytest.mark.parametrize("mode", ["auto", "legacy"])
+async def test_official_client_gets_a_tool_error_for_a_refused_assignment(mode: str) -> None:
+    """Issue #160: validate_assignment refuses a change that breaks a constraint inside the tool."""
+    mcp = AiohttpMCP()
+
+    @mcp.tool()
+    async def count() -> CheckedCount:
+        x = CheckedCount(n=1)
+        x.n = -1
+        return x
+
+    async with run_server(AppBuilder(mcp=mcp, path=PATH)) as url, Client(url, mode=mode) as client:
+        result = await client.call_tool("count", {})
+
+    assert (result.is_error, result.structured_content) == (True, None)
