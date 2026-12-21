@@ -81,11 +81,14 @@ class MCPServer:
         *,
         http_request: "Request | None" = None,
         send_notification: NotificationSink | None = None,
+        method_found: Callable[[], None] | None = None,
     ) -> JSONRPCResponse | JSONRPCError:
         """Handle one JSON-RPC request at ``served_version`` and return its response.
 
         The request's notifications, such as a tool's ``ctx.info()``, go to ``send_notification`` while it runs;
-        without one they are dropped. ``http_request`` is passed through to the tool's context.
+        without one they are dropped. ``http_request`` is passed through to the tool's context. ``method_found`` is
+        called once the dispatcher has found the method, before it runs it: from then on the response cannot be
+        method not found (ADR 0002).
         """
         request_id = request.id
         method = request.method
@@ -99,9 +102,6 @@ class MCPServer:
             # 2026-07-28 removes logging/setLevel: a request asks for its own log level in _meta
             if method == "logging/setLevel" and not VERSION_RULES[served_version].request_log_level:
                 return JSONRPCResponse(id=request_id, result=_set_level(params))
-
-            if method == "ping":
-                return JSONRPCResponse(id=request_id, result=self._with_modern_fields({}, method, served_version))
 
             async def _send_notification(method_name: str, notification_params: dict[str, Any] | None) -> None:
                 if send_notification is not None:
@@ -120,7 +120,7 @@ class MCPServer:
             )
             token = set_current_context(ctx)
             try:
-                result = await self._dispatch(method, params, served_version)
+                result = await self._dispatch(method, params, served_version, method_found)
             finally:
                 reset_current_context(token)
             return JSONRPCResponse(id=request_id, result=self._with_modern_fields(result, method, served_version))
@@ -198,7 +198,7 @@ class MCPServer:
 
         return result_dict, negotiated_version
 
-    def _handle_discover(self) -> dict[str, Any]:
+    async def _handle_discover(self, params: dict[str, Any], version: str) -> dict[str, Any]:
         """Handle a 2026-07-28 ``server/discover`` request."""
         # No listChanged/subscribe: 2026-07-28 delivers those notifications only via subscriptions/listen (#98)
         capabilities = ServerCapabilities(
@@ -214,43 +214,65 @@ class MCPServer:
         )
         return result.model_dump(mode="json", exclude_none=True)
 
-    async def _dispatch(self, method: str, params: dict[str, Any], version: str) -> dict[str, Any]:
-        """Dispatch a JSON-RPC method to the appropriate handler."""
-        # server/discover exists only in 2026-07-28: a 2025-xx request gets method not found
-        if method == "server/discover" and VERSION_RULES[version].discover:
-            return self._handle_discover()
+    async def _dispatch(
+        self, method: str, params: dict[str, Any], version: str, method_found: Callable[[], None] | None = None
+    ) -> dict[str, Any]:
+        """Find the method's handler, report that it was found, then run it."""
+        handler = self._handler(method, version)
+        if handler is None:
+            raise _MethodNotFoundError(f"Method not found: {method}")
+        if method_found is not None:
+            method_found()
 
         # Lists are not paginated (#194), so the server has issued no cursor it could accept
         if method in _LIST_METHODS and "cursor" in params:
             raise _InvalidParamsError("Invalid params: invalid cursor")
 
-        if method == "tools/list":
-            tools = await self.registry.list_tools(version)
-            return {"tools": [dump_for_version(t, version) for t in tools]}
+        return await handler(params, version)
 
-        elif method == "tools/call":
-            return await self._call_tool(params, version)
+    def _handler(self, method: str, version: str) -> Callable[[dict[str, Any], str], Awaitable[dict[str, Any]]] | None:
+        """The handler of ``method`` at ``version``, or None if the server does not implement it there."""
+        rules = VERSION_RULES[version]
+        match method:
+            # server/discover exists only in 2026-07-28: a 2025-xx request gets method not found
+            case "server/discover" if rules.discover:
+                return self._handle_discover
+            case "ping" if rules.ping:
+                return self._ping
+            case "tools/list":
+                return self._list_tools
+            case "tools/call":
+                return self._call_tool
+            case "resources/list":
+                return self._list_resources
+            case "resources/read":
+                return self._read_resource
+            case "resources/templates/list":
+                return self._list_resource_templates
+            case "prompts/list":
+                return self._list_prompts
+            case "prompts/get":
+                return self._get_prompt
+        return None
 
-        elif method == "resources/list":
-            resources = await self.registry.list_resources()
-            return {"resources": [dump_for_version(r, version) for r in resources]}
+    async def _ping(self, params: dict[str, Any], version: str) -> dict[str, Any]:
+        return {}
 
-        elif method == "resources/read":
-            return await self._read_resource(params, version)
+    async def _list_tools(self, params: dict[str, Any], version: str) -> dict[str, Any]:
+        tools = await self.registry.list_tools(version)
+        return {"tools": [dump_for_version(t, version) for t in tools]}
 
-        elif method == "resources/templates/list":
-            templates = await self.registry.list_resource_templates()
-            return {"resourceTemplates": [dump_for_version(t, version) for t in templates]}
+    async def _list_resources(self, params: dict[str, Any], version: str) -> dict[str, Any]:
+        resources = await self.registry.list_resources()
+        return {"resources": [dump_for_version(r, version) for r in resources]}
 
-        elif method == "prompts/list":
-            prompts = await self.registry.list_prompts()
-            return {"prompts": [dump_for_version(p, version) for p in prompts]}
+    async def _list_resource_templates(self, params: dict[str, Any], version: str) -> dict[str, Any]:
+        templates = await self.registry.list_resource_templates()
+        return {"resourceTemplates": [dump_for_version(t, version) for t in templates]}
 
-        elif method == "prompts/get":
-            return await self._get_prompt(params, version)
-
-        else:
-            raise _MethodNotFoundError(f"Method not found: {method}")
+    async def _list_prompts(self, params: dict[str, Any], version: str) -> dict[str, Any]:
+        prompts = await self.registry.list_prompts()
+        return {"prompts": [dump_for_version(p, version) for p in prompts]}
 
     async def _get_prompt(self, params: dict[str, Any], version: str) -> dict[str, Any]:
         name = params.get("name")

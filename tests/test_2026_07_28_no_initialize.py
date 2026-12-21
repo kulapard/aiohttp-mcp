@@ -98,7 +98,6 @@ async def post(
 @pytest.mark.parametrize(
     ("method", "params", "expected"),
     [
-        pytest.param("ping", {}, modern({}), id="ping"),
         pytest.param(
             "tools/call",
             {"name": "echo", "arguments": {"message": "hi"}},

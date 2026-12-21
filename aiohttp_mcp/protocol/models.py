@@ -4,8 +4,10 @@ Defines all JSON-RPC and MCP entity types needed for the protocol,
 replacing imports from the `mcp` package.
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from enum import StrEnum
+from http import HTTPStatus
 from typing import Annotated, Any, Literal, NotRequired, TypedDict, get_args
 
 from pydantic import AnyUrl, BaseModel, ConfigDict, Field, RootModel, field_validator
@@ -25,6 +27,7 @@ RESOURCE_NOT_FOUND: int = -32002
 # 2026-07-28 error codes; UnsupportedProtocolVersion was renumbered from -32004
 # (see https://modelcontextprotocol.io/specification/2026-07-28/changelog)
 HEADER_MISMATCH: int = -32020
+MISSING_REQUIRED_CLIENT_CAPABILITY: int = -32021
 UNSUPPORTED_PROTOCOL_VERSION: int = -32022
 
 
@@ -62,6 +65,10 @@ class VersionRules:
     # A request asks for log messages with params["_meta"] LOG_LEVEL_META_KEY and gets none without it, and
     # logging/setLevel does not exist. At the other versions a request gets every log message
     request_log_level: bool
+    # ping exists. 2026-07-28 removes it (Key Changes, Major changes, item 5)
+    ping: bool
+    # The HTTP status of a handler error whose code the revision ties to one; every other response gets 200
+    error_statuses: Mapping[int, HTTPStatus]
 
 
 _LEGACY = VersionRules(
@@ -72,6 +79,9 @@ _LEGACY = VersionRules(
     request_log_level=False,
     unknown_resource_code=RESOURCE_NOT_FOUND,
     structured_output=StructuredOutput.OBJECT,
+    ping=True,
+    # A legacy revision ties no status to an error code
+    error_statuses={},
 )
 
 # Every version the server speaks, newest first, and how a request served at it is handled
@@ -85,6 +95,14 @@ VERSION_RULES: dict[str, VersionRules] = {
         # 2026-07-28 retired -32002 for -32602 (SEP-2164)
         unknown_resource_code=INVALID_PARAMS,
         structured_output=StructuredOutput.ANY,
+        ping=False,
+        # Streamable HTTP, Protocol Version Header: "If the server does not implement the requested RPC method, it
+        # **MUST** respond with `404 Not Found`". Basic, `_meta`: for a MissingRequiredClientCapabilityError "On
+        # HTTP, the response status **MUST** be `400 Bad Request`"; nothing returns it yet (#190)
+        error_statuses={
+            METHOD_NOT_FOUND: HTTPStatus.NOT_FOUND,
+            MISSING_REQUIRED_CLIENT_CAPABILITY: HTTPStatus.BAD_REQUEST,
+        },
     ),
     "2025-11-25": _LEGACY,
     "2025-06-18": _LEGACY,
