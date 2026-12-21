@@ -23,6 +23,7 @@ from unittest.mock import patch
 import pytest
 from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestClient, TestServer
+from aiohttp.typedefs import Middleware
 from aiohttp_sse import EventSourceResponse
 
 from aiohttp_mcp import AiohttpMCP, AppBuilder, Context, build_mcp_app
@@ -278,6 +279,21 @@ async def wait_for_disconnect(request: web.Request) -> None:
         await asyncio.sleep(0.01)
 
 
+def marking_handled(handled: asyncio.Event) -> Middleware:
+    """A middleware that sets ``handled`` once the handler has returned or raised."""
+
+    @web.middleware
+    async def mark_handled(
+        request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
+    ) -> web.StreamResponse:
+        try:
+            return await handler(request)
+        finally:
+            handled.set()
+
+    return mark_handled
+
+
 def sse_messages(body: str) -> list[dict[str, Any]]:
     return [json.loads(line.removeprefix("data: ")) for line in body.splitlines() if line.startswith("data: ")]
 
@@ -311,15 +327,6 @@ async def test_tool_runs_to_completion_after_client_closes_its_sse_stream(
     requests: list[web.Request] = []
     mcp = AiohttpMCP()
 
-    @web.middleware
-    async def mark_handled(
-        request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
-    ) -> web.StreamResponse:
-        try:
-            return await handler(request)
-        finally:
-            handled.set()
-
     @mcp.tool()
     async def slow() -> str:
         """Notify and finish once released"""
@@ -335,7 +342,7 @@ async def test_tool_runs_to_completion_after_client_closes_its_sse_stream(
         return "done"
 
     app = AppBuilder(mcp=mcp, path=TEST_PATH, json_response=False).build()
-    app.middlewares.append(mark_handled)
+    app.middlewares.append(marking_handled(handled))
     params = rpc_params(protocol_version, {"name": "slow", "arguments": {}})
     if "_meta" in params:
         # A 2026-07-28 request gets log messages only when it names a level
@@ -370,15 +377,6 @@ async def test_tool_runs_to_completion_when_the_client_leaves_before_the_stream_
     requests: list[web.Request] = []
     mcp = AiohttpMCP()
 
-    @web.middleware
-    async def mark_handled(
-        request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
-    ) -> web.StreamResponse:
-        try:
-            return await handler(request)
-        finally:
-            handled.set()
-
     @mcp.tool()
     async def slow() -> str:
         """Finish once released"""
@@ -391,7 +389,7 @@ async def test_tool_runs_to_completion_when_the_client_leaves_before_the_stream_
         return "done"
 
     app = build_mcp_app(mcp, path=TEST_PATH)
-    app.middlewares.append(mark_handled)
+    app.middlewares.append(marking_handled(handled))
     async with run_on_default_runner(app, TEST_PATH) as url, ClientSession() as session:
         posting = asyncio.create_task(session.post(url, json=tools_call("slow"), headers=rpc_headers(None)))
         async with asyncio.timeout(5.0):
