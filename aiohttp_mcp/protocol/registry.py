@@ -6,6 +6,7 @@ Replaces FastMCP's internal tool/resource/prompt management.
 
 import contextlib
 import dataclasses
+import functools
 import inspect
 import json as _json_module
 import logging
@@ -603,18 +604,44 @@ def _output_schema_at(td: ToolDef, version: str | None) -> dict[str, Any] | None
 def _resolved_return_annotation(fn: Callable[..., Any], annotation: Any) -> Any:
     """``annotation``, the return annotation of the tool's signature, with forward references resolved, metadata kept.
 
-    They resolve in the module of the function the signature comes from: ``fn``, or the function its
-    ``__wrapped__`` chain reaches, stopping as ``inspect.signature`` does at an explicit ``__signature__``.
-    ``annotation`` itself where ``get_type_hints`` cannot resolve it. Up to Python 3.13 equal
+    They resolve in the module of the function the signature comes from (``_signature_owner``).
+    ``annotation`` itself where ``get_type_hints`` cannot resolve it: pydantic then resolves its forward
+    references in this module (issue #217). Up to Python 3.13 equal
     ``Annotated[...]`` expressions in different modules share one ``ForwardRef``, which keeps the
     value it was first evaluated to. A ``localns`` that is not the module's globals makes
     ``get_type_hints`` evaluate it again, in that module.
     """
-    owner = inspect.unwrap(fn, stop=lambda f: hasattr(f, "__signature__"))
+    owner = _signature_owner(fn)
     return_only = types.SimpleNamespace(__annotations__={"return": annotation})
     with contextlib.suppress(Exception):  # a name get_type_hints cannot resolve
         annotation = get_type_hints(return_only, getattr(owner, "__globals__", {}), {}, include_extras=True)["return"]
     return annotation
+
+
+def _signature_owner(fn: Callable[..., Any]) -> Any:
+    """The callable whose signature ``inspect.signature(fn)`` gives, so its module is where the annotations resolve.
+
+    It follows what ``inspect.signature`` follows, in any order: ``__wrapped__``, the ``func`` of a
+    ``functools.partial``, and the ``__call__`` of a callable instance's class, a classmethod's function
+    included. Like ``inspect.signature`` it stops at an explicit ``__signature__``, and an object with a
+    ``__signature__`` of ``None`` ends only its ``__wrapped__`` chain. It also stops at an object it has
+    already passed, since ``__wrapped__`` may lead back to a partial it came from.
+    """
+    owner: Any = fn
+    seen: set[int] = set()  # ids of objects fn holds, so none is freed and reused during the walk
+    while id(owner) not in seen and not isinstance(getattr(owner, "__signature__", None), inspect.Signature):
+        seen.add(id(owner))
+        if hasattr(owner, "__wrapped__") and not hasattr(owner, "__signature__"):
+            owner = owner.__wrapped__
+        elif isinstance(owner, functools.partial):
+            owner = owner.func
+        elif inspect.isfunction(call := type(owner).__call__):
+            owner = call
+        elif inspect.ismethod(call):  # a classmethod __call__, bound to the class
+            owner = call.__func__
+        else:
+            break
+    return owner
 
 
 def _returns_content_blocks(return_type: Any, core_schema: Mapping[str, Any]) -> bool:
