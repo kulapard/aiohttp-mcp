@@ -13,17 +13,18 @@ import json
 import re
 import subprocess
 import sys
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-# Every function must score below this. #220 lowers it to 8.
-CEILING = 20.0
+# Every function must score below this (#220): a complexity of 7 at most, and more coverage the more complex
+CEILING = 8.0
 
 ROOT = Path(__file__).resolve().parent.parent
 PACKAGE = "aiohttp_mcp"
-# Every function gets a C901 message with its complexity at a cap of 0, and --ignore-noqa keeps a `# noqa: C901`,
-# which lifts the lint cap, from hiding a function here
+# Every function gets a C901 message with its complexity at a cap of 0, and --ignore-noqa keeps a noqa comment for
+# C901, which lifts the lint cap, from hiding a function here
 RUFF = [
     *["uv", "run", "ruff", "check", PACKAGE, "--select", "C901", "--config", "lint.mccabe.max-complexity = 0"],
     *["--ignore-noqa", "--output-format", "json", "--exit-zero"],
@@ -64,26 +65,33 @@ def complexities(diagnostics: list[dict[str, Any]], root: Path) -> dict[tuple[st
     return found
 
 
+def _check_version(report: dict[str, Any]) -> None:
+    version = report["meta"]["version"]
+    if tuple(int(part) for part in re.findall(r"\d+", version)[:3]) < MINIMUM_COVERAGE:
+        raise SystemExit(f"coverage.py {version} wrote the report; this check needs 7.17.3 or later (uv sync)")
+
+
+def _functions(report: dict[str, Any]) -> Iterator[tuple[str, int, str, float]]:
+    """The file, ``def`` line, name and coverage (0 to 1) of each function of a coverage.py JSON report."""
+    for path, file in report["files"].items():
+        for name, function in file["functions"].items():
+            if name:  # "" holds the code outside any function
+                yield path, function["start_line"], name, function["summary"]["percent_covered"] / 100
+
+
 def scores(report: dict[str, Any], complexity: dict[tuple[str, int], int]) -> list[Score]:
     """A score for each function of a coverage.py JSON report, highest first.
 
     Every function of the report must have a complexity, and every function with a complexity must be in the report.
     """
-    version = report["meta"]["version"]
-    if tuple(int(part) for part in re.findall(r"\d+", version)[:3]) < MINIMUM_COVERAGE:
-        raise SystemExit(f"coverage.py {version} wrote the report; this check needs 7.17.3 or later (uv sync)")
+    _check_version(report)
     found: list[Score] = []
     unmatched: list[str] = []
-    for path, file in report["files"].items():
-        for name, function in file["functions"].items():
-            if not name:  # the code outside any function
-                continue
-            line = function["start_line"]
-            if (path, line) not in complexity:
-                unmatched.append(f"{path}:{line} {name}")
-                continue
-            coverage = function["summary"]["percent_covered"] / 100
+    for path, line, name, coverage in _functions(report):
+        if (path, line) in complexity:
             found.append(Score(path, line, name, complexity[path, line], coverage))
+        else:
+            unmatched.append(f"{path}:{line} {name}")
     missing = sorted(complexity.keys() - {(score.path, score.line) for score in found})
     errors = []
     if unmatched:
