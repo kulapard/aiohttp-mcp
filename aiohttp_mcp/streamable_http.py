@@ -107,8 +107,10 @@ class _HeldResponse:
         self._timer: asyncio.TimerHandle | None = None
         # True once the stream's headers went out: it then has pings to stop, and the handler returns it
         self._streaming = False
-        # False once the response is decided, the handler ends or the client is gone: nothing is sent after that
+        # False once the response is decided, the handler ends or the client is gone: no notification is sent after
         self._accepting = True
+        # True once a write failed: the client is gone, and the response is not sent either
+        self._gone = False
 
     def start_timer(self) -> None:
         """Open the stream if the request sends nothing within aiohttp-sse's ping interval from now."""
@@ -117,7 +119,9 @@ class _HeldResponse:
         self._timer = asyncio.get_running_loop().call_later(interval, self._open_stream)
 
     async def send(self, notification: JSONRPCNotification) -> None:
-        if not self._accepting:
+        # Sent while the stream opens, from a response-prepare hook, say: the stream it would go on is not open, and
+        # waiting for it would wait for itself
+        if not self._accepting or asyncio.current_task() is self._opening:
             return
         data = notification.model_dump_json(by_alias=True, exclude_none=True)
         async with self._writing:
@@ -130,18 +134,19 @@ class _HeldResponse:
         if self._timer is not None:
             self._timer.cancel()
         # Closed before the write, so that nothing a still running task sends can follow the response
-        was_accepting, self._accepting = self._accepting, False
+        self._accepting = False
         if self._opening is None:
             return json_response(response, response_status(response, served_version))
-        if was_accepting:
-            try:
-                data = response.model_dump_json(by_alias=True, exclude_none=True)
-            except PydanticSerializationError as err:
-                # The stream has started: the error goes out on it, since the client gets no second response
-                logger.exception("Cannot serialize the response")
-                error = ErrorData(code=INTERNAL_ERROR, message=f"Cannot serialize the response: {err}")
-                data = JSONRPCError(id=response.id, error=error).model_dump_json(by_alias=True, exclude_none=True)
-            async with self._writing:
+        try:
+            data = response.model_dump_json(by_alias=True, exclude_none=True)
+        except PydanticSerializationError as err:
+            # The stream has started: the error goes out on it, since the client gets no second response
+            logger.exception("Cannot serialize the response")
+            error = ErrorData(code=INTERNAL_ERROR, message=f"Cannot serialize the response: {err}")
+            data = JSONRPCError(id=response.id, error=error).model_dump_json(by_alias=True, exclude_none=True)
+        async with self._writing:
+            # Checked under the lock: a write the response waited for may have failed
+            if not self._gone:
                 await self._write(data)
         if not self._streaming:
             # The client left before the stream could open: aiohttp drops this response unsent
@@ -199,6 +204,7 @@ class _HeldResponse:
             # stalled past its send timeout and aborted the connection
             logger.debug("Client is gone: dropping the messages of this request from now on")
             self._accepting = False
+            self._gone = True
 
 
 def _retrieve_exception(task: asyncio.Task[Any]) -> None:

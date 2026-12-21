@@ -26,7 +26,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from aiohttp.typedefs import Middleware
 from aiohttp_sse import EventSourceResponse
 
-from aiohttp_mcp import AiohttpMCP, AppBuilder, Context, build_mcp_app
+from aiohttp_mcp import AiohttpMCP, AppBuilder, Context, build_mcp_app, get_current_context
 from aiohttp_mcp.admission import CONTENT_TYPE_JSON, CONTENT_TYPE_SSE
 from aiohttp_mcp.protocol.models import LOG_LEVEL_META_KEY, MCP_PROTOCOL_VERSION_HEADER
 
@@ -533,6 +533,35 @@ async def test_response_follows_a_notification_waiting_for_the_stream(
         for message in messages
     ]
     assert kinds == ["first", last]
+
+
+@pytest.mark.parametrize("protocol_version", [None, "2026-07-28"])
+async def test_response_prepare_hook_that_logs_does_not_block_the_stream(protocol_version: str | None) -> None:
+    """An ``on_response_prepare`` hook runs while the stream opens, in the request's context: a log message it
+    sends is dropped, since the stream it would go on is not open yet, instead of waiting for that stream."""
+    hooked: list[str] = []
+
+    async def log_on_prepare(request: web.Request, response: web.StreamResponse) -> None:
+        if isinstance(response, EventSourceResponse):
+            await get_current_context().info("preparing")
+            hooked.append("preparing")
+
+    params = rpc_params(protocol_version, {"name": "notifying", "arguments": {}})
+    if "_meta" in params:
+        params["_meta"][LOG_LEVEL_META_KEY] = "info"
+    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
+    app = build_mcp_app(build_notifying_mcp(), path=TEST_PATH)
+    app.on_response_prepare.append(log_on_prepare)
+    async with TestClient(TestServer(app)) as http, asyncio.timeout(5.0):
+        response = await http.post(TEST_PATH, json=call, headers=rpc_headers(protocol_version, call))
+        messages = await response_messages(response)
+
+    *notifications, result = messages
+    assert (hooked, notifications, result["result"]["content"]) == (
+        ["preparing"],
+        [log_message("one"), log_message("two")],
+        DONE["content"],
+    )
 
 
 async def test_cancelled_handler_sends_nothing_after_it() -> None:

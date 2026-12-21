@@ -178,3 +178,37 @@ async def test_handler_cancelled_while_the_stream_opens_stops_its_pings(monkeypa
         await asyncio.sleep(0)
 
     assert (handler.cancelled(), [ping.cancelled() for ping in pings]) == (True, [True])
+
+
+async def test_response_is_not_written_after_a_failed_write(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A task's notification fails because the client is gone while the response waits behind it: the response is
+    dropped with every later message, not written to the failed stream."""
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    writes: list[str] = []
+
+    async def prepare(self: EventSourceResponse, request: web.Request) -> None:
+        self._ping_task = asyncio.create_task(asyncio.sleep(3600))
+
+    async def send(self: EventSourceResponse, data: str, event: str | None = None) -> None:
+        writes.append(data)
+        entered.set()
+        await release.wait()
+        raise ConnectionResetError
+
+    monkeypatch.setattr(EventSourceResponse, "prepare", prepare)
+    monkeypatch.setattr(EventSourceResponse, "send", send)
+    notification = JSONRPCNotification(method="notifications/message", params={"level": "info", "data": "first"})
+    tasks: list[asyncio.Task[None]] = []
+
+    async def handle(notify: Any, method_found: Any) -> JSONRPCResponse:
+        tasks.append(asyncio.create_task(notify(notification)))
+        await entered.wait()
+        # The response now waits for the write under way, which then fails
+        asyncio.get_running_loop().call_soon(release.set)
+        return JSONRPCResponse(id=1, result={})
+
+    await respond(MagicMock(spec=web.Request), handle, "2025-11-25")
+    await asyncio.gather(*tasks)
+
+    assert [json.loads(data).get("method", "response") for data in writes] == ["notifications/message"]
