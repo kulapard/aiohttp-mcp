@@ -44,7 +44,7 @@ def _cancelled_on_disconnect(request: web.Request) -> bool:
     Either way aiohttp has closed the transport, but it has put a different exception on the request's body
     first: the connection's error (``ConnectionResetError`` for a client that closed it) on a disconnect,
     ``asyncio.CancelledError`` on shutdown (``RequestHandler.connection_lost`` and ``shutdown`` in aiohttp's
-    web_protocol.py, read in 3.9.0 and 3.14.5).
+    web_protocol.py, read in 3.11.0, the lowest supported, and 3.14.5).
     """
     exception = request.content.exception()
     return exception is not None and not isinstance(exception, asyncio.CancelledError)
