@@ -9,12 +9,23 @@ import json
 import logging
 import math
 import sys
+import types
 from collections.abc import Callable, Iterable, Sequence
 from typing import Annotated, Any, Literal, TypedDict, cast
 
 import pytest
 import typing_extensions
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, TypeAdapter, field_serializer, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    GetCoreSchemaHandler,
+    TypeAdapter,
+    field_serializer,
+    model_validator,
+)
+from pydantic_core import CoreSchema
 
 from aiohttp_mcp import AiohttpMCP, CallToolResult
 from aiohttp_mcp.protocol.models import Content, TextContent
@@ -755,6 +766,144 @@ async def test_forward_reference_to_a_name_defined_nowhere_registers_without_out
     tools = await registry.list_tools(version)
     assert tools[0].outputSchema is None
     assert await registry.call_tool_result("nowhere", {}, version) == {"content": [TextContent(text="hi")]}
+
+
+# -- Tests: the module a partial or a callable instance resolves its return annotation in (issue #217) --
+
+
+@pytest.mark.parametrize("version", ["2025-11-25", "2026-07-28"])
+async def test_known_limit_forward_reference_the_tool_module_does_not_define_resolves_in_the_registry(
+    version: str,
+) -> None:
+    # Known limit of #217: where get_type_hints fails, pydantic resolves the raw annotation in registry.py,
+    # so a name the tool's module does not define but registry.py imports gets that class's schema.
+    # A fix for the fallback turns this test red: then the tool gets no outputSchema and a warning
+    namespace: dict[str, Any] = {"Annotated": Annotated}
+    exec("async def own() -> Annotated['Icon', 'note']:\n    return {'src': 'icon.png'}\n", namespace)
+    registry = Registry()
+    registry.register_tool(namespace["own"])
+
+    tools = await registry.list_tools(version)
+    assert tools[0].outputSchema is not None
+    assert tools[0].outputSchema["required"] == ["src"]  # the MCP Icon
+
+
+def own_icon_partial() -> Callable[..., Any]:
+    return functools.partial(own_typed_dict_tool("Icon", "Annotated['Icon', 'note']"))
+
+
+def own_icon_callable_instance() -> Callable[..., Any]:
+    namespace: dict[str, Any] = {"Annotated": Annotated, "TypedDict": typing_extensions.TypedDict}
+    exec(
+        "class Icon(TypedDict):\n"
+        "    text: str\n"
+        "\n"
+        "class Own:\n"
+        "    def __call__(self) -> Annotated['Icon', 'note']:\n"
+        "        return {'text': 'hi'}\n",
+        namespace,
+    )
+    return cast("Callable[..., Any]", namespace["Own"]())
+
+
+def own_icon_partial_of_a_callable_instance() -> Callable[..., Any]:
+    return functools.partial(own_icon_callable_instance())
+
+
+def own_icon_classmethod_instance() -> Callable[..., Any]:
+    namespace: dict[str, Any] = {"Annotated": Annotated, "TypedDict": typing_extensions.TypedDict}
+    exec(
+        "class Icon(TypedDict):\n"
+        "    text: str\n"
+        "\n"
+        "class Own:\n"
+        "    @classmethod\n"
+        "    def __call__(cls) -> Annotated['Icon', 'note']:\n"
+        "        return {'text': 'hi'}\n",
+        namespace,
+    )
+    return cast("Callable[..., Any]", namespace["Own"]())
+
+
+@pytest.mark.parametrize("version", ["2025-11-25", "2026-07-28"])
+@pytest.mark.parametrize(
+    "make_tool",
+    [
+        own_icon_partial,
+        own_icon_callable_instance,
+        own_icon_partial_of_a_callable_instance,
+        own_icon_classmethod_instance,
+    ],
+    ids=["partial", "callable-instance", "partial-of-a-callable-instance", "classmethod-call"],
+)
+async def test_forward_reference_resolves_in_the_module_a_partial_or_callable_instance_comes_from(
+    make_tool: Callable[[], Callable[..., Any]], version: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    # The tool's module defines its own Icon, which the MCP Icon registry.py imports must not override
+    registry = Registry()
+    registry.register_tool(make_tool(), name="own")
+
+    tools = await registry.list_tools(version)
+    assert tools[0].outputSchema == text_schema("Icon")
+    assert await registry.call_tool_result("own", {}, version) == SCHEMA_ONLY_RESULT
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+@pytest.mark.parametrize("version", ["2025-11-25", "2026-07-28"])
+async def test_partial_with_its_own_signature_whose_function_wraps_it_back_registers(version: str) -> None:
+    # inspect.signature stops at the partial's explicit __signature__; a walk that goes on from it never ends
+    def base() -> Payload:
+        return {"text": "hi"}
+
+    tool = functools.partial(base)
+    tool.__signature__ = inspect.signature(base)  # type: ignore[attr-defined]
+    base.__wrapped__ = tool  # type: ignore[attr-defined]
+    registry = Registry()
+    registry.register_tool(tool, name="cycle")
+
+    tools = await registry.list_tools(version)
+    assert tools[0].outputSchema == text_schema("Payload")
+    assert await registry.call_tool_result("cycle", {}, version) == SCHEMA_ONLY_RESULT
+
+
+@pytest.mark.parametrize("version", ["2025-11-25", "2026-07-28"])
+async def test_partial_whose_signature_is_none_resolves_in_its_function_module(version: str) -> None:
+    # inspect.signature goes on to the partial's func when __signature__ is None
+    tool = functools.partial(own_typed_dict_tool("OnlyHere", "Annotated['OnlyHere', 'note']"))
+    tool.__signature__ = None  # type: ignore[attr-defined]
+    registry = Registry()
+    registry.register_tool(tool, name="own")
+
+    tools = await registry.list_tools(version)
+    assert tools[0].outputSchema == text_schema("OnlyHere")
+    assert await registry.call_tool_result("own", {}, version) == SCHEMA_ONLY_RESULT
+
+
+class Tagged:
+    """A generic whose parameter is a tag pydantic does not read, not a type."""
+
+    def __class_getitem__(cls, item: Any) -> types.GenericAlias:
+        return types.GenericAlias(cls, item)
+
+    @classmethod
+    def __get_pydantic_core_schema__(cls, source: Any, handler: GetCoreSchemaHandler) -> CoreSchema:
+        return handler(int)
+
+
+async def test_annotation_get_type_hints_cannot_read_but_pydantic_can_keeps_its_schema() -> None:
+    # get_type_hints raises SyntaxError for a parameter that is not an expression; TypeAdapter builds the schema
+    def tagged() -> Tagged["not a name!"]:  # type: ignore[type-arg,valid-type]  # noqa: F722
+        return 3  # type: ignore[return-value]
+
+    registry = Registry()
+    registry.register_tool(tagged)
+
+    tools = await registry.list_tools("2026-07-28")
+    assert tools[0].outputSchema == {"type": "integer"}
+    assert await registry.call_tool_result("tagged", {}, "2026-07-28") == {
+        "content": [TextContent(text="3")],
+        "structuredContent": 3,
+    }
 
 
 # -- Tests: structured results for any return type at 2026-07-28 (issue #101) --
