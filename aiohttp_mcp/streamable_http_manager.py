@@ -98,13 +98,12 @@ class StreamableHTTPSessionManager:
             # Sending Messages to the Server, item 4: only notifications or responses get 202 with no body
             return json_response(None, HTTPStatus.ACCEPTED)
         if self.json_response:
-            # Each response in its request's place; the requests' notifications are dropped
-            async with asyncio.TaskGroup() as group:
-                tasks = [
-                    group.create_task(self._handle_element(request, element, batch.served_version))
-                    for element in batch.elements
-                ]
-            return json_batch_response([task.result() for task in tasks])
+            # Each response in its request's place; the requests' notifications are dropped. handle_request answers
+            # every error of a request, so none cancels the others
+            responses = await asyncio.gather(
+                *(self._handle_element(request, element, batch.served_version) for element in batch.elements)
+            )
+            return json_batch_response(responses)
         return await respond_batch(
             request,
             [

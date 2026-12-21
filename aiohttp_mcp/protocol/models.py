@@ -68,7 +68,8 @@ class VersionRules:
     # ping exists. 2026-07-28 removes it (Key Changes, Major changes, item 5)
     ping: bool
     # A POST body may be a JSON array batching requests and notifications, or responses (2025-03-26, Streamable HTTP,
-    # Sending Messages to the Server, item 3); later revisions require a single message
+    # Sending Messages to the Server, item 3); later revisions require a single message. A batch's requests are not
+    # checked for standard_headers and get 200 whatever error_statuses says: only a version without either may set it
     batches: bool
     # The HTTP status of a handler error whose code the revision ties to one; every other response gets 200
     error_statuses: Mapping[int, HTTPStatus]

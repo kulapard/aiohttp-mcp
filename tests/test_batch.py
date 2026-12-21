@@ -10,13 +10,15 @@ Which arrays admission refuses, and which elements it answers in their place, is
 """
 
 import asyncio
+import contextlib
 import json
 from http import HTTPStatus
 from typing import Any
 
 import pytest
-from aiohttp import ClientSession, web
+from aiohttp import ClientError, ClientSession, web
 from aiohttp.test_utils import TestClient, TestServer
+from aiohttp_sse import EventSourceResponse
 
 from aiohttp_mcp import AiohttpMCP, Context, build_mcp_app
 from aiohttp_mcp.admission import CONTENT_TYPE_JSON, CONTENT_TYPE_SSE
@@ -26,7 +28,10 @@ from .utils import no_task_left, response_messages, rpc_headers, run_on_default_
 TEST_PATH = "/mcp"
 INITIALIZED = {"jsonrpc": "2.0", "method": "notifications/initialized"}
 CLIENT_RESPONSE = {"jsonrpc": "2.0", "id": 3, "result": {}}
-INVALID_ID = {"jsonrpc": "2.0", "error": {"code": -32600, "message": "Invalid Request: id must be a string or an integer"}}
+INVALID_ID = {
+    "jsonrpc": "2.0",
+    "error": {"code": -32600, "message": "Invalid Request: id must be a string or an integer"},
+}
 
 
 def tools_call(name: str, request_id: int | str) -> dict[str, Any]:
@@ -34,11 +39,26 @@ def tools_call(name: str, request_id: int | str) -> dict[str, Any]:
 
 
 def text_result(request_id: int | str, text: str) -> dict[str, Any]:
-    return {"jsonrpc": "2.0", "id": request_id, "result": {"content": [{"type": "text", "text": text}], "isError": False}}
+    return {
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "result": {"content": [{"type": "text", "text": text}], "isError": False},
+    }
 
 
 def log_message(text: str) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "method": "notifications/message", "params": {"level": "info", "data": text}}
+
+
+# Two requests that each wait for the other, an element admission refuses, a notification, and a request the
+# server answers with an error
+MIXED_BATCH = [
+    tools_call("first", 1),
+    {**tools_call("second", 2), "id": True},
+    INITIALIZED,
+    tools_call("second", "two"),
+    {"jsonrpc": "2.0", "id": 4, "method": "no/such/method"},
+]
 
 
 def build_mcp() -> AiohttpMCP:
@@ -85,7 +105,10 @@ async def test_refused_batch_gets_400_with_an_error_without_id() -> None:
 
     assert (response.status, body) == (
         HTTPStatus.BAD_REQUEST,
-        {"jsonrpc": "2.0", "error": {"code": -32600, "message": "Invalid Request: a batch is served only at 2025-03-26"}},
+        {
+            "jsonrpc": "2.0",
+            "error": {"code": -32600, "message": "Invalid Request: a batch is served only at 2025-03-26"},
+        },
     )
 
 
@@ -93,16 +116,9 @@ async def test_refused_batch_gets_400_with_an_error_without_id() -> None:
 async def test_json_mode_answers_with_an_array_in_request_order(protocol_version: str | None) -> None:
     """Each request gets its response in its place, an element admission refused its error, and a notification
     nothing. A handler's error keeps status 200 at 2025-03-26."""
-    batch = [
-        tools_call("first", 1),
-        {**tools_call("second", 2), "id": True},
-        INITIALIZED,
-        tools_call("second", "two"),
-        {"jsonrpc": "2.0", "id": 4, "method": "no/such/method"},
-    ]
     app = build_mcp_app(build_mcp(), path=TEST_PATH, json_response=True)
     async with TestClient(TestServer(app)) as http, asyncio.timeout(5.0):
-        response = await http.post(TEST_PATH, json=batch, headers=rpc_headers(protocol_version))
+        response = await http.post(TEST_PATH, json=MIXED_BATCH, headers=rpc_headers(protocol_version))
         body = await response.json()
 
     assert (response.status, response.content_type, body) == (
@@ -121,16 +137,9 @@ async def test_json_mode_answers_with_an_array_in_request_order(protocol_version
 async def test_sse_mode_sends_each_response_and_notification_as_its_own_event(protocol_version: str | None) -> None:
     """The responses are not batched: each is an event, after its request's notifications, and the stream ends
     after the last one (2025-03-26, Streamable HTTP, Sending Messages to the Server, item 6)."""
-    batch = [
-        tools_call("first", 1),
-        {**tools_call("second", 2), "id": True},
-        INITIALIZED,
-        tools_call("second", "two"),
-        {"jsonrpc": "2.0", "id": 4, "method": "no/such/method"},
-    ]
     app = build_mcp_app(build_mcp(), path=TEST_PATH)
     async with TestClient(TestServer(app)) as http, asyncio.timeout(5.0):
-        response = await http.post(TEST_PATH, json=batch, headers=rpc_headers(protocol_version))
+        response = await http.post(TEST_PATH, json=MIXED_BATCH, headers=rpc_headers(protocol_version))
         messages = await response_messages(response)
 
     first_result, second_result = text_result(1, "first done"), text_result("two", "second done")
@@ -138,7 +147,10 @@ async def test_sse_mode_sends_each_response_and_notification_as_its_own_event(pr
     assert (response.status, response.content_type, sorted(messages, key=json.dumps)) == (
         HTTPStatus.OK,
         CONTENT_TYPE_SSE,
-        sorted([log_message("first"), log_message("second"), first_result, INVALID_ID, second_result, unknown], key=json.dumps),
+        sorted(
+            [log_message("first"), log_message("second"), first_result, INVALID_ID, second_result, unknown],
+            key=json.dumps,
+        ),
     )
     assert messages.index(log_message("first")) < messages.index(first_result)
     assert messages.index(log_message("second")) < messages.index(second_result)
@@ -247,7 +259,9 @@ async def test_requests_run_to_completion_after_the_client_closes_the_stream() -
 
     app = build_mcp_app(mcp, path=TEST_PATH)
     app.middlewares.append(mark_handled)
-    batch = [{**tools_call("slow", number), "params": {"name": "slow", "arguments": {"number": number}}} for number in (0, 1)]
+    batch = [
+        {**tools_call("slow", number), "params": {"name": "slow", "arguments": {"number": number}}} for number in (0, 1)
+    ]
     async with run_on_default_runner(app, TEST_PATH) as url, ClientSession() as session, asyncio.timeout(5.0):
         response = await session.post(url, json=batch, headers=rpc_headers(None))
         assert response.status == HTTPStatus.OK
@@ -261,3 +275,71 @@ async def test_requests_run_to_completion_after_the_client_closes_the_stream() -
         idle = await no_task_left(before)
 
     assert (sorted(finished), idle) == ([0, 1], True)
+
+
+async def test_silent_batch_opens_the_stream_after_the_interval(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ADR 0002: a request that sends nothing within aiohttp-sse's ping interval, once its method is found, gets the
+    stream opened then, so that pings keep the connection alive; the same holds for a batch."""
+    monkeypatch.setattr(EventSourceResponse, "DEFAULT_PING_INTERVAL", 0.05)
+    release = asyncio.Event()
+    mcp = AiohttpMCP()
+
+    @mcp.tool()
+    async def silent() -> str:
+        """Finish once released, sending nothing"""
+        await release.wait()
+        return "done"
+
+    app = build_mcp_app(mcp, path=TEST_PATH)
+    async with TestClient(TestServer(app)) as http, asyncio.timeout(5.0):
+        response = await http.post(
+            TEST_PATH, json=[tools_call("silent", 1), tools_call("silent", 2)], headers=rpc_headers(None)
+        )
+        opened = (response.status, response.content_type, release.is_set())
+        release.set()
+        messages = await response_messages(response)
+
+    assert opened == (HTTPStatus.OK, CONTENT_TYPE_SSE, False)
+    assert sorted(messages, key=json.dumps) == [text_result(1, "done"), text_result(2, "done")]
+
+
+async def test_a_request_that_fails_to_send_does_not_cancel_the_others() -> None:
+    """A response-prepare hook that raises fails the stream for every request of the batch, but each still runs to
+    completion, as after a disconnect."""
+    finished: list[str] = []
+    handled = asyncio.Event()
+    mcp = AiohttpMCP()
+
+    @mcp.tool()
+    async def fast() -> str:
+        """Finish at once"""
+        finished.append("fast")
+        return "fast"
+
+    @mcp.tool()
+    async def slow() -> str:
+        """Finish a little later"""
+        await asyncio.sleep(0.1)
+        finished.append("slow")
+        return "slow"
+
+    async def failing_hook(request: web.Request, response: web.StreamResponse) -> None:
+        if isinstance(response, EventSourceResponse):
+            raise RuntimeError("hook fails")
+
+    @web.middleware
+    async def mark_handled(request: web.Request, handler: Any) -> web.StreamResponse:
+        try:
+            return await handler(request)  # type: ignore[no-any-return]
+        finally:
+            handled.set()
+
+    app = build_mcp_app(mcp, path=TEST_PATH)
+    app.on_response_prepare.append(failing_hook)
+    app.middlewares.append(mark_handled)
+    async with TestClient(TestServer(app)) as http, asyncio.timeout(5.0):
+        with contextlib.suppress(ClientError):
+            await http.post(TEST_PATH, json=[tools_call("fast", 1), tools_call("slow", 2)], headers=rpc_headers(None))
+        await handled.wait()
+
+    assert sorted(finished) == ["fast", "slow"]

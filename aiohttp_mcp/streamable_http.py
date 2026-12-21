@@ -5,7 +5,6 @@ import contextlib
 import contextvars
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
 from http import HTTPStatus
 from typing import Any
 
@@ -112,13 +111,16 @@ async def respond_batch(request: web.Request, handles: list[RequestHandler]) -> 
     aiohttp-sse's ping interval once a dispatcher has found its method; then the stream opens with 200. Each
     response is its own ``message`` event, not batched, and nothing a request sends follows its response
     (2025-03-26, Streamable HTTP, Sending Messages to the Server, item 6). The stream ends after the last response.
-    A client that closes the stream gets nothing more, but the requests run to completion.
+    A client that closes the stream gets nothing more, but the requests run to completion; so do they when the
+    stream fails for another reason, which is raised once they have.
     """
     held = _HeldResponse(request)
     try:
-        async with asyncio.TaskGroup() as group:
-            for handle in handles:
-                group.create_task(held.answer(handle))
+        # Not a TaskGroup: one request's failure would cancel the others
+        outcomes = await asyncio.gather(*(held.answer(handle) for handle in handles), return_exceptions=True)
+        for outcome in outcomes:
+            if isinstance(outcome, BaseException):
+                raise outcome
         return held.streamed()
     finally:
         await held.close()
@@ -129,7 +131,7 @@ _preparing: contextvars.ContextVar["_HeldResponse | None"] = contextvars.Context
 
 
 class _HeldResponse:
-    """The response to one request, held until the request produces its first message."""
+    """The response to one request, or the stream of a batch's, held until a request produces its first message."""
 
     def __init__(self, request: web.Request) -> None:
         self._request = request
@@ -158,7 +160,7 @@ class _HeldResponse:
         interval = EventSourceResponse.DEFAULT_PING_INTERVAL
         self._timer = asyncio.get_running_loop().call_later(interval, self._open_stream)
 
-    async def send(self, notification: JSONRPCNotification, answered: "_Answered | None" = None) -> None:
+    async def send(self, notification: JSONRPCNotification, answered: asyncio.Event | None = None) -> None:
         """Send a notification of the request; once ``answered`` is set, that request of a batch sends nothing."""
         # Sent while the stream opens, from a response-prepare hook or a task it started, say: the stream it would go
         # on is not open, and waiting for it would wait for itself
@@ -172,19 +174,16 @@ class _HeldResponse:
 
     async def answer(self, handle: RequestHandler) -> None:
         """Handle one request of a batch and send its response as an event of the stream, which it opens."""
-        answered = _Answered()
+        # Set once this request's response is decided
+        answered = asyncio.Event()
 
         async def send(notification: JSONRPCNotification) -> None:
             await self.send(notification, answered)
 
         response = await handle(send, self.start_timer)
         # Set before the write, so that nothing a still running task of this request sends follows the response
-        answered.value = True
-        data = _dump(response)
-        async with self._writing:
-            # Checked under the lock: a write this waited for may have failed
-            if not self._gone:
-                await self._write(data)
+        answered.set()
+        await self._write_response(_dump(response))
 
     def streamed(self) -> web.StreamResponse:
         """What the handler returns once every message is sent: the stream, unless the client left before it opened."""
@@ -193,8 +192,14 @@ class _HeldResponse:
             return web.Response()
         return self._sse
 
-    def _accepts(self, answered: "_Answered | None") -> bool:
-        return self._accepting and (answered is None or not answered.value)
+    def _accepts(self, answered: asyncio.Event | None) -> bool:
+        return self._accepting and (answered is None or not answered.is_set())
+
+    async def _write_response(self, data: str) -> None:
+        async with self._writing:
+            # Checked under the lock: a write the response waited for may have failed
+            if not self._gone:
+                await self._write(data)
 
     async def finish(self, response: JSONRPCResponse | JSONRPCError, served_version: str) -> web.StreamResponse:
         """Send the response: as JSON if nothing has opened the stream, else as the stream's last event."""
@@ -205,11 +210,7 @@ class _HeldResponse:
         if self._opening is None:
             return json_response(response, response_status(response, served_version))
         # The stream has started: an error goes out on it, since the client gets no second response
-        data = _dump(response)
-        async with self._writing:
-            # Checked under the lock: a write the response waited for may have failed
-            if not self._gone:
-                await self._write(data)
+        await self._write_response(_dump(response))
         return self.streamed()
 
     async def close(self) -> None:
@@ -267,13 +268,6 @@ class _HeldResponse:
             logger.debug("Client is gone: dropping the messages of this request from now on")
             self._accepting = False
             self._gone = True
-
-
-@dataclass(slots=True)
-class _Answered:
-    """Whether one request of a batch has its response: its notifications stop then, the others' go on."""
-
-    value: bool = False
 
 
 def _dump(response: JSONRPCResponse | JSONRPCError) -> str:
