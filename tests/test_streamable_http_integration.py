@@ -327,6 +327,9 @@ async def test_tool_runs_to_completion_after_client_closes_its_sse_stream(
     app = AppBuilder(mcp=mcp, path=TEST_PATH, json_response=False).build()
     app.middlewares.append(mark_handled)
     params = rpc_params(protocol_version, {"name": "slow", "arguments": {}})
+    if "_meta" in params:
+        # A 2026-07-28 request gets log messages only when it names a level
+        params["_meta"]["io.modelcontextprotocol/logLevel"] = "info"
     async with run_on_default_runner(app, TEST_PATH) as url, ClientSession() as session:
         call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
         response = await session.post(url, json=call, headers=rpc_headers(protocol_version, call))

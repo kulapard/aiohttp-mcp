@@ -46,6 +46,10 @@ INITIALIZED = {"jsonrpc": "2.0", "method": "notifications/initialized"}
 # A client's answer to a server request: a response, or an error that could not read that request's id
 CLIENT_RESPONSE = {"jsonrpc": "2.0", "id": 3, "result": {}}
 CLIENT_ERROR_WITHOUT_ID = {"jsonrpc": "2.0", "error": {"code": PARSE_ERROR, "message": "Parse error"}}
+LOG_LEVEL_KEY = "io.modelcontextprotocol/logLevel"
+# 2026-07-28, Logging, Log Levels
+LOG_LEVELS = ["debug", "info", "notice", "warning", "error", "critical", "alert", "emergency"]
+INVALID_LOG_LEVEL_MESSAGE = f"Invalid params: params._meta {LOG_LEVEL_KEY} must be one of {', '.join(LOG_LEVELS)}"
 INVALID_REQUEST_ID_MESSAGE = "Invalid Request: id must be a string or an integer"
 NOT_ACCEPTABLE_POST = "Not Acceptable: Client must accept both application/json and text/event-stream"
 WEATHER = "get_weather"
@@ -124,6 +128,12 @@ def build_request(case: Case) -> web.Request:
 
 def with_params(message: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
     return {**message, "params": params}
+
+
+def log_level_meta(protocol_version: str, level: Any) -> dict[str, Any]:
+    """The params of a 2026-07-28 request that asks for log messages at ``level``."""
+    meta = request_meta(protocol_version)["_meta"]
+    return {"_meta": {**meta, LOG_LEVEL_KEY: level}}
 
 
 def admitted(served_version: str, body: dict[str, Any]) -> Admitted:
@@ -371,6 +381,40 @@ class StartsWith:
             Case(headers=rpc_headers("2099-01-01"), body=with_params(TOOLS_LIST, request_meta("2099-01-01"))),
             unsupported_version(request_id=7),
             id="post-version-checked-before-meta",
+        ),
+        *[
+            pytest.param(
+                Case(headers=mirrored("tools/list", None), body=with_params(TOOLS_LIST, log_level_meta(MODERN, level))),
+                admitted(MODERN, with_params(TOOLS_LIST, log_level_meta(MODERN, level))),
+                id=f"post-modern-request-with-log-level-{level}",
+            )
+            for level in LOG_LEVELS
+        ],
+        # 2026-07-28, Logging, Error Handling: a level that is not a recognized log level "SHOULD" get -32602
+        *[
+            pytest.param(
+                Case(headers=rpc_headers(MODERN), body=with_params(TOOLS_LIST, log_level_meta(MODERN, level))),
+                refused(HTTPStatus.BAD_REQUEST, INVALID_PARAMS, INVALID_LOG_LEVEL_MESSAGE, request_id=7),
+                id=f"post-modern-request-with-invalid-log-level-{name}",
+            )
+            for name, level in [
+                ("unknown", "verbose"),
+                ("upper-case", "INFO"),
+                ("number", 5),
+                ("null", None),
+                ("list", ["info"]),
+                ("object", {"level": "info"}),
+            ]
+        ],
+        pytest.param(
+            Case(headers=rpc_headers(MODERN), body=with_params(TOOLS_LIST, log_level_meta("2025-11-25", "verbose"))),
+            refused(HTTPStatus.BAD_REQUEST, HEADER_MISMATCH, HEADER_MISMATCH_MESSAGE, request_id=7),
+            id="post-meta-version-checked-before-log-level",
+        ),
+        pytest.param(
+            Case(body=with_params(TOOLS_LIST, {"_meta": {LOG_LEVEL_KEY: "verbose"}})),
+            admitted("2025-11-25", with_params(TOOLS_LIST, {"_meta": {LOG_LEVEL_KEY: "verbose"}})),
+            id="post-legacy-request-log-level-not-checked",
         ),
         pytest.param(
             Case(headers=rpc_headers(MODERN), body=INITIALIZED),
