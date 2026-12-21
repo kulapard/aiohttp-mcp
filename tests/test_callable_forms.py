@@ -190,6 +190,18 @@ class GeneratorMethods:
         yield x + "!"
 
 
+class StaticGeneratorCallable:
+    @staticmethod
+    def __call__(x: str) -> Any:
+        yield x + "!"
+
+
+class ClassGeneratorCallable:
+    @classmethod
+    def __call__(cls, x: str) -> Any:
+        yield x + "!"
+
+
 class PartialMethodGeneratorCallable:
     def _impl(self, x: str) -> Any:
         yield x + "!"
@@ -235,6 +247,8 @@ REFUSED: dict[str, tuple[Callable[..., Any], str]] = {
     "callable instance with a generator __call__": (GeneratorMethods(), "is a generator function"),
     "callable instance with an async generator __call__": (AsyncGeneratorCallable(), "is a generator function"),
     "partialmethod generator as __call__": (PartialMethodGeneratorCallable(), "is a generator function"),
+    "staticmethod generator as __call__": (StaticGeneratorCallable(), "is a generator function"),
+    "classmethod generator as __call__": (ClassGeneratorCallable(), "is a generator function"),
     "partial of a callable instance with a generator __call__": (
         functools.partial(GeneratorMethods()),
         "is a generator function",

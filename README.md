@@ -172,12 +172,12 @@ A tool's parameters, except an injected `Context` (see [Context Access](#context
 
 A tool, resource or prompt can be any callable whose parameters a client can pass by name: a function or `async def`, a lambda, a bound method, a `staticmethod` or `classmethod`, a `functools.partial`, an instance with a `__call__` (sync or `async def`), a class, or a wrapper made with `functools.wraps`. Whatever it returns that is awaitable, such as the coroutine of a sync wrapper around an `async def`, is awaited before its value is sent, and so is an awaitable the awaited value is in turn.
 
-Registration raises `InvalidSignature` (`aiohttp_mcp.protocol.func_metadata`), with the tool name, resource URI or prompt name and the reason, for a callable that would fail or send something wrong on every call, so the decorator fails when its module is imported:
+Registration raises `InvalidSignature` (`aiohttp_mcp.protocol.func_metadata`), with the tool name, resource URI or prompt name and the reason, for a callable that would fail or send something wrong on every call, or take an argument no client can set, so the decorator fails when its module is imported:
 
 - **A generator or async generator function**, also as a bound method, a `functools.partial`, a `functools.partialmethod` or a `__call__`: return a list instead of yielding values. A `functools.wraps` wrapper that returns a generator cannot be told apart from one that returns a list, and is not refused.
-- **A positional-only parameter** (`def f(x, /)`), also in built-ins such as `abs`: a client passes every argument by name. Drop the `/`, or wrap the built-in in a function with named parameters.
+- **A positional-only parameter** (`def f(x, /)`), also with a default and in built-ins such as `abs`: a client passes every argument by name. Drop the `/`, or wrap the built-in in a function with named parameters.
 - **`*args` or `**kwargs` in a tool**, which its input schema cannot describe, as in a decorator's `def wrapper(*args, **kwargs)`: name the parameters, or apply `functools.wraps(fn)` to the wrapper so that the tool gets the signature of `fn`. A resource or prompt may take them: `*args` stays empty, a resource template's URI parameters fill `**kwargs`, and a prompt with `**kwargs` takes any argument.
-- **A callable without a signature**, such as `int`.
+- **A callable without a signature**, such as `int` or `dict`: the server cannot tell which arguments it takes.
 
 ### Server Name and Version
 
@@ -544,7 +544,7 @@ A client of protocol 2025-03-26 (see [Protocol 2026-07-28](#protocol-2026-07-28)
 - **Custom handlers:** an application that routes to `AppBuilder.streamable_http_handler` from its own handler calls `app_builder.end_requests_on_shutdown(app)` (see [Shutdown](#shutdown)).
 - **2026-07-28 clients:** the official `mcp` client uses 2026-07-28 by default. Replace every instance of a multi-instance deployment at once, and create the client with a `log_level` to get `ctx.info()` and the other log messages (see [Protocol 2026-07-28](#protocol-2026-07-28)). Work that must finish goes into `asyncio.shield()` (see [Cancellation](#cancellation)).
 - **Responses:** in SSE mode a request that sends no notification and answers within 15 s, such as `tools/list`, gets `Content-Type: application/json` instead of an SSE stream with one event (see [Response Modes](#response-modes)). At legacy versions a tool that returns a scalar or a list no longer sends `structuredContent` wrapped as `{"result": ...}`, as FastMCP did: a client that read it parses the text instead.
-- **Registration:** a tool, resource or prompt that is a generator function or has a positional-only parameter, and a tool with `*args` or `**kwargs`, now raises `InvalidSignature` when it is registered. Each failed on every call, or sent its generator object as text (see [Callable Forms](#callable-forms)).
+- **Registration:** a generator function, a positional-only parameter and a tool's `*args` or `**kwargs` now raise `InvalidSignature` at registration (see [Callable Forms](#callable-forms)).
 - **Requirements:** lift a pin below the lower bounds in [Requirements](#requirements); `pydantic`'s is the one 0.7.x already needed through `mcp`. `mcp` and `anyio` are no longer installed with aiohttp-mcp: install them yourself if your code imports them.
 
 ## Requirements
