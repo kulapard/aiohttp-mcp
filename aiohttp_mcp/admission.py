@@ -7,6 +7,8 @@ Admission reads HTTP; nothing in ``protocol/`` does. Only a POST reaches it:
 the server answers every other HTTP method with 405 (ADR 0003).
 """
 
+import base64
+import binascii
 from dataclasses import dataclass
 from http import HTTPStatus
 from typing import Any
@@ -22,6 +24,8 @@ from .protocol.models import (
     INVALID_REQUEST,
     LOG_LEVEL_META_KEY,
     LOG_LEVELS,
+    MCP_METHOD_HEADER,
+    MCP_NAME_HEADER,
     MCP_PROTOCOL_VERSION_HEADER,
     PARSE_ERROR,
     PROTOCOL_VERSION_META_KEY,
@@ -39,6 +43,12 @@ MAXIMUM_MESSAGE_SIZE = 4 * 1024 * 1024  # 4MB
 # Content types
 CONTENT_TYPE_JSON = "application/json"
 CONTENT_TYPE_SSE = "text/event-stream"
+
+# 2026-07-28, Streamable HTTP, Standard Request Headers: the params field each method copies into Mcp-Name
+_NAME_PARAMS = {"tools/call": "name", "prompts/get": "name", "resources/read": "uri"}
+# Value Encoding: a value that is not plain ASCII is sent Base64-encoded over UTF-8 between these markers
+_BASE64_PREFIX = "=?base64?"
+_BASE64_SUFFIX = "?="
 
 # Reads a body once, so that the id check and the message models see the same value
 _JSON: TypeAdapter[Any] = TypeAdapter(Any)
@@ -68,7 +78,8 @@ class Refused:
 async def admit(request: web.Request, supported_versions: list[str]) -> Admitted | Refused:
     """Decide whether the server handles the POST ``request``, and at which served version.
 
-    Checks, in order: Accept, Content-Type, size, parse, request id, version, ``_meta``.
+    Checks, in order: Accept, Content-Type, size, parse, request id, version, ``_meta``, ``Mcp-Method``,
+    ``Mcp-Name``.
     """
     if not (_accepts_json(request) and _accepts_sse(request)):
         return _refused(
@@ -103,7 +114,9 @@ async def admit(request: web.Request, supported_versions: list[str]) -> Admitted
     if isinstance(served_version, Refused):
         return served_version
     if isinstance(message.root, JSONRPCRequest):
-        refused = _check_request_meta(request, message.root, served_version)
+        refused = _check_request_meta(request, message.root, served_version) or _check_standard_headers(
+            request, message.root, served_version
+        )
         if refused is not None:
             return refused
     return Admitted(served_version=served_version, message=message)
@@ -121,12 +134,24 @@ def _has_invalid_request_id(raw: Any) -> bool:
 
 
 def _served_version(request: web.Request, supported_versions: list[str], request_id: RequestId | None) -> str | Refused:
-    """The version the request names, or 2025-03-26 if it names none; refused unless the application serves it.
+    """The version the request names, or 2025-03-26 if it names none; refused unless the application serves it,
+    or if the request names more than one.
 
     2026-07-28, Streamable HTTP, Protocol Version Header: a server that supports clients
     earlier than 2025-06-18 "MAY treat a request that omits the header as protocol version 2025-03-26".
     """
-    protocol_version = request.headers.get(MCP_PROTOCOL_VERSION_HEADER, DEFAULT_NEGOTIATED_VERSION)
+    values = request.headers.getall(MCP_PROTOCOL_VERSION_HEADER, [DEFAULT_NEGOTIATED_VERSION])
+    if len(values) > 1:
+        # Admission would serve the first and a gateway may read the last: a 2026-07-28 request whose Mcp-Method and
+        # Mcp-Name it trusts would then be served at a legacy version that does not check them
+        return _refused(
+            HTTPStatus.BAD_REQUEST,
+            "Bad Request: MCP-Protocol-Version header is repeated",
+            UNSUPPORTED_PROTOCOL_VERSION,
+            request_id=request_id,
+            data={"supported": supported_versions, "requested": ", ".join(values)},
+        )
+    protocol_version: str = values[0]
     if protocol_version in supported_versions:
         return protocol_version
     return _refused(
@@ -180,6 +205,77 @@ def _check_request_meta(request: web.Request, rpc_request: JSONRPCRequest, serve
                 request_id=rpc_request.id,
             )
     return None
+
+
+def _check_standard_headers(request: web.Request, rpc_request: JSONRPCRequest, served_version: str) -> Refused | None:
+    """Check that ``Mcp-Method`` and ``Mcp-Name`` are present and match the body, at the versions that define them.
+
+    2026-07-28, Streamable HTTP, Server Validation: servers "MUST reject requests where the values specified in the
+    headers do not match the corresponding values in the request body", with 400 and HeaderMismatch, also when a
+    required header is missing or contains invalid characters. Header values are case-sensitive (Case Sensitivity).
+    A repeated header is malformed. A request whose body has no string name or uri skips the ``Mcp-Name`` check:
+    its method rejects the params.
+    """
+    if not VERSION_RULES[served_version].standard_headers:
+        return None
+
+    method = _single_header(request, MCP_METHOD_HEADER)
+    if isinstance(method, _Malformed):
+        return _header_mismatch(method.message, rpc_request)
+    if method != rpc_request.method:
+        return _header_mismatch(
+            f"Header mismatch: {MCP_METHOD_HEADER} header does not match the request method", rpc_request
+        )
+
+    name_param = _NAME_PARAMS.get(rpc_request.method)
+    body_name = (rpc_request.params or {}).get(name_param) if name_param is not None else None
+    if not isinstance(body_name, str):
+        return None
+    name = _single_header(request, MCP_NAME_HEADER, encoded=True)
+    if isinstance(name, _Malformed):
+        return _header_mismatch(name.message, rpc_request)
+    if name != body_name:
+        return _header_mismatch(
+            f"Header mismatch: {MCP_NAME_HEADER} header does not match params.{name_param}", rpc_request
+        )
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class _Malformed:
+    """A standard header that is missing, repeated or does not decode; ``message`` says which."""
+
+    message: str
+
+
+def _single_header(request: web.Request, name: str, *, encoded: bool = False) -> str | _Malformed:
+    """The value of header ``name``, decoded from the Base64 sentinel format if ``encoded`` allows it.
+
+    2026-07-28, Streamable HTTP, Value Encoding: a plain value is visible ASCII, space or tab; the markers
+    are case-sensitive.
+    """
+    values = request.headers.getall(name, [])
+    if not values:
+        return _Malformed(f"Header mismatch: {name} header is missing")
+    if len(values) > 1:
+        return _Malformed(f"Header mismatch: {name} header is repeated")
+    value: str = values[0]
+    if not all(" " <= char <= "~" or char == "\t" for char in value):
+        return _Malformed(f"Header mismatch: {name} header contains invalid characters")
+    if not (encoded and value.startswith(_BASE64_PREFIX) and value.endswith(_BASE64_SUFFIX)):
+        return value
+    not_base64 = _Malformed(f"Header mismatch: {name} header is not Base64-encoded UTF-8")
+    # "=?base64?=" matches both markers, which overlap in it
+    if len(value) < len(_BASE64_PREFIX) + len(_BASE64_SUFFIX):
+        return not_base64
+    try:
+        return base64.b64decode(value[len(_BASE64_PREFIX) : -len(_BASE64_SUFFIX)], validate=True).decode()
+    except (binascii.Error, UnicodeDecodeError):
+        return not_base64
+
+
+def _header_mismatch(message: str, rpc_request: JSONRPCRequest) -> Refused:
+    return _refused(HTTPStatus.BAD_REQUEST, message, HEADER_MISMATCH, request_id=rpc_request.id)
 
 
 def _accepts_json(request: web.Request) -> bool:

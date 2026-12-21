@@ -201,6 +201,17 @@ class TestToolsCall:
         with pytest.raises(ValueError, match="No MCP context is currently set"):
             get_current_context()
 
+    @pytest.mark.parametrize("params", [{}, {"name": None}, {"name": 5}, {"name": True}, {"name": ["echo"]}])
+    async def test_tools_call_without_string_name_is_invalid_params(
+        self, server: MCPServer, params: dict[str, Any]
+    ) -> None:
+        """Admission leaves such a request's Mcp-Name unchecked (#183) and relies on the method to reject it."""
+        result = await _run_request(server, JSONRPCRequest(id=1, method="tools/call", params=params))
+
+        assert result == {
+            "_error": {"code": INVALID_PARAMS, "message": "Invalid params: name must be a string", "data": None}
+        }
+
 
 class TestResources:
     async def test_resources_list(self, server: MCPServer) -> None:
