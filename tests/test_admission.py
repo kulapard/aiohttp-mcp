@@ -6,8 +6,10 @@ transport answers a refusal. The terms follow GLOSSARY.md.
 """
 
 import asyncio
+import base64
 import json
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from typing import Any
@@ -46,13 +48,54 @@ CLIENT_RESPONSE = {"jsonrpc": "2.0", "id": 3, "result": {}}
 CLIENT_ERROR_WITHOUT_ID = {"jsonrpc": "2.0", "error": {"code": PARSE_ERROR, "message": "Parse error"}}
 INVALID_REQUEST_ID_MESSAGE = "Invalid Request: id must be a string or an integer"
 NOT_ACCEPTABLE_POST = "Not Acceptable: Client must accept both application/json and text/event-stream"
+WEATHER = "get_weather"
+TOOLS_CALL: dict[str, Any] = {
+    "jsonrpc": "2.0",
+    "id": 7,
+    "method": "tools/call",
+    "params": {"name": WEATHER, **request_meta(MODERN)},
+}
+METHOD_MISSING = "Header mismatch: Mcp-Method header is missing"
+METHOD_REPEATED = "Header mismatch: Mcp-Method header is repeated"
+METHOD_INVALID = "Header mismatch: Mcp-Method header contains invalid characters"
+METHOD_DIFFERS = "Header mismatch: Mcp-Method header does not match the request method"
+NAME_MISSING = "Header mismatch: Mcp-Name header is missing"
+NAME_REPEATED = "Header mismatch: Mcp-Name header is repeated"
+NAME_INVALID = "Header mismatch: Mcp-Name header contains invalid characters"
+NAME_NOT_BASE64 = "Header mismatch: Mcp-Name header is not Base64-encoded UTF-8"
+
+
+def name_differs(param: str) -> str:
+    return f"Header mismatch: Mcp-Name header does not match params.{param}"
+
+
+def mirrored(method: str | None = "tools/call", name: str | None = WEATHER) -> list[tuple[str, str]]:
+    """2026-07-28 headers with ``Mcp-Method`` and ``Mcp-Name``, each left out when None."""
+    headers = list(rpc_headers(MODERN).items())
+    if method is not None:
+        headers.append(("Mcp-Method", method))
+    if name is not None:
+        headers.append(("Mcp-Name", name))
+    return headers
+
+
+def encoded(value: str) -> str:
+    """``value`` in the Base64 sentinel format of 2026-07-28, Streamable HTTP, Value Encoding."""
+    return f"=?base64?{base64.b64encode(value.encode()).decode()}?="
+
+
+def header_mismatch(message: str) -> Refused:
+    return refused(HTTPStatus.BAD_REQUEST, HEADER_MISMATCH, message, request_id=7)
 
 
 @dataclass(frozen=True, kw_only=True)
 class Case:
-    """A POST request to admit; ``body`` is sent as JSON unless it is bytes."""
+    """A POST request to admit; ``body`` is sent as JSON unless it is bytes.
 
-    headers: dict[str, str] = field(default_factory=lambda: rpc_headers("2025-11-25"))
+    ``headers`` is a list of pairs when a header repeats.
+    """
+
+    headers: Mapping[str, str] | list[tuple[str, str]] = field(default_factory=lambda: rpc_headers("2025-11-25"))
     body: Any = None
     supported_versions: list[str] = field(default_factory=lambda: SUPPORTED_PROTOCOL_VERSIONS)
 
@@ -234,7 +277,7 @@ class StartsWith:
             id="post-error-response-with-null-id",
         ),
         pytest.param(
-            Case(headers=rpc_headers(MODERN), body=with_params(TOOLS_LIST, request_meta(MODERN))),
+            Case(headers=mirrored("tools/list", None), body=with_params(TOOLS_LIST, request_meta(MODERN))),
             admitted(MODERN, with_params(TOOLS_LIST, request_meta(MODERN))),
             id="post-modern-request-with-meta",
         ),
@@ -298,6 +341,234 @@ class StartsWith:
             admitted(MODERN, INITIALIZED),
             id="post-notification-has-no-meta-check",
         ),
+        # 2026-07-28, Streamable HTTP, Standard Request Headers and Server Validation
+        pytest.param(
+            Case(headers=mirrored(), body=TOOLS_CALL),
+            admitted(MODERN, TOOLS_CALL),
+            id="post-headers-match-the-body",
+        ),
+        pytest.param(
+            Case(
+                headers=mirrored("resources/read", "file:///notes.txt"),
+                body={
+                    **TOOLS_CALL,
+                    "method": "resources/read",
+                    "params": {"uri": "file:///notes.txt", **request_meta(MODERN)},
+                },
+            ),
+            admitted(
+                MODERN,
+                {
+                    **TOOLS_CALL,
+                    "method": "resources/read",
+                    "params": {"uri": "file:///notes.txt", **request_meta(MODERN)},
+                },
+            ),
+            id="post-resources-read-name-is-the-uri",
+        ),
+        pytest.param(
+            Case(headers=mirrored("prompts/get", WEATHER), body={**TOOLS_CALL, "method": "prompts/get"}),
+            admitted(MODERN, {**TOOLS_CALL, "method": "prompts/get"}),
+            id="post-prompts-get-name",
+        ),
+        pytest.param(
+            Case(headers=[(k.lower(), v) for k, v in mirrored()], body=TOOLS_CALL),
+            admitted(MODERN, TOOLS_CALL),
+            id="post-header-names-are-case-insensitive",
+        ),
+        pytest.param(
+            Case(headers=mirrored(method=None), body=TOOLS_CALL),
+            header_mismatch(METHOD_MISSING),
+            id="post-mcp-method-missing",
+        ),
+        pytest.param(
+            Case(headers=mirrored(method=None, name=None), body=with_params(TOOLS_LIST, request_meta(MODERN))),
+            header_mismatch(METHOD_MISSING),
+            id="post-mcp-method-missing-on-a-method-without-name",
+        ),
+        pytest.param(
+            Case(headers=mirrored("tools/list"), body=TOOLS_CALL),
+            header_mismatch(METHOD_DIFFERS),
+            id="post-mcp-method-differs",
+        ),
+        pytest.param(
+            Case(headers=mirrored("Tools/Call"), body=TOOLS_CALL),
+            header_mismatch(METHOD_DIFFERS),
+            id="post-mcp-method-differs-in-case",
+        ),
+        pytest.param(
+            Case(headers=mirrored(""), body=TOOLS_CALL),
+            header_mismatch(METHOD_DIFFERS),
+            id="post-mcp-method-empty",
+        ),
+        pytest.param(
+            Case(headers=mirrored(encoded("tools/call")), body=TOOLS_CALL),
+            header_mismatch(METHOD_DIFFERS),
+            id="post-mcp-method-is-not-decoded",
+        ),
+        pytest.param(
+            Case(headers=[*mirrored(), ("Mcp-Method", "tools/call")], body=TOOLS_CALL),
+            header_mismatch(METHOD_REPEATED),
+            id="post-mcp-method-repeated",
+        ),
+        pytest.param(
+            Case(headers=mirrored("tools/caŀl"), body={**TOOLS_CALL, "method": "tools/caŀl"}),
+            header_mismatch(METHOD_INVALID),
+            id="post-mcp-method-not-ascii",
+        ),
+        pytest.param(
+            Case(headers=mirrored(name=None), body=TOOLS_CALL),
+            header_mismatch(NAME_MISSING),
+            id="post-mcp-name-missing",
+        ),
+        pytest.param(
+            Case(headers=mirrored(name="get_time"), body=TOOLS_CALL),
+            header_mismatch(name_differs("name")),
+            id="post-mcp-name-differs",
+        ),
+        pytest.param(
+            Case(headers=mirrored(name="Get_Weather"), body=TOOLS_CALL),
+            header_mismatch(name_differs("name")),
+            id="post-mcp-name-differs-in-case",
+        ),
+        pytest.param(
+            Case(
+                headers=mirrored("resources/read", "file:///other.txt"),
+                body={
+                    **TOOLS_CALL,
+                    "method": "resources/read",
+                    "params": {"uri": "file:///notes.txt", **request_meta(MODERN)},
+                },
+            ),
+            header_mismatch(name_differs("uri")),
+            id="post-mcp-name-differs-from-the-uri",
+        ),
+        pytest.param(
+            Case(
+                headers=mirrored("resources/read", WEATHER),
+                body={**TOOLS_CALL, "method": "resources/read", "params": {"name": WEATHER, **request_meta(MODERN)}},
+            ),
+            admitted(
+                MODERN,
+                {**TOOLS_CALL, "method": "resources/read", "params": {"name": WEATHER, **request_meta(MODERN)}},
+            ),
+            id="post-resources-read-without-uri-is-left-to-the-method",
+        ),
+        pytest.param(
+            Case(headers=[*mirrored(), ("Mcp-Name", WEATHER)], body=TOOLS_CALL),
+            header_mismatch(NAME_REPEATED),
+            id="post-mcp-name-repeated",
+        ),
+        pytest.param(
+            Case(
+                headers=mirrored(name="погода"),
+                body=with_params(TOOLS_CALL, {**TOOLS_CALL["params"], "name": "погода"}),
+            ),
+            header_mismatch(NAME_INVALID),
+            id="post-mcp-name-not-ascii",
+        ),
+        pytest.param(
+            Case(
+                headers=mirrored(name="get\x7fweather"),
+                body=with_params(TOOLS_CALL, {**TOOLS_CALL["params"], "name": "get\x7fweather"}),
+            ),
+            header_mismatch(NAME_INVALID),
+            id="post-mcp-name-control-character",
+        ),
+        pytest.param(
+            Case(
+                headers=mirrored(name=encoded("погода")),
+                body=with_params(TOOLS_CALL, {**TOOLS_CALL["params"], "name": "погода"}),
+            ),
+            admitted(MODERN, with_params(TOOLS_CALL, {**TOOLS_CALL["params"], "name": "погода"})),
+            id="post-mcp-name-base64",
+        ),
+        pytest.param(
+            Case(headers=mirrored(name=encoded(WEATHER)), body=TOOLS_CALL),
+            admitted(MODERN, TOOLS_CALL),
+            id="post-mcp-name-base64-of-plain-ascii",
+        ),
+        pytest.param(
+            Case(
+                headers=mirrored(name=encoded("=?base64?literal?=")),
+                body=with_params(TOOLS_CALL, {**TOOLS_CALL["params"], "name": "=?base64?literal?="}),
+            ),
+            admitted(MODERN, with_params(TOOLS_CALL, {**TOOLS_CALL["params"], "name": "=?base64?literal?="})),
+            id="post-mcp-name-base64-of-the-sentinel",
+        ),
+        pytest.param(
+            Case(
+                headers=mirrored(name="=?base64?literal?="),
+                body=with_params(TOOLS_CALL, {**TOOLS_CALL["params"], "name": "=?base64?literal?="}),
+            ),
+            header_mismatch(NAME_NOT_BASE64),
+            id="post-mcp-name-plain-sentinel",
+        ),
+        pytest.param(
+            Case(headers=mirrored(name="=?base64??="), body=TOOLS_CALL),
+            header_mismatch(name_differs("name")),
+            id="post-mcp-name-base64-of-the-empty-string",
+        ),
+        pytest.param(
+            Case(headers=mirrored(name=encoded("get_time")), body=TOOLS_CALL),
+            header_mismatch(name_differs("name")),
+            id="post-mcp-name-base64-differs",
+        ),
+        pytest.param(
+            Case(headers=mirrored(name=encoded(WEATHER).replace("base64", "BASE64")), body=TOOLS_CALL),
+            header_mismatch(name_differs("name")),
+            id="post-mcp-name-sentinel-is-case-sensitive",
+        ),
+        *[
+            pytest.param(
+                Case(headers=mirrored(name=value), body=TOOLS_CALL),
+                header_mismatch(NAME_NOT_BASE64),
+                id=f"post-mcp-name-base64-{case_id}",
+            )
+            for case_id, value in [
+                ("not-in-the-alphabet", "=?base64?Z2V0X3dlYXRoZXI*?="),
+                ("bad-padding", "=?base64?Z2V0X3dlYXRoZXI?="),
+                ("not-utf-8", "=?base64?/w==?="),
+                ("overlapping-markers", "=?base64?="),
+            ]
+        ],
+        pytest.param(
+            Case(headers=mirrored(name=WEATHER), body={**TOOLS_CALL, "params": request_meta(MODERN)}),
+            admitted(MODERN, {**TOOLS_CALL, "params": request_meta(MODERN)}),
+            id="post-without-name-is-left-to-the-method",
+        ),
+        pytest.param(
+            Case(headers=mirrored(), body=with_params(TOOLS_CALL, {**TOOLS_CALL["params"], "name": 5})),
+            admitted(MODERN, with_params(TOOLS_CALL, {**TOOLS_CALL["params"], "name": 5})),
+            id="post-name-not-a-string-is-left-to-the-method",
+        ),
+        pytest.param(
+            Case(headers=mirrored("tools/list", "anything"), body=with_params(TOOLS_LIST, request_meta(MODERN))),
+            admitted(MODERN, with_params(TOOLS_LIST, request_meta(MODERN))),
+            id="post-mcp-name-ignored-where-not-required",
+        ),
+        pytest.param(
+            Case(
+                headers=mirrored("tools/list", "get_time"), body={"jsonrpc": "2.0", "method": "notifications/cancelled"}
+            ),
+            admitted(MODERN, {"jsonrpc": "2.0", "method": "notifications/cancelled"}),
+            id="post-notification-headers-are-not-checked",
+        ),
+        pytest.param(
+            Case(headers=rpc_headers("2025-11-25"), body={**TOOLS_CALL, "params": {"name": WEATHER}}),
+            admitted("2025-11-25", {**TOOLS_CALL, "params": {"name": WEATHER}}),
+            id="post-legacy-request-needs-no-mcp-method",
+        ),
+        pytest.param(
+            Case(headers=mirrored(name=None), body=with_params(TOOLS_CALL, {"name": WEATHER})),
+            refused(
+                HTTPStatus.BAD_REQUEST,
+                INVALID_PARAMS,
+                f"Invalid params: params._meta is missing {PROTOCOL_VERSION_KEY}, {CLIENT_CAPABILITIES_KEY}",
+                request_id=7,
+            ),
+            id="post-meta-checked-before-headers",
+        ),
     ],
 )
 async def test_admit(case: Case, decision: Admitted | Refused) -> None:
@@ -341,4 +612,28 @@ async def test_refusal_after_parse_carries_the_request_id() -> None:
     assert (response.status, body) == (
         HTTPStatus.BAD_REQUEST,
         {"jsonrpc": "2.0", "id": 7, "error": {"code": HEADER_MISMATCH, "message": HEADER_MISMATCH_MESSAGE}},
+    )
+
+
+async def test_header_bytes_that_are_not_ascii_are_refused() -> None:
+    """aiohttp's parser passes a header byte over 0x7F on to admission, which refuses it: 2026-07-28, Streamable
+    HTTP, Server Validation lists "A header value contains invalid characters"."""
+    body = json.dumps(TOOLS_CALL).encode()
+    head = "".join(f"{name}: {value}\r\n" for name, value in mirrored(name=None))
+    async with TestServer(build_mcp_app(AiohttpMCP(), path=PATH)) as server:
+        reader, writer = await asyncio.open_connection(server.host, server.port)
+        writer.write(
+            f"POST {PATH} HTTP/1.1\r\nHost: {server.host}\r\nConnection: close\r\n{head}".encode()
+            + b"Mcp-Name: get_weather\xff\r\n"
+            + f"Content-Length: {len(body)}\r\n\r\n".encode()
+            + body
+        )
+        response = await reader.read()
+        writer.close()
+        await writer.wait_closed()
+
+    status_line, _, rest = response.partition(b"\r\n")
+    assert (status_line, json.loads(rest.partition(b"\r\n\r\n")[2])) == (
+        b"HTTP/1.1 400 Bad Request",
+        {"jsonrpc": "2.0", "id": 7, "error": {"code": HEADER_MISMATCH, "message": NAME_INVALID}},
     )

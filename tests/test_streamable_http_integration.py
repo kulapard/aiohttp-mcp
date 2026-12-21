@@ -116,7 +116,8 @@ class TestOneHandlerPerRequest:
         "to prime the client to reconnect". Declined in #175: without resumption the ID resumes nothing."""
         app = build_mcp_app(build_notifying_mcp(), path=TEST_PATH)
         async with TestClient(TestServer(app)) as http:
-            response = await http.post(TEST_PATH, json=tools_call("notifying"), headers=rpc_headers(protocol_version))
+            call = tools_call("notifying")
+            response = await http.post(TEST_PATH, json=call, headers=rpc_headers(protocol_version, call))
             body = await response.text()
 
         assert [line for line in body.splitlines() if line.startswith(("id:", "retry:"))] == []
@@ -234,10 +235,11 @@ async def test_mcp_session_id_is_ignored_and_never_sent(
     """
     app = build_mcp_app(AiohttpMCP(), path=TEST_PATH, json_response=json_response)
     async with TestClient(TestServer(app)) as http:
+        message = {"jsonrpc": "2.0", "id": 1, "method": method, "params": rpc_params(protocol_version, params)}
         response = await http.post(
             TEST_PATH,
-            json={"jsonrpc": "2.0", "id": 1, "method": method, "params": rpc_params(protocol_version, params)},
-            headers={**rpc_headers(protocol_version), "mcp-session-id": "from-an-earlier-server"},
+            json=message,
+            headers={**rpc_headers(protocol_version, message), "mcp-session-id": "from-an-earlier-server"},
         )
         text = await response.text()
 
@@ -300,11 +302,8 @@ async def test_tool_runs_to_completion_after_client_closes_its_sse_stream(
     app.middlewares.append(mark_handled)
     params = rpc_params(protocol_version, {"name": "slow", "arguments": {}})
     async with run_on_default_runner(app, TEST_PATH) as url, ClientSession() as session:
-        response = await session.post(
-            url,
-            json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params},
-            headers=rpc_headers(protocol_version),
-        )
+        call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
+        response = await session.post(url, json=call, headers=rpc_headers(protocol_version, call))
         assert response.status == HTTPStatus.OK
         await entered.wait()
         response.close()

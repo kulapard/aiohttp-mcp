@@ -1,10 +1,28 @@
 """Tests for aiohttp_mcp.protocol.func_metadata — function introspection and schema generation."""
 
-from typing import Any
+from collections.abc import Callable
+from typing import Annotated, Any
 
 import pytest
+from pydantic import BaseModel, Field
 
+from aiohttp_mcp import AiohttpMCP
 from aiohttp_mcp.protocol.func_metadata import InvalidSignature, func_metadata
+
+from .utils import Node
+
+# A tool parameter mirrored into an Mcp-Param-Region header (2026-07-28, Streamable HTTP, Custom Headers from Tool
+# Parameters), which the server does not check yet (#191)
+REGION = Field(json_schema_extra={"x-mcp-header": "Region"})
+
+
+class Placement(BaseModel):
+    zone: str
+    region: Annotated[str, REGION]
+
+
+class Deployment(BaseModel):
+    placement: Placement
 
 
 async def test_basic_function_metadata() -> None:
@@ -172,3 +190,55 @@ async def test_clean_schema_strips_title_and_description() -> None:
     schema = meta.arg_model.clean_schema()
     assert "title" not in schema
     assert "description" not in schema
+
+
+def region_in_signature(region: Annotated[str, REGION], query: str) -> None: ...
+
+
+def region_as_default(query: str, region: str = REGION) -> None: ...
+
+
+def region_in_nested_model(query: str, deployment: Deployment) -> None: ...
+
+
+def region_in_list_of_models(placements: list[Placement]) -> None: ...
+
+
+def region_in_optional_model(placement: Placement | None = None) -> None: ...
+
+
+@pytest.mark.parametrize(
+    ("fn", "parameter"),
+    [
+        pytest.param(region_in_signature, "region", id="annotated-parameter"),
+        pytest.param(region_as_default, "region", id="field-as-default"),
+        pytest.param(region_in_nested_model, "deployment", id="model-inside-a-model"),
+        pytest.param(region_in_list_of_models, "placements", id="list-of-models"),
+        pytest.param(region_in_optional_model, "placement", id="optional-model"),
+    ],
+)
+async def test_x_mcp_header_is_refused_until_it_is_supported(fn: Callable[..., None], parameter: str) -> None:
+    """Until #191 checks the Mcp-Param header against the arguments, a tool that asks clients to send one is refused:
+    the server "MUST validate that encoded header values [...] match the corresponding values in the request body"
+    (2026-07-28, Streamable HTTP, Server Behavior for Custom Headers)."""
+    with pytest.raises(InvalidSignature) as error:
+        func_metadata(fn)
+
+    assert str(error.value) == (
+        f"Parameter {parameter} of {fn.__name__} has x-mcp-header in its input schema, which is not supported"
+    )
+
+
+async def test_recursive_model_without_x_mcp_header_is_accepted() -> None:
+    def walk(tree: Node, depth: int) -> None: ...
+
+    assert set(func_metadata(walk).arg_model.clean_schema()["properties"]) == {"tree", "depth"}
+
+
+async def test_tool_with_x_mcp_header_is_not_registered() -> None:
+    mcp = AiohttpMCP()
+
+    with pytest.raises(InvalidSignature):
+        mcp.tool()(region_in_signature)
+
+    assert await mcp.list_tools() == []

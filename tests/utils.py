@@ -84,10 +84,20 @@ def add_content_block_tools(mcp: AiohttpMCP) -> None:
         mcp.add_tool(content_block_tool(block), name=name)
 
 
-def rpc_headers(protocol_version: str | None) -> dict[str, str]:
+# 2026-07-28, Streamable HTTP, Standard Request Headers: the params field each method copies into Mcp-Name
+NAME_PARAMS = {"tools/call": "name", "prompts/get": "name", "resources/read": "uri"}
+
+
+def rpc_headers(protocol_version: str | None, message: dict[str, Any] | None = None) -> dict[str, str]:
+    """The headers of a POST; at a modern version, with the ``Mcp-Method`` and ``Mcp-Name`` of request ``message``."""
     headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
     if protocol_version is not None:
         headers[MCP_PROTOCOL_VERSION_HEADER] = protocol_version
+    if message is not None and "id" in message and protocol_version in MODERN_PROTOCOL_VERSIONS:
+        headers["Mcp-Method"] = message["method"]
+        name_param = NAME_PARAMS.get(message["method"])
+        if name_param is not None:
+            headers["Mcp-Name"] = message["params"][name_param]
     return headers
 
 
