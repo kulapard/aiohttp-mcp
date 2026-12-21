@@ -52,6 +52,7 @@ def build_app(tool: Tool, handled: asyncio.Event, *, json_response: bool) -> web
         try:
             await tool.release.wait()
         except asyncio.CancelledError:
+            await asyncio.sleep(0)  # Clean-up that awaits: the handler must not end before it
             tool.cancelled.set()
             raise
         await ctx.info("after the disconnect")
@@ -120,8 +121,9 @@ async def test_modern_request_is_cancelled_when_the_client_disconnects(
     async with run_on_default_runner(app, TEST_PATH, handler_cancellation=handler_cancellation) as url:
         await disconnect_during_tool(url, MODERN, tool)
         async with asyncio.timeout(5.0):
-            await tool.cancelled.wait()
             await handled.wait()
+        # The handler ends only once the tool has stopped, so nothing of the request runs on
+        assert tool.cancelled.is_set()
 
     assert warnings_logged(caplog) == []
 

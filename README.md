@@ -144,11 +144,17 @@ At 2026-07-28 a client cancels a request by closing its response stream, and the
 ```python
 import asyncio
 
+background_tasks: set[asyncio.Task[str]] = set()
+
 
 @mcp.tool()
 async def place_order(item: str) -> str:
+    save = asyncio.create_task(save_order(item))
+    # asyncio keeps only a weak reference to a task: keep it until it ends
+    background_tasks.add(save)
+    save.add_done_callback(background_tasks.discard)
     # Saved even if the client cancels: only the tool's wait for it is cancelled
-    order_id = await asyncio.shield(save_order(item))
+    order_id = await asyncio.shield(save)
     return f"Order {order_id} placed"
 ```
 
