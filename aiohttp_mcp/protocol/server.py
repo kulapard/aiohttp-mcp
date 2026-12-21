@@ -37,7 +37,14 @@ from .models import (
     ServerCapabilities,
     ToolsCapability,
 )
-from .registry import PromptArgumentError, PromptNotFoundError, Registry, ResourceNotFoundError, ToolError
+from .registry import (
+    PromptArgumentError,
+    PromptNotFoundError,
+    Registry,
+    ResourceNotFoundError,
+    ToolError,
+    prompt_at,
+)
 from .typedefs import RequestId
 from .versions import dump_for_version
 
@@ -337,7 +344,7 @@ class MCPServer:
             if e.name != name:
                 raise
             raise _InvalidParamsError(str(e)) from e
-        return dump_for_version(result, version)
+        return dump_for_version(prompt_at(result, version), version)
 
     async def _read_resource(self, params: dict[str, Any], version: str) -> dict[str, Any]:
         uri = params.get("uri")
