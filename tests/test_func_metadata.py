@@ -292,3 +292,53 @@ def key_in_dependencies(item: NamedByDependency) -> None: ...
 async def test_x_mcp_header_as_data_is_accepted(fn: Callable[..., None]) -> None:
     """Only the ``x-mcp-header`` keyword of a schema asks for a header, not a property or a value of that name."""
     func_metadata(fn)
+
+
+async def test_unresolvable_annotation_raises() -> None:
+    def f(x: int) -> None: ...
+
+    f.__annotations__["x"] = "Missing"
+
+    with pytest.raises(InvalidSignature, match="Unable to evaluate type annotations for 'f'"):
+        func_metadata(f)
+
+
+async def test_pre_parse_json_aliased_parameter() -> None:
+    """A parameter named after a BaseModel method is found by its alias and pre-parsed."""
+
+    def f(json: list[str]) -> list[str]:
+        return json
+
+    meta = func_metadata(f)
+    result = await meta.call_fn_with_arg_validation(
+        fn=f,
+        fn_is_async=False,
+        arguments_to_validate={"json": '["a", "b"]'},
+        arguments_to_pass_directly=None,
+    )
+    assert result == ["a", "b"]
+
+
+async def test_pre_parse_json_ignores_text_that_is_not_json() -> None:
+    """A string that is not JSON is passed on as is, for a parameter that is not a plain ``str``."""
+
+    def f(name: str | None) -> str | None:
+        return name
+
+    meta = func_metadata(f)
+    result = await meta.call_fn_with_arg_validation(
+        fn=f,
+        fn_is_async=False,
+        arguments_to_validate={"name": "hello"},
+        arguments_to_pass_directly=None,
+    )
+    assert result == "hello"
+
+
+async def test_pre_parse_json_ignores_unknown_key() -> None:
+    """Only the values of the function's parameters are pre-parsed."""
+
+    def f(items: list[str]) -> None: ...
+
+    meta = func_metadata(f)
+    assert meta._pre_parse_json({"items": '["a"]', "other": '["b"]'}) == {"items": ["a"], "other": '["b"]'}
