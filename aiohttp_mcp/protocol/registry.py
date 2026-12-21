@@ -602,15 +602,19 @@ def _output_schema_at(td: ToolDef, version: str | None) -> dict[str, Any] | None
 
 
 def _resolved_return_annotation(fn: Callable[..., Any], annotation: Any) -> Any:
-    """The return annotation with forward references resolved in the tool's module, ``Annotated`` metadata kept.
+    """``annotation``, the return annotation of the tool's signature, with forward references resolved, metadata kept.
 
-    ``annotation`` itself where ``get_type_hints`` cannot read it. Up to Python 3.13 equal
+    They resolve in the module of the function the signature comes from: ``fn``, or the function its
+    ``__wrapped__`` chain reaches, stopping as ``inspect.signature`` does at an explicit ``__signature__``.
+    ``annotation`` itself where ``get_type_hints`` cannot resolve it. Up to Python 3.13 equal
     ``Annotated[...]`` expressions in different modules share one ``ForwardRef``, which keeps the
     value it was first evaluated to. A ``localns`` that is not the module's globals makes
-    ``get_type_hints`` evaluate it again, in this tool's module.
+    ``get_type_hints`` evaluate it again, in that module.
     """
-    with contextlib.suppress(Exception):  # a callable or a name get_type_hints cannot read
-        annotation = get_type_hints(fn, localns={}, include_extras=True).get("return", annotation)
+    owner = inspect.unwrap(fn, stop=lambda f: hasattr(f, "__signature__"))
+    return_only = types.SimpleNamespace(__annotations__={"return": annotation})
+    with contextlib.suppress(Exception):  # a name get_type_hints cannot resolve
+        annotation = get_type_hints(return_only, getattr(owner, "__globals__", {}), {}, include_extras=True)["return"]
     return annotation
 
 

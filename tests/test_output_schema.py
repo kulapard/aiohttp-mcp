@@ -3,6 +3,7 @@
 import dataclasses
 import datetime
 import enum
+import functools
 import inspect
 import json
 import logging
@@ -703,6 +704,44 @@ async def test_forward_reference_to_a_typing_typed_dict_before_python_3_12_has_n
     assert tools[0].outputSchema is None
     assert await registry.call_tool_result("own", {}, version) == {"content": [TextContent(text='{"text": "hi"}')]}
     assert "typing_extensions.TypedDict" in caplog.text
+
+
+class Payload(typing_extensions.TypedDict):
+    text: str
+
+
+SCHEMA_ONLY_RESULT = {"content": [TextContent(text='{"text":"hi"}')], "structuredContent": {"text": "hi"}}
+
+
+@pytest.mark.parametrize("version", ["2025-11-25", "2026-07-28"])
+async def test_return_type_comes_from_an_explicit_signature(version: str) -> None:
+    async def tool() -> dict[str, object]:
+        return {"text": "hi", "internal": 42}
+
+    tool.__signature__ = inspect.signature(tool).replace(return_annotation=Payload)  # type: ignore[attr-defined]
+    registry = Registry()
+    registry.register_tool(tool)
+
+    tools = await registry.list_tools(version)
+    assert tools[0].outputSchema == text_schema("Payload")
+    assert await registry.call_tool_result("tool", {}, version) == SCHEMA_ONLY_RESULT
+
+
+@pytest.mark.parametrize("version", ["2025-11-25", "2026-07-28"])
+async def test_return_type_of_a_wrapper_comes_from_the_wrapped_function_module(version: str) -> None:
+    # The wrapped function's forward reference names a class its own module defines, the wrapper's does not
+    original = own_typed_dict_tool("OnlyHere", "Annotated['OnlyHere', 'note']")
+
+    @functools.wraps(original, assigned=())
+    async def tool() -> dict[str, object]:
+        return {"text": "hi", "internal": 42}
+
+    registry = Registry()
+    registry.register_tool(tool, name="tool")
+
+    tools = await registry.list_tools(version)
+    assert tools[0].outputSchema == text_schema("OnlyHere")
+    assert await registry.call_tool_result("tool", {}, version) == SCHEMA_ONLY_RESULT
 
 
 @pytest.mark.parametrize("version", ["2025-11-25", "2026-07-28"])
