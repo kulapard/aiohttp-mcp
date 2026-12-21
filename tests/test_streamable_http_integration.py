@@ -374,3 +374,22 @@ async def test_nothing_follows_the_response_on_the_sse_stream() -> None:
 
     assert sse_messages(body) == [{"jsonrpc": "2.0", "id": 1, "result": DONE}]
     assert outcomes == ["dropped", "dropped"]
+
+
+async def test_notification_that_cannot_be_serialized_fails_the_tool() -> None:
+    """A lone surrogate has no UTF-8 encoding: the error reaches the tool, and the client gets its error result."""
+    mcp = AiohttpMCP()
+
+    @mcp.tool()
+    async def bad_note(ctx: Context) -> str:
+        """Log a string JSON cannot encode"""
+        await ctx.info("\ud800")
+        return "unreachable"
+
+    app = build_mcp_app(mcp, path=TEST_PATH)
+    async with TestClient(TestServer(app)) as http:
+        response = await http.post(TEST_PATH, json=tools_call("bad_note"), headers=rpc_headers(None))
+        body = await response.text()
+
+    [message] = sse_messages(body)
+    assert (response.status, message["id"], message["result"]["isError"]) == (HTTPStatus.OK, 1, True)
