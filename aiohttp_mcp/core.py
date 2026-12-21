@@ -203,10 +203,9 @@ class AiohttpMCP:
     ) -> Sequence[Content] | CallToolResult:
         """Call a tool by name with arguments.
 
-        Without a version, returns the content blocks with no ``structuredContent``, as at 2025-03-26. With a protocol
-        ``version``, returns the ``content`` and ``structuredContent`` the tool sends at that version. A version the
-        library does not know raises ``ValueError``. A ``ResourceLink`` stays a block in either case: only the
-        response to a 2025-03-26 client carries it as text.
+        Without a version, returns the content blocks without ``structuredContent``, as before. With a protocol
+        ``version``, returns the ``content`` and ``structuredContent`` a client at that version gets, such as a
+        ``ResourceLink`` as text at 2025-03-26. A version the library does not know raises ``ValueError``.
         """
         if version is None:
             return await self._registry.call_tool(name, arguments)

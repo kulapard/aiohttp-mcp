@@ -629,7 +629,7 @@ def build_resource_link_prompt_app() -> web.Application:
     return build_mcp_app(mcp, path=PATH, json_response=True)
 
 
-@pytest.mark.parametrize("protocol_version", [None, "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"])
+@pytest.mark.parametrize("protocol_version", [None, "2026-07-28"])
 async def test_prompt_message_with_a_resource_link_over_http(protocol_version: str | None) -> None:
     async with TestClient(TestServer(build_resource_link_prompt_app())) as http:
         message = {

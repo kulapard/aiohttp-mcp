@@ -14,10 +14,12 @@ from aiohttp_mcp.protocol.models import (
     LEGACY_PROTOCOL_VERSIONS,
     Annotations,
     Content,
+    GetPromptResult,
     Icon,
     Implementation,
     Prompt,
     PromptArgument,
+    PromptMessage,
     Resource,
     ResourceTemplate,
     TextContent,
@@ -342,6 +344,36 @@ async def test_resource_link_in_a_list_keeps_its_position(version: str) -> None:
     result = await server._dispatch("tools/call", {"name": "blocks", "arguments": {}}, version)
 
     assert result["content"] == [content_block_wire(name, version) for name in ("text", "resource-link", "image")]
+
+
+@pytest.mark.parametrize("version", ALL_VERSIONS)
+async def test_prompt_message_with_a_resource_link(version: str) -> None:
+    link, _ = CONTENT_BLOCKS["resource-link"]
+    prompt = GetPromptResult(
+        description="Read the notes",
+        messages=[
+            PromptMessage(role="user", content=TextContent(text="Summarize these notes")),
+            PromptMessage(role="assistant", content=link),
+        ],
+    )
+
+    async def notes() -> GetPromptResult:
+        return prompt
+
+    registry = Registry()
+    registry.register_prompt(notes)
+    server = MCPServer(registry=registry)
+
+    result = await server._dispatch("prompts/get", {"name": "notes"}, version)
+
+    assert result == {
+        "description": "Read the notes",
+        "messages": [
+            {"role": "user", "content": {"type": "text", "text": "Summarize these notes"}},
+            {"role": "assistant", "content": content_block_wire("resource-link", version)},
+        ],
+    }
+    assert prompt.messages[1].content is link
 
 
 @pytest.mark.parametrize("version", ALL_VERSIONS)

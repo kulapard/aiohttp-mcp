@@ -14,7 +14,7 @@ import typing_extensions
 from pydantic import AfterValidator, BaseModel, TypeAdapter, model_validator
 
 from aiohttp_mcp import AiohttpMCP, CallToolResult
-from aiohttp_mcp.protocol.models import SUPPORTED_PROTOCOL_VERSIONS, Content, TextContent
+from aiohttp_mcp.protocol.models import Content, TextContent
 from aiohttp_mcp.protocol.registry import Registry, ToolError, _build_output_adapter, _build_structured_content
 
 from .utils import CONTENT_BLOCKS, MAYBE_COUNT_SCHEMA, NODE_SCHEMA, Node, content_block_tool
@@ -487,10 +487,30 @@ async def test_content_block_return_goes_to_content_unchanged(block: Content) ->
 
     tools = await registry.list_tools()
     assert tools[0].outputSchema is None
-    # A ResourceLink too: only the response to a 2025-03-26 client carries it as text (issue #152)
-    for version in SUPPORTED_PROTOCOL_VERSIONS:
-        assert await registry.call_tool_result("block", {}, version) == {"content": [block]}
+    assert await registry.call_tool_result("block", {}, "2025-11-25") == {"content": [block]}
     assert await registry.call_tool("block", {}) == [block]
+
+
+@pytest.mark.parametrize("version", [None, "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"])
+async def test_call_tool_at_2025_03_26_returns_a_resource_link_as_the_text_a_client_gets(version: str | None) -> None:
+    """2025-03-26 has no resource_link block (issue #152); without a version, call_tool returns the blocks as before."""
+    link, _ = CONTENT_BLOCKS["resource-link"]
+    blocks: list[Content] = [TextContent(text="hi"), link]
+    mcp = AiohttpMCP()
+
+    @mcp.tool()
+    async def notes() -> list[Content]:
+        return blocks
+
+    result = await mcp.call_tool("notes", {}, version=version)
+
+    if version is None:
+        assert result == [TextContent(text="hi"), link]
+    elif version == "2025-03-26":
+        assert result == {"content": [TextContent(text="hi"), TextContent(text="notes: file:///notes.txt")]}
+    else:
+        assert result == {"content": [TextContent(text="hi"), link]}
+    assert blocks == [TextContent(text="hi"), link]
 
 
 class CheckedText(TextContent):

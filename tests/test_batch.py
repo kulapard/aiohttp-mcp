@@ -25,11 +25,18 @@ from yarl import URL
 
 from aiohttp_mcp import AiohttpMCP, Context, build_mcp_app, streamable_http_endpoint
 from aiohttp_mcp.admission import CONTENT_TYPE_JSON, CONTENT_TYPE_SSE
-from aiohttp_mcp.protocol.models import JSONRPCError, JSONRPCNotification, JSONRPCResponse
+from aiohttp_mcp.protocol.models import Content, JSONRPCError, JSONRPCNotification, JSONRPCResponse, PromptMessage
 from aiohttp_mcp.protocol.server import NotificationSink
 from aiohttp_mcp.streamable_http import respond_batch
 
-from .utils import STALE_CANCEL_COUNT_MIDDLEWARES, no_task_left, response_messages, rpc_headers, run_on_default_runner
+from .utils import (
+    CONTENT_BLOCKS,
+    STALE_CANCEL_COUNT_MIDDLEWARES,
+    no_task_left,
+    response_messages,
+    rpc_headers,
+    run_on_default_runner,
+)
 
 TEST_PATH = "/mcp"
 INITIALIZED = {"jsonrpc": "2.0", "method": "notifications/initialized"}
@@ -205,6 +212,37 @@ async def test_nothing_a_request_sends_follows_its_response() -> None:
 
     assert messages == [text_result(1, "early done"), log_message("late"), text_result(2, "late done")]
     assert outcomes == ["returned"]
+
+
+@pytest.mark.parametrize("json_response", [False, True])
+async def test_resource_link_goes_out_as_text_in_a_batch(json_response: bool) -> None:
+    """A batch is served at 2025-03-26, which has no resource_link block (issue #152)."""
+    mcp = AiohttpMCP()
+    link, _ = CONTENT_BLOCKS["resource-link"]
+
+    @mcp.tool()
+    async def notes_link() -> Content:
+        """Link the notes"""
+        return link
+
+    @mcp.prompt()
+    async def notes() -> list[PromptMessage]:
+        """Link the notes"""
+        return [PromptMessage(role="user", content=link)]
+
+    prompts_get = {"jsonrpc": "2.0", "id": 2, "method": "prompts/get", "params": {"name": "notes"}}
+    app = build_mcp_app(mcp, path=TEST_PATH, json_response=json_response)
+    async with TestClient(TestServer(app)) as http:
+        response = await http.post(
+            TEST_PATH, json=[tools_call("notes_link", 1), prompts_get], headers=rpc_headers(None)
+        )
+        messages = await response.json() if json_response else await response_messages(response)
+
+    as_text = {"type": "text", "text": "notes: file:///notes.txt"}
+    assert sorted(messages, key=lambda message: message["id"]) == [
+        {"jsonrpc": "2.0", "id": 1, "result": {"content": [as_text], "isError": False}},
+        {"jsonrpc": "2.0", "id": 2, "result": {"messages": [{"role": "user", "content": as_text}]}},
+    ]
 
 
 @pytest.mark.parametrize("json_response", [False, True])

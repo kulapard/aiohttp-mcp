@@ -279,17 +279,16 @@ class Registry:
         return _build_content(td, result)
 
     async def call_tool_result(self, name: str, arguments: dict[str, Any], version: str) -> CallToolResult:
-        """Call a tool and return the ``content`` and ``structuredContent`` it sends at protocol ``version``.
+        """Call a tool and return what a client at protocol ``version`` gets.
 
         A tool that advertises an ``outputSchema`` at ``version`` returns its value as ``structuredContent`` and, as
         2026-07-28 (Tools, Structured Content) recommends, its serialized JSON as the one text block. Clients reject a
         result without it for such tools, so a return value that does not match the schema is a tool error.
-        A ``ResourceLink`` stays a block: only serialization for a 2025-03-26 client turns it into text.
         """
         _check_version(version)
         td, result = await self._call_tool(name, arguments)
         if td.structured_adapter is None or _output_schema_at(td, version) is None:
-            return {"content": _build_content(td, result)}
+            return {"content": content_at(_build_content(td, result), version)}
 
         object_only = VERSION_RULES[version].structured_output is StructuredOutput.OBJECT
         structured = _build_structured_content(td.structured_adapter, result, object_only=object_only)
@@ -708,6 +707,35 @@ def _core_followed(
             schema = definitions[schema["schema_ref"]]
         else:
             return schema, definitions
+
+
+def content_at(content: list[Content], version: str) -> list[Content]:
+    """``content`` as a client at ``version`` gets it: at a version without resource_link blocks, a new list with
+    each ``ResourceLink`` replaced by text (``VersionRules.resource_links``).
+    """
+    if VERSION_RULES[version].resource_links:
+        return content
+    return [_resource_link_as_text(block) if isinstance(block, ResourceLink) else block for block in content]
+
+
+def prompt_at(result: GetPromptResult, version: str) -> GetPromptResult:
+    """``result`` as a client at ``version`` gets it: at a version without resource_link blocks, a copy with each
+    message's ``ResourceLink`` replaced by text (``VersionRules.resource_links``).
+    """
+    if VERSION_RULES[version].resource_links:
+        return result
+    messages = [
+        m.model_copy(update={"content": _resource_link_as_text(m.content)})
+        if isinstance(m.content, ResourceLink)
+        else m
+        for m in result.messages
+    ]
+    return result.model_copy(update={"messages": messages})
+
+
+def _resource_link_as_text(link: ResourceLink) -> TextContent:
+    """The text block a client at a version without resource_link blocks gets in place of ``link``."""
+    return TextContent(text=f"{link.name}: {link.uri}")
 
 
 def _build_content(td: ToolDef, result: Any) -> list[Content]:
