@@ -395,6 +395,27 @@ async def test_shutdown_ends_a_subscription_then_cancels_a_request_left_running_
     assert warnings_logged(caplog) == []
 
 
+async def test_shutdown_cancels_a_legacy_request_left_running_in_a_sub_application_mounted_by_hand(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A sub-application mounted by hand has its hooks on itself only, the second application of the request's
+    ``match_info.apps``: its clean-up still cancels a legacy request that ran on after its client left. With
+    ``handler_cancellation=True``, since aiohttp's shutdown then neither waits for that request nor cancels it."""
+    tool = Tool()
+    app = web.Application()
+    app.add_subapp(TEST_PATH, build_mcp_app(waiting_mcp(tool), is_subapp=True))
+    before = asyncio.all_tasks()
+
+    async with run_on_default_runner(app, TEST_PATH, handler_cancellation=True) as url:
+        await disconnect_during_tool(url, LEGACY, tool)
+        await asyncio.sleep(0.2)  # Several connection checks
+        assert not tool.cancelled.is_set()
+
+    assert tool.cancelled.is_set()
+    assert await no_task_left(before)
+    assert warnings_logged(caplog) == []
+
+
 @pytest.mark.parametrize("json_response", [False, True])
 async def test_shutdown_cancels_a_legacy_request_of_an_application_without_the_hook(json_response: bool) -> None:
     """An application that routes to streamable_http_handler itself and skips end_requests_on_shutdown: aiohttp's

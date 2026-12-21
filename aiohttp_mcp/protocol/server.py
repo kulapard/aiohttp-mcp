@@ -169,7 +169,7 @@ class MCPServer:
             # The spec names no error for a missing filter; -32602 is this project's choice (#181)
             return _error(request.id, INVALID_PARAMS, "Invalid params: notifications must be an object")
         # Subscriptions, Receiving Notifications: the subscription ID "is the JSON-RPC ID of the
-        # subscriptions/listen request"
+        # `subscriptions/listen` request"
         meta = {SUBSCRIPTION_ID_META_KEY: request.id}
         return Subscription(
             acknowledgement=JSONRPCNotification(

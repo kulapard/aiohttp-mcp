@@ -180,7 +180,7 @@ app.router.add_route("*", "/mcp", authenticated_handler)  # calls app_builder.st
 app_builder.end_requests_on_shutdown(app)
 ```
 
-Without it, its subscriptions get no completion result and hold shutdown for twice aiohttp's shutdown timeout (120 seconds at the default 60), until aiohttp cancels them. A subscription whose handler is still awaiting something before its stream opens when shutdown starts, such as an async middleware, misses the hook the same way.
+Without it, its subscriptions get no completion result and hold shutdown for twice aiohttp's shutdown timeout (120 seconds at the default 60), until aiohttp cancels them. A subscription whose handler is still awaiting something before the subscription starts when shutdown starts, such as an async middleware, misses the hook the same way.
 
 ### Context Access
 

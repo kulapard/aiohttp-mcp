@@ -140,6 +140,9 @@ async def test_stream_stays_open_with_pings_until_the_client_closes_it(monkeypat
             await handled.wait()
         assert await no_task_left(before)
         assert open_subscriptions(builder) == 0
+        # The manager cancelled the request: it keeps no record of that either
+        manager = builder._session_manager
+        assert (manager._running, manager._cancelled) == ({}, set())
 
 
 def open_subscriptions(builder: AppBuilder) -> int:
@@ -258,6 +261,14 @@ def app_builder_app(mcp: AiohttpMCP) -> web.Application:
     return AppBuilder(mcp=mcp, path=PATH).build()
 
 
+def subapp_by_hand_app(mcp: AiohttpMCP) -> web.Application:
+    """A sub-application mounted by hand: its hooks are on the sub-application only, which a request reaches
+    second in ``request.match_info.apps``."""
+    app = web.Application()
+    app.add_subapp(PATH, build_mcp_app(mcp, is_subapp=True))
+    return app
+
+
 def subapp_app(mcp: AiohttpMCP) -> web.Application:
     app = web.Application()
     setup_mcp_subapp(app, mcp, prefix=PATH)
@@ -266,8 +277,8 @@ def subapp_app(mcp: AiohttpMCP) -> web.Application:
 
 @pytest.mark.parametrize(
     "make_app",
-    [app_builder_app, lambda mcp: build_mcp_app(mcp, path=PATH), subapp_app],
-    ids=["AppBuilder", "build_mcp_app", "setup_mcp_subapp"],
+    [app_builder_app, lambda mcp: build_mcp_app(mcp, path=PATH), subapp_app, subapp_by_hand_app],
+    ids=["AppBuilder", "build_mcp_app", "setup_mcp_subapp", "subapp-by-hand"],
 )
 @pytest.mark.parametrize("request_id", [7, "sub-1"])
 async def test_shutdown_ends_the_subscription_with_its_completion_result(
