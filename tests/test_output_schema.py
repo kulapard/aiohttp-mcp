@@ -2,6 +2,7 @@
 
 import dataclasses
 import datetime
+import decimal
 import enum
 import inspect
 import json
@@ -21,6 +22,7 @@ from pydantic import (
     TypeAdapter,
     computed_field,
     field_serializer,
+    field_validator,
     model_validator,
 )
 
@@ -629,6 +631,8 @@ async def test_same_forward_reference_in_two_modules_resolves_in_each(first: str
 # -- Tests: structured results for any return type at 2026-07-28 (issue #101) --
 
 LEGACY_VERSIONS = ["2025-03-26", "2025-06-18", "2025-11-25"]
+# The versions that send structuredContent
+STRUCTURED_VERSIONS = ["2025-06-18", "2025-11-25", "2026-07-28"]
 
 
 @pytest.mark.parametrize(
@@ -870,9 +874,8 @@ async def test_content_block_inside_an_object_keeps_its_object_schema(annotation
     mcp = AiohttpMCP()
     mcp.add_tool(tool_fn, name="tool")
 
-    versions = ["2025-06-18", "2025-11-25", "2026-07-28"]
-    schemas = [(await mcp.list_tools(version=v))[0].outputSchema for v in versions]
-    results = [await mcp.call_tool("tool", {}, version=v) for v in versions]
+    schemas = [(await mcp.list_tools(version=v))[0].outputSchema for v in STRUCTURED_VERSIONS]
+    results = [await mcp.call_tool("tool", {}, version=v) for v in STRUCTURED_VERSIONS]
 
     assert [schema and schema["type"] for schema in schemas] == ["object"] * 3
     assert ["structuredContent" in result for result in results] == [True] * 3
@@ -905,8 +908,6 @@ def test_structured_content_must_be_an_object() -> None:
 
 # -- Tests: a structured result must conform to its outputSchema (issues #158, #160) --
 # 2026-07-28, Tools, Output Schema: "Servers **MUST** provide structured results that conform to this schema."
-
-STRUCTURED_VERSIONS = ["2025-06-18", "2025-11-25", "2026-07-28"]
 
 
 class Reading(BaseModel):
@@ -944,15 +945,28 @@ class Count(BaseModel):
     n: int = Field(gt=0)
 
 
-@pytest.mark.parametrize("version", STRUCTURED_VERSIONS)
-async def test_model_changed_to_break_a_constraint_is_a_tool_error(version: str) -> None:
-    mcp = AiohttpMCP()
+@dataclasses.dataclass
+class CountDC:
+    n: Annotated[int, Field(gt=0)]
 
-    @mcp.tool()
-    def count() -> Count:
-        x = Count(n=1)
-        x.n = -1
-        return x
+
+def changed_count() -> Count:
+    x = Count(n=1)
+    x.n = -1
+    return x
+
+
+def changed_count_dc() -> CountDC:
+    x = CountDC(n=1)
+    x.n = -1
+    return x
+
+
+@pytest.mark.parametrize("version", STRUCTURED_VERSIONS)
+@pytest.mark.parametrize("fn", [changed_count, changed_count_dc], ids=["model", "dataclass"])
+async def test_value_changed_to_break_a_constraint_is_a_tool_error(fn: Callable[..., Any], version: str) -> None:
+    mcp = AiohttpMCP()
+    mcp.add_tool(fn, name="count")
 
     with pytest.raises(ToolError, match="does not match its output schema"):
         await mcp.call_tool("count", {}, version=version)
@@ -984,6 +998,19 @@ class Closed(BaseModel):
         return self.a + 1
 
 
+class Derived(BaseModel):
+    a: int = Field(gt=0)
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def b(self) -> int:
+        return self.a + 1
+
+
+class Priced(BaseModel):
+    price: decimal.Decimal
+
+
 class Renamed(BaseModel):
     value: int = Field(serialization_alias="wireValue")
 
@@ -998,6 +1025,14 @@ class Stamped(BaseModel):
 
 def closed() -> Closed:
     return Closed(a=1)
+
+
+def derived() -> Derived:
+    return Derived(a=1)
+
+
+def priced() -> Priced:
+    return Priced(price=decimal.Decimal("1.50"))
 
 
 def renamed() -> Renamed:
@@ -1018,6 +1053,8 @@ def called() -> Annotated[Callable[[], int], PlainSerializer(lambda f: f(), retu
     ("fn", "versions", "structured", "text"),
     [
         pytest.param(closed, STRUCTURED_VERSIONS, {"a": 1, "b": 2}, '{"a":1,"b":2}', id="computed-field-extra-forbid"),
+        pytest.param(derived, STRUCTURED_VERSIONS, {"a": 1, "b": 2}, '{"a":1,"b":2}', id="computed-field"),
+        pytest.param(priced, STRUCTURED_VERSIONS, {"price": "1.50"}, '{"price":"1.50"}', id="decimal"),
         pytest.param(renamed, STRUCTURED_VERSIONS, {"wireValue": 1}, '{"wireValue":1}', id="serialization-alias"),
         pytest.param(stamped, STRUCTURED_VERSIONS, {"t": "01 Jan 2027"}, '{"t":"01 Jan 2027"}', id="field-serializer"),
         pytest.param(called, ["2026-07-28"], 3, "3", id="no-validation-schema"),
@@ -1053,3 +1090,43 @@ async def test_field_serializer_without_return_type_that_validation_cannot_read_
 
     with pytest.raises(ToolError, match="does not match its output schema"):
         await mcp.call_tool("untyped", {}, version="2025-11-25")
+
+
+async def test_model_with_a_computed_field_changed_to_break_a_constraint_is_sent_unchecked() -> None:
+    """The limit of validating the JSON sent: a type whose serialization schema differs from its validation schema
+    keeps only the check of the Python value, which does not look into a model instance again (#160)."""
+    mcp = AiohttpMCP()
+
+    @mcp.tool()
+    def derived() -> Derived:
+        x = Derived(a=1)
+        x.a = -1
+        return x
+
+    result = await mcp.call_tool("derived", {}, version="2025-11-25")
+
+    assert result == {"content": [TextContent(text='{"a":-1,"b":0}')], "structuredContent": {"a": -1, "b": 0}}
+
+
+class Packed(BaseModel):
+    s: str
+
+    @field_validator("s", mode="before")
+    @classmethod
+    def unpack(cls, s: Any) -> str:
+        if not isinstance(s, bytes):
+            raise ValueError("expected bytes")
+        return s.decode()
+
+
+async def test_before_validator_that_cannot_read_what_the_type_serializes_is_a_tool_error() -> None:
+    """The other residual risk: validation runs the model's validators on the JSON sent, and this one only reads
+    bytes."""
+    mcp = AiohttpMCP()
+
+    @mcp.tool()
+    def packed() -> Packed:
+        return Packed(s=b"hi")  # type: ignore[arg-type]
+
+    with pytest.raises(ToolError, match="does not match its output schema"):
+        await mcp.call_tool("packed", {}, version="2025-11-25")

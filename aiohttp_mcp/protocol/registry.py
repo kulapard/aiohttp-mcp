@@ -246,7 +246,7 @@ class Registry:
             output_schema=output_schema,
             output_adapter=output_adapter,
             structured_adapter=structured_adapter,
-            checks_sent_json=structured_adapter is not None and _checks_sent_json(structured_adapter),
+            checks_sent_json=structured_adapter is not None and _validates_what_it_serializes(structured_adapter),
         )
 
     def remove_tool(self, name: str) -> None:
@@ -771,16 +771,20 @@ def _build_structured_content(
     return structured, text
 
 
-def _checks_sent_json(adapter: TypeAdapter[Any]) -> bool:
+def _validates_what_it_serializes(adapter: TypeAdapter[Any]) -> bool:
     """Whether validating the JSON a return type sends checks it against the type's ``outputSchema``.
 
-    The ``outputSchema`` is the serialization schema, and validation reads the validation schema; where the two are
-    equal the type validates what it serializes, as for constrained fields, models, dataclasses and lists of them.
-    Where they differ, validation would reject a value that conforms: a ``serialization_alias``, a ``computed_field``
-    on a model that forbids extra fields, a ``field_serializer`` that declares its return type. Those types keep only
-    the check of the Python value. A ``field_serializer`` without a return annotation, or a ``mode="before"``
-    validator that cannot read what the type serializes, leaves the two schemas equal and makes a conforming value
-    a tool error.
+    The ``outputSchema`` is the serialization schema, and validation reads the validation schema. Where the two are
+    equal, validating the JSON sent checks it against the schema: constrained fields, and models, dataclasses and
+    lists of them built from such fields. Where they differ, validation could reject a value that conforms, so the
+    type keeps only the check of the Python value, and a model changed after construction goes out unchecked (#160):
+    any ``computed_field``, a ``Decimal`` field, a ``serialization_alias`` or ``validation_alias``, a field with
+    ``exclude=True``, a serializer that declares its return type.
+
+    The schemas say what a serializer declares, not what it returns. A ``field_serializer``, ``PlainSerializer`` or
+    ``model_serializer`` without a return type leaves them equal, and if validation cannot read what it writes, such
+    as a date in a custom format, a conforming value becomes a tool error; so does a ``mode="before"`` validator that
+    cannot read what the type serializes. Validators run a second time, on the JSON.
     """
     try:
         return adapter.json_schema(mode="validation") == adapter.json_schema(mode="serialization")
