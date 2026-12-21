@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import inspect
 import types
+from collections.abc import Callable
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -14,6 +17,7 @@ from aiohttp_mcp.protocol.context import (
     get_current_context,
     set_current_context,
 )
+from aiohttp_mcp.protocol.func_metadata import resolved_signature
 from aiohttp_mcp.protocol.models import LoggingLevel
 
 # ---------------------------------------------------------------------------
@@ -161,45 +165,33 @@ async def test_get_current_context_raises_when_unset() -> None:
 # ---------------------------------------------------------------------------
 
 
+def context_kwarg(fn: Callable[..., Any]) -> str | None:
+    """``find_context_kwarg`` of ``fn``'s resolved signature, as registration calls it."""
+    return find_context_kwarg(resolved_signature(fn, "Tool 'fn'"))
+
+
 def test_find_context_kwarg_found() -> None:
     def fn(x: int, ctx: Context) -> None: ...
 
-    assert find_context_kwarg(fn) == "ctx"
+    assert context_kwarg(fn) == "ctx"
 
 
 def test_find_context_kwarg_not_found() -> None:
     def fn(x: int, y: str) -> None: ...
 
-    assert find_context_kwarg(fn) is None
+    assert context_kwarg(fn) is None
 
 
 def test_find_context_kwarg_no_annotation() -> None:
     def fn(x) -> None: ...  # type: ignore[no-untyped-def]
 
-    assert find_context_kwarg(fn) is None
+    assert context_kwarg(fn) is None
 
 
 def test_find_context_kwarg_union_type() -> None:
     def fn(ctx: Context | None) -> None: ...
 
-    assert find_context_kwarg(fn) == "ctx"
-
-
-def test_find_context_kwarg_builtin_no_signature() -> None:
-    """Built-in functions that can't have their signature inspected return None."""
-    result = find_context_kwarg(len)
-    assert result is None
-
-
-def test_find_context_kwarg_signature_not_inspectable() -> None:
-    """A callable whose signature cannot be read takes no Context."""
-
-    class Unreadable:
-        __signature__ = 0
-
-        def __call__(self, ctx: Context) -> None: ...
-
-    assert find_context_kwarg(Unreadable()) is None
+    assert context_kwarg(fn) == "ctx"
 
 
 def test_find_context_kwarg_generic_alias_of_context() -> None:
@@ -207,4 +199,5 @@ def test_find_context_kwarg_generic_alias_of_context() -> None:
 
     fn.__annotations__["ctx"] = types.GenericAlias(Context, (int,))
 
-    assert find_context_kwarg(fn) == "ctx"
+    # Not through resolved_signature: Context takes no type parameters, so the alias does not resolve
+    assert find_context_kwarg(inspect.signature(fn)) == "ctx"

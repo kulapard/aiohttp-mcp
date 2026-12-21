@@ -1,6 +1,6 @@
 # aiohttp-mcp
 
-A library that serves the Model Context Protocol (MCP) from aiohttp applications. This glossary fixes the words for protocol versions and for how an application serves them.
+A library that serves the Model Context Protocol (MCP) from aiohttp applications. This glossary fixes the words for protocol versions, for how an application serves them, and for the tools it serves.
 
 ## Language
 
@@ -35,3 +35,9 @@ _Avoid_: listen stream, GET stream
 **Admission**:
 The decision, made before the server handles a request, to serve it at its served version or to refuse it with an HTTP status and a JSON-RPC error. The Origin check comes before it and is not part of it: a request whose `Origin` is not allowed gets 403 whatever its method, body or version.
 _Avoid_: validation
+
+### Tools
+
+**Tool module**:
+The module that defines the function a tool, resource or prompt is registered with; for a wrapper, a `functools.partial` or a callable instance, the module of the function its signature comes from. The names in that function's annotations are looked up there.
+_Avoid_: tool's namespace, signature owner, owner module
