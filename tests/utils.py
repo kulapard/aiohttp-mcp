@@ -119,13 +119,16 @@ def rpc_params(protocol_version: str | None, params: dict[str, Any]) -> dict[str
 
 
 @asynccontextmanager
-async def run_on_default_runner(app: web.Application, path: str) -> AsyncIterator[str]:
+async def run_on_default_runner(
+    app: web.Application, path: str, *, handler_cancellation: bool = False
+) -> AsyncIterator[str]:
     """Serve like production: aiohttp's default runner keeps a handler running after its client disconnects.
 
-    aiohttp's TestServer cancels the handler instead, which hides what a disconnect does to the transport.
+    aiohttp's TestServer cancels the handler instead, which hides what a disconnect does to the transport;
+    ``handler_cancellation=True`` serves the same way, for an application that turns it on.
     """
     # A failing test can leave a handler waiting on its tool: do not wait the default 60 s for it at cleanup
-    runner = web.AppRunner(app, shutdown_timeout=1.0)
+    runner = web.AppRunner(app, shutdown_timeout=1.0, handler_cancellation=handler_cancellation)
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", 0)
     await site.start()

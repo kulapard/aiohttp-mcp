@@ -73,6 +73,8 @@ class VersionRules:
     batches: bool
     # The HTTP status of a handler error whose code the revision ties to one; every other response gets 200
     error_statuses: Mapping[int, HTTPStatus]
+    # A client that disconnects cancels its request; otherwise the request runs on and its messages are dropped
+    disconnect_cancels: bool
 
 
 _LEGACY = VersionRules(
@@ -87,6 +89,9 @@ _LEGACY = VersionRules(
     batches=False,
     # A legacy revision ties no status to an error code
     error_statuses={},
+    # 2025-11-25, Streamable HTTP, Sending Messages to the Server, item 6: "Disconnection SHOULD NOT be interpreted
+    # as the client cancelling its request"
+    disconnect_cancels=False,
 )
 
 # Every version the server speaks, newest first, and how a request served at it is handled
@@ -109,6 +114,9 @@ VERSION_RULES: dict[str, VersionRules] = {
             METHOD_NOT_FOUND: HTTPStatus.NOT_FOUND,
             MISSING_REQUIRED_CLIENT_CAPABILITY: HTTPStatus.BAD_REQUEST,
         },
+        # 2026-07-28, Streamable HTTP, Cancellation: "Closing the SSE response stream MUST be treated by the server
+        # as cancellation of that request"
+        disconnect_cancels=True,
     ),
     "2025-11-25": _LEGACY,
     "2025-06-18": _LEGACY,

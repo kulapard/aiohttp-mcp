@@ -12,6 +12,8 @@ Which arrays admission refuses, and which elements it answers in their place, is
 import asyncio
 import contextlib
 import json
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import AsyncExitStack, asynccontextmanager
 from http import HTTPStatus
 from typing import Any
 
@@ -19,8 +21,9 @@ import pytest
 from aiohttp import ClientError, ClientSession, web
 from aiohttp.test_utils import TestClient, TestServer
 from aiohttp_sse import EventSourceResponse
+from yarl import URL
 
-from aiohttp_mcp import AiohttpMCP, Context, build_mcp_app
+from aiohttp_mcp import AiohttpMCP, Context, build_mcp_app, streamable_http_manager
 from aiohttp_mcp.admission import CONTENT_TYPE_JSON, CONTENT_TYPE_SSE
 
 from .utils import no_task_left, response_messages, rpc_headers, run_on_default_runner
@@ -529,3 +532,137 @@ async def test_timer_does_not_open_the_stream_while_a_cancelled_batch_stops(monk
         await response.read()
 
     assert (response.status, prepared) == (HTTPStatus.GATEWAY_TIMEOUT, [HTTPStatus.GATEWAY_TIMEOUT])
+
+
+class WaitingTools:
+    """Two calls of a tool that waits until released, recording what happens to each."""
+
+    def __init__(self) -> None:
+        self.entered = [asyncio.Event(), asyncio.Event()]
+        self.release = asyncio.Event()
+        self.cancelled: list[int] = []
+        self.finished: list[int] = []
+
+    def mcp(self) -> AiohttpMCP:
+        mcp = AiohttpMCP()
+
+        @mcp.tool()
+        async def waiting(number: int, ctx: Context) -> str:
+            """Wait until released, then notify and finish"""
+            try:
+                self.entered[number].set()
+                await self.release.wait()
+            except asyncio.CancelledError:
+                await asyncio.sleep(0)  # Clean-up that awaits: nothing may end before it
+                self.cancelled.append(number)
+                raise
+            await ctx.info("after the wait")
+            self.finished.append(number)
+            return "done"
+
+        return mcp
+
+    async def wait_until_entered(self) -> None:
+        async with asyncio.timeout(5.0):
+            await asyncio.gather(*(event.wait() for event in self.entered))
+
+
+WAITING_BATCH = [
+    {
+        "jsonrpc": "2.0",
+        "id": number,
+        "method": "tools/call",
+        "params": {"name": "waiting", "arguments": {"number": number}},
+    }
+    for number in (0, 1)
+]
+
+
+@asynccontextmanager
+async def posting_the_batch(url: str) -> AsyncIterator[None]:
+    """A client that posts WAITING_BATCH on a connection of its own, and closes it on exit."""
+    body = json.dumps(WAITING_BATCH).encode()
+    target = URL(url)
+    headers = {**rpc_headers(None), "Host": f"{target.host}:{target.port}", "Content-Length": len(body)}
+    head = "".join(f"{name}: {value}\r\n" for name, value in headers.items())
+    _, writer = await asyncio.open_connection(target.host, target.port)
+    writer.write(f"POST {target.path} HTTP/1.1\r\n{head}\r\n".encode() + body)
+    try:
+        yield
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
+def marking_handled(handled: asyncio.Event) -> Any:
+    @web.middleware
+    async def mark_handled(
+        request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
+    ) -> web.StreamResponse:
+        try:
+            return await handler(request)
+        finally:
+            handled.set()
+
+    return mark_handled
+
+
+@pytest.mark.parametrize("handler_cancellation", [False, True])
+@pytest.mark.parametrize("json_response", [False, True])
+async def test_batch_runs_on_after_the_client_disconnects(
+    json_response: bool, handler_cancellation: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """2025-03-26, Streamable HTTP, Sending Messages to the Server, item 6: "Disconnection **SHOULD NOT** be
+    interpreted as the client cancelling its request", whether aiohttp keeps the handler running or cancels it."""
+    monkeypatch.setattr(streamable_http_manager, "CONNECTION_CHECK_INTERVAL", 0.05)
+    tools, handled = WaitingTools(), asyncio.Event()
+    app = build_mcp_app(tools.mcp(), path=TEST_PATH, json_response=json_response)
+    app.middlewares.append(marking_handled(handled))
+
+    async with run_on_default_runner(app, TEST_PATH, handler_cancellation=handler_cancellation) as url:
+        before = asyncio.all_tasks()
+        async with posting_the_batch(url):
+            await tools.wait_until_entered()
+        await asyncio.sleep(0.2)  # Several connection checks
+        tools.release.set()
+        async with asyncio.timeout(5.0):
+            while len(tools.finished) < 2:
+                await asyncio.sleep(0.01)
+            await handled.wait()
+        # Including the tasks of requests that ran on after aiohttp cancelled their handler
+        assert await no_task_left(before)
+
+    assert (sorted(tools.finished), tools.cancelled) == ([0, 1], [])
+
+
+@pytest.mark.parametrize("client_gone", [False, True])
+@pytest.mark.parametrize("handler_cancellation", [False, True])
+@pytest.mark.parametrize("json_response", [False, True])
+async def test_shutdown_cancels_every_request_of_a_batch_before_the_application_cleans_up(
+    json_response: bool, handler_cancellation: bool, client_gone: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """At shutdown every request of the batch is cancelled, whether its client is still connected or gone and the
+    requests run on, before the application's own clean-up runs, and nothing of the batch is left running."""
+    monkeypatch.setattr(streamable_http_manager, "CONNECTION_CHECK_INTERVAL", 0.05)
+    tools = WaitingTools()
+    cancelled_before_cleanup: list[list[int]] = []
+
+    async def resource(app: web.Application) -> AsyncIterator[None]:
+        yield
+        cancelled_before_cleanup.append(sorted(tools.cancelled))
+
+    app = build_mcp_app(tools.mcp(), path=TEST_PATH, json_response=json_response)
+    app.cleanup_ctx.append(resource)
+    before = asyncio.all_tasks()
+
+    async with AsyncExitStack() as client:
+        async with run_on_default_runner(app, TEST_PATH, handler_cancellation=handler_cancellation) as url:
+            await client.enter_async_context(posting_the_batch(url))
+            await tools.wait_until_entered()
+            if client_gone:
+                await client.aclose()
+                await asyncio.sleep(0.2)  # Several connection checks: the requests run on
+                assert tools.cancelled == []
+        assert await no_task_left(before)
+
+    assert (cancelled_before_cleanup, tools.finished) == ([[0, 1]], [])
