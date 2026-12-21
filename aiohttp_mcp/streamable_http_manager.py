@@ -3,16 +3,19 @@
 Serves each POST request in one handler and keeps no state between requests (ADR 0003).
 """
 
+import asyncio
+import functools
 import logging
+from collections.abc import Callable
 from http import HTTPStatus
 
 from aiohttp import web
 
-from .admission import Refused, admit
-from .protocol.models import INTERNAL_ERROR, JSONRPCRequest
-from .protocol.server import MCPServer
+from .admission import AdmittedBatch, Refused, admit
+from .protocol.models import INTERNAL_ERROR, JSONRPCError, JSONRPCRequest, JSONRPCResponse
+from .protocol.server import MCPServer, NotificationSink
 from .protocol.typedefs import RequestId
-from .streamable_http import error_response, json_response, respond, response_status
+from .streamable_http import error_response, json_batch_response, json_response, respond, respond_batch, response_status
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +50,8 @@ class StreamableHTTPSessionManager:
                     request_id=decision.request_id,
                     data=decision.error.data,
                 )
+            if isinstance(decision, AdmittedBatch):
+                return await self._handle_batch(request, decision)
             rpc_request = decision.message.root
             if not isinstance(rpc_request, JSONRPCRequest):
                 # A notification or a response answers nothing. A legacy notifications/cancelled is ignored too:
@@ -81,3 +86,48 @@ class StreamableHTTPSessionManager:
                 INTERNAL_ERROR,
                 request_id=rpc_request_id,
             )
+
+    async def _handle_batch(self, request: web.Request, batch: AdmittedBatch) -> web.StreamResponse:
+        """Handle the requests of a batch concurrently, and answer each.
+
+        JSON-RPC 2.0, Batch: the server "MAY process a batch rpc call as a set of concurrent tasks". A disconnect
+        does not cancel them: 2025-03-26, Streamable HTTP, Sending Messages to the Server, item 6, "Disconnection
+        **SHOULD NOT** be interpreted as the client cancelling its request".
+        """
+        if not batch.elements:
+            # Sending Messages to the Server, item 4: only notifications or responses get 202 with no body
+            return json_response(None, HTTPStatus.ACCEPTED)
+        if self.json_response:
+            # Each response in its request's place; the requests' notifications are dropped
+            async with asyncio.TaskGroup() as group:
+                tasks = [
+                    group.create_task(self._handle_element(request, element, batch.served_version))
+                    for element in batch.elements
+                ]
+            return json_batch_response([task.result() for task in tasks])
+        return await respond_batch(
+            request,
+            [
+                functools.partial(self._handle_element, request, element, batch.served_version)
+                for element in batch.elements
+            ],
+        )
+
+    async def _handle_element(
+        self,
+        request: web.Request,
+        element: JSONRPCRequest | JSONRPCError,
+        served_version: str,
+        send_notification: NotificationSink | None = None,
+        method_found: Callable[[], None] | None = None,
+    ) -> JSONRPCResponse | JSONRPCError:
+        """The response to one element of a batch: its request's, or the error admission answered it with."""
+        if isinstance(element, JSONRPCError):
+            return element
+        return await self.server.handle_request(
+            element,
+            served_version,
+            http_request=request,
+            send_notification=send_notification,
+            method_found=method_found,
+        )

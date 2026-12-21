@@ -5,6 +5,7 @@ import contextlib
 import contextvars
 import logging
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from http import HTTPStatus
 from typing import Any
 
@@ -60,6 +61,16 @@ def json_response(message: JSONRPCResponse | JSONRPCError | None, status: HTTPSt
     )
 
 
+def json_batch_response(messages: list[JSONRPCResponse | JSONRPCError]) -> web.Response:
+    """The responses of a batch as one JSON array, in request order, with 200: 2025-03-26, the only version that
+    serves batches, ties no status to an error code. A response that cannot be serialized is replaced by
+    ``-32603`` with its id, so that the others still reach the client."""
+    return web.Response(
+        body=f"[{','.join(_dump(message) for message in messages)}]",
+        headers={"Content-Type": CONTENT_TYPE_JSON},
+    )
+
+
 def response_status(message: JSONRPCResponse | JSONRPCError, served_version: str) -> HTTPStatus:
     """The HTTP status of a request's response: 200, unless the served version ties one to its error code."""
     if isinstance(message, JSONRPCError):
@@ -94,6 +105,25 @@ async def respond(request: web.Request, handle: RequestHandler, served_version: 
         await held.close()
 
 
+async def respond_batch(request: web.Request, handles: list[RequestHandler]) -> web.StreamResponse:
+    """Answer the requests of a batch, handled concurrently, on one SSE stream.
+
+    As ``respond`` does for one request, the response waits for the first message of any request, or for
+    aiohttp-sse's ping interval once a dispatcher has found its method; then the stream opens with 200. Each
+    response is its own ``message`` event, not batched, and nothing a request sends follows its response
+    (2025-03-26, Streamable HTTP, Sending Messages to the Server, item 6). The stream ends after the last response.
+    A client that closes the stream gets nothing more, but the requests run to completion.
+    """
+    held = _HeldResponse(request)
+    try:
+        async with asyncio.TaskGroup() as group:
+            for handle in handles:
+                group.create_task(held.answer(handle))
+        return held.streamed()
+    finally:
+        await held.close()
+
+
 # The held response whose stream the current task is opening, if any
 _preparing: contextvars.ContextVar["_HeldResponse | None"] = contextvars.ContextVar("_preparing", default=None)
 
@@ -118,21 +148,53 @@ class _HeldResponse:
         self._gone = False
 
     def start_timer(self) -> None:
-        """Open the stream if the request sends nothing within aiohttp-sse's ping interval from now."""
+        """Open the stream if the request sends nothing within aiohttp-sse's ping interval from now.
+
+        In a batch, the first request whose method is found starts it: ``close`` cancels the one timer.
+        """
+        if self._timer is not None:
+            return
         # Read at call time, so that tests can shorten it
         interval = EventSourceResponse.DEFAULT_PING_INTERVAL
         self._timer = asyncio.get_running_loop().call_later(interval, self._open_stream)
 
-    async def send(self, notification: JSONRPCNotification) -> None:
+    async def send(self, notification: JSONRPCNotification, answered: "_Answered | None" = None) -> None:
+        """Send a notification of the request; once ``answered`` is set, that request of a batch sends nothing."""
         # Sent while the stream opens, from a response-prepare hook or a task it started, say: the stream it would go
         # on is not open, and waiting for it would wait for itself
-        if not self._accepting or _preparing.get() is self:
+        if not self._accepts(answered) or _preparing.get() is self:
             return
         data = notification.model_dump_json(by_alias=True, exclude_none=True)
         async with self._writing:
             # Checked again: the response may have been decided while this waited
-            if self._accepting:
+            if self._accepts(answered):
                 await self._write(data)
+
+    async def answer(self, handle: RequestHandler) -> None:
+        """Handle one request of a batch and send its response as an event of the stream, which it opens."""
+        answered = _Answered()
+
+        async def send(notification: JSONRPCNotification) -> None:
+            await self.send(notification, answered)
+
+        response = await handle(send, self.start_timer)
+        # Set before the write, so that nothing a still running task of this request sends follows the response
+        answered.value = True
+        data = _dump(response)
+        async with self._writing:
+            # Checked under the lock: a write this waited for may have failed
+            if not self._gone:
+                await self._write(data)
+
+    def streamed(self) -> web.StreamResponse:
+        """What the handler returns once every message is sent: the stream, unless the client left before it opened."""
+        if not self._streaming:
+            # aiohttp drops this response unsent
+            return web.Response()
+        return self._sse
+
+    def _accepts(self, answered: "_Answered | None") -> bool:
+        return self._accepting and (answered is None or not answered.value)
 
     async def finish(self, response: JSONRPCResponse | JSONRPCError, served_version: str) -> web.StreamResponse:
         """Send the response: as JSON if nothing has opened the stream, else as the stream's last event."""
@@ -142,21 +204,13 @@ class _HeldResponse:
         self._accepting = False
         if self._opening is None:
             return json_response(response, response_status(response, served_version))
-        try:
-            data = response.model_dump_json(by_alias=True, exclude_none=True)
-        except PydanticSerializationError as err:
-            # The stream has started: the error goes out on it, since the client gets no second response
-            logger.exception("Cannot serialize the response")
-            error = ErrorData(code=INTERNAL_ERROR, message=f"Cannot serialize the response: {err}")
-            data = JSONRPCError(id=response.id, error=error).model_dump_json(by_alias=True, exclude_none=True)
+        # The stream has started: an error goes out on it, since the client gets no second response
+        data = _dump(response)
         async with self._writing:
             # Checked under the lock: a write the response waited for may have failed
             if not self._gone:
                 await self._write(data)
-        if not self._streaming:
-            # The client left before the stream could open: aiohttp drops this response unsent
-            return web.Response()
-        return self._sse
+        return self.streamed()
 
     async def close(self) -> None:
         """Stop sending, the timer, and the stream's pings if it opened.
@@ -213,6 +267,23 @@ class _HeldResponse:
             logger.debug("Client is gone: dropping the messages of this request from now on")
             self._accepting = False
             self._gone = True
+
+
+@dataclass(slots=True)
+class _Answered:
+    """Whether one request of a batch has its response: its notifications stop then, the others' go on."""
+
+    value: bool = False
+
+
+def _dump(response: JSONRPCResponse | JSONRPCError) -> str:
+    """``response`` as JSON, or a ``-32603`` error with its id if it cannot be serialized."""
+    try:
+        return response.model_dump_json(by_alias=True, exclude_none=True)
+    except PydanticSerializationError as err:
+        logger.exception("Cannot serialize the response")
+        error = ErrorData(code=INTERNAL_ERROR, message=f"Cannot serialize the response: {err}")
+        return JSONRPCError(id=response.id, error=error).model_dump_json(by_alias=True, exclude_none=True)
 
 
 def _retrieve_exception(task: asyncio.Task[Any]) -> None:

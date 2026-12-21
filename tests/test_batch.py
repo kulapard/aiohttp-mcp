@@ -1,0 +1,263 @@
+"""JSON-RPC batches through the Streamable HTTP handler, served only at 2025-03-26 (issue #195).
+
+2025-03-26, Basic, Batching: "MCP implementations **MAY** support sending JSON-RPC batches, but **MUST** support
+receiving JSON-RPC batches." 2025-03-26, Streamable HTTP, Sending Messages to the Server, items 3 to 6: the body
+may batch requests and notifications, or responses; for only responses or notifications "the server **MUST**
+return HTTP status code 202 Accepted with no body", and an SSE stream "**SHOULD** eventually include one JSON-RPC
+_response_ per each JSON-RPC _request_ sent in the POST body".
+
+Which arrays admission refuses, and which elements it answers in their place, is tested in test_admission.py.
+"""
+
+import asyncio
+import json
+from http import HTTPStatus
+from typing import Any
+
+import pytest
+from aiohttp import ClientSession, web
+from aiohttp.test_utils import TestClient, TestServer
+
+from aiohttp_mcp import AiohttpMCP, Context, build_mcp_app
+from aiohttp_mcp.admission import CONTENT_TYPE_JSON, CONTENT_TYPE_SSE
+
+from .utils import no_task_left, response_messages, rpc_headers, run_on_default_runner
+
+TEST_PATH = "/mcp"
+INITIALIZED = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+CLIENT_RESPONSE = {"jsonrpc": "2.0", "id": 3, "result": {}}
+INVALID_ID = {"jsonrpc": "2.0", "error": {"code": -32600, "message": "Invalid Request: id must be a string or an integer"}}
+
+
+def tools_call(name: str, request_id: int | str) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": request_id, "method": "tools/call", "params": {"name": name, "arguments": {}}}
+
+
+def text_result(request_id: int | str, text: str) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": request_id, "result": {"content": [{"type": "text", "text": text}], "isError": False}}
+
+
+def log_message(text: str) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "method": "notifications/message", "params": {"level": "info", "data": text}}
+
+
+def build_mcp() -> AiohttpMCP:
+    """Two tools that each wait for the other: the batch's requests run concurrently, or neither finishes."""
+    mcp = AiohttpMCP()
+    first_entered = asyncio.Event()
+    second_entered = asyncio.Event()
+
+    @mcp.tool()
+    async def first(ctx: Context) -> str:
+        """Wait for the second, notifying on the way"""
+        first_entered.set()
+        await ctx.info("first")
+        await second_entered.wait()
+        return "first done"
+
+    @mcp.tool()
+    async def second(ctx: Context) -> str:
+        """Wait for the first, notifying on the way"""
+        second_entered.set()
+        await ctx.info("second")
+        await first_entered.wait()
+        return "second done"
+
+    return mcp
+
+
+@pytest.mark.parametrize("json_response", [False, True])
+@pytest.mark.parametrize("body", [[INITIALIZED, INITIALIZED], [CLIENT_RESPONSE, CLIENT_RESPONSE]])
+async def test_batch_without_requests_gets_202(json_response: bool, body: list[dict[str, Any]]) -> None:
+    app = build_mcp_app(build_mcp(), path=TEST_PATH, json_response=json_response)
+    async with TestClient(TestServer(app)) as http:
+        response = await http.post(TEST_PATH, json=body, headers=rpc_headers(None))
+        text = await response.text()
+
+    assert (response.status, text) == (HTTPStatus.ACCEPTED, "")
+
+
+async def test_refused_batch_gets_400_with_an_error_without_id() -> None:
+    app = build_mcp_app(build_mcp(), path=TEST_PATH)
+    async with TestClient(TestServer(app)) as http:
+        response = await http.post(TEST_PATH, json=[tools_call("first", 1)], headers=rpc_headers("2025-11-25"))
+        body = await response.json()
+
+    assert (response.status, body) == (
+        HTTPStatus.BAD_REQUEST,
+        {"jsonrpc": "2.0", "error": {"code": -32600, "message": "Invalid Request: a batch is served only at 2025-03-26"}},
+    )
+
+
+@pytest.mark.parametrize("protocol_version", [None, "2025-03-26"])
+async def test_json_mode_answers_with_an_array_in_request_order(protocol_version: str | None) -> None:
+    """Each request gets its response in its place, an element admission refused its error, and a notification
+    nothing. A handler's error keeps status 200 at 2025-03-26."""
+    batch = [
+        tools_call("first", 1),
+        {**tools_call("second", 2), "id": True},
+        INITIALIZED,
+        tools_call("second", "two"),
+        {"jsonrpc": "2.0", "id": 4, "method": "no/such/method"},
+    ]
+    app = build_mcp_app(build_mcp(), path=TEST_PATH, json_response=True)
+    async with TestClient(TestServer(app)) as http, asyncio.timeout(5.0):
+        response = await http.post(TEST_PATH, json=batch, headers=rpc_headers(protocol_version))
+        body = await response.json()
+
+    assert (response.status, response.content_type, body) == (
+        HTTPStatus.OK,
+        CONTENT_TYPE_JSON,
+        [
+            text_result(1, "first done"),
+            INVALID_ID,
+            text_result("two", "second done"),
+            {"jsonrpc": "2.0", "id": 4, "error": {"code": -32601, "message": "Method not found: no/such/method"}},
+        ],
+    )
+
+
+@pytest.mark.parametrize("protocol_version", [None, "2025-03-26"])
+async def test_sse_mode_sends_each_response_and_notification_as_its_own_event(protocol_version: str | None) -> None:
+    """The responses are not batched: each is an event, after its request's notifications, and the stream ends
+    after the last one (2025-03-26, Streamable HTTP, Sending Messages to the Server, item 6)."""
+    batch = [
+        tools_call("first", 1),
+        {**tools_call("second", 2), "id": True},
+        INITIALIZED,
+        tools_call("second", "two"),
+        {"jsonrpc": "2.0", "id": 4, "method": "no/such/method"},
+    ]
+    app = build_mcp_app(build_mcp(), path=TEST_PATH)
+    async with TestClient(TestServer(app)) as http, asyncio.timeout(5.0):
+        response = await http.post(TEST_PATH, json=batch, headers=rpc_headers(protocol_version))
+        messages = await response_messages(response)
+
+    first_result, second_result = text_result(1, "first done"), text_result("two", "second done")
+    unknown = {"jsonrpc": "2.0", "id": 4, "error": {"code": -32601, "message": "Method not found: no/such/method"}}
+    assert (response.status, response.content_type, sorted(messages, key=json.dumps)) == (
+        HTTPStatus.OK,
+        CONTENT_TYPE_SSE,
+        sorted([log_message("first"), log_message("second"), first_result, INVALID_ID, second_result, unknown], key=json.dumps),
+    )
+    assert messages.index(log_message("first")) < messages.index(first_result)
+    assert messages.index(log_message("second")) < messages.index(second_result)
+
+
+async def test_nothing_a_request_sends_follows_its_response() -> None:
+    """A task a request of the batch leaves running sends nothing once that request's response is out, while the
+    other requests still send theirs."""
+    early_answered = asyncio.Event()
+    release_late = asyncio.Event()
+    outcomes: list[str] = []
+    tasks: list[asyncio.Task[None]] = []
+    mcp = AiohttpMCP()
+
+    async def notify_after_the_response(ctx: Context) -> None:
+        await early_answered.wait()
+        await ctx.info("after early's response")
+        outcomes.append("returned")
+        release_late.set()
+
+    @mcp.tool()
+    async def early(ctx: Context) -> str:
+        """Leave a task that notifies once the client has the response"""
+        tasks.append(asyncio.create_task(notify_after_the_response(ctx)))
+        return "early done"
+
+    @mcp.tool()
+    async def late(ctx: Context) -> str:
+        """Notify and finish once released"""
+        await release_late.wait()
+        await ctx.info("late")
+        return "late done"
+
+    app = build_mcp_app(mcp, path=TEST_PATH)
+    messages: list[dict[str, Any]] = []
+    async with TestClient(TestServer(app)) as http, asyncio.timeout(5.0):
+        response = await http.post(
+            TEST_PATH, json=[tools_call("early", 1), tools_call("late", 2)], headers=rpc_headers(None)
+        )
+        async for line in response.content:
+            if line.startswith(b"data:"):
+                messages.append(json.loads(line.removeprefix(b"data:")))
+                if messages[-1].get("id") == 1:
+                    early_answered.set()
+
+    assert messages == [text_result(1, "early done"), log_message("late"), text_result(2, "late done")]
+    assert outcomes == ["returned"]
+
+
+@pytest.mark.parametrize("json_response", [False, True])
+async def test_response_that_cannot_be_serialized_gets_an_error_in_its_place(json_response: bool) -> None:
+    """A lone surrogate has no UTF-8 encoding: that response becomes -32603 with its id, the others go out."""
+    mcp = AiohttpMCP()
+
+    @mcp.tool()
+    async def bad_result() -> str:
+        """Return a string JSON cannot encode"""
+        return "\ud800"
+
+    @mcp.tool()
+    async def good_result() -> str:
+        """Return a plain string"""
+        return "good"
+
+    app = build_mcp_app(mcp, path=TEST_PATH, json_response=json_response)
+    async with TestClient(TestServer(app)) as http:
+        response = await http.post(
+            TEST_PATH, json=[tools_call("bad_result", 1), tools_call("good_result", 2)], headers=rpc_headers(None)
+        )
+        messages = await response.json() if json_response else await response_messages(response)
+
+    assert response.status == HTTPStatus.OK
+    assert sorted((message["id"], "error" in message) for message in messages) == [(1, True), (2, False)]
+    assert next(message for message in messages if message["id"] == 1)["error"]["code"] == -32603
+
+
+async def test_requests_run_to_completion_after_the_client_closes_the_stream() -> None:
+    """2025-03-26, Streamable HTTP, Sending Messages to the Server, item 6: "Disconnection **SHOULD NOT** be
+    interpreted as the client cancelling its request." The server runs on aiohttp's default runner, which keeps the
+    handler running after a disconnect, as in production."""
+    entered = [asyncio.Event(), asyncio.Event()]
+    release = asyncio.Event()
+    handled = asyncio.Event()
+    finished: list[int] = []
+    requests: list[web.Request] = []
+    mcp = AiohttpMCP()
+
+    @mcp.tool()
+    async def slow(number: int, ctx: Context) -> str:
+        """Notify, then notify again and finish once released"""
+        assert ctx.request is not None
+        requests.append(ctx.request)
+        await ctx.info(f"entered {number}")
+        entered[number].set()
+        await release.wait()
+        await ctx.info(f"still working {number}")
+        finished.append(number)
+        return "done"
+
+    @web.middleware
+    async def mark_handled(request: web.Request, handler: Any) -> web.StreamResponse:
+        try:
+            return await handler(request)  # type: ignore[no-any-return]
+        finally:
+            handled.set()
+
+    app = build_mcp_app(mcp, path=TEST_PATH)
+    app.middlewares.append(mark_handled)
+    batch = [{**tools_call("slow", number), "params": {"name": "slow", "arguments": {"number": number}}} for number in (0, 1)]
+    async with run_on_default_runner(app, TEST_PATH) as url, ClientSession() as session, asyncio.timeout(5.0):
+        response = await session.post(url, json=batch, headers=rpc_headers(None))
+        assert response.status == HTTPStatus.OK
+        await asyncio.gather(*(event.wait() for event in entered))
+        response.close()
+        while requests[0].transport is not None:
+            await asyncio.sleep(0.01)
+        before = asyncio.all_tasks()
+        release.set()
+        await handled.wait()
+        idle = await no_task_left(before)
+
+    assert (sorted(finished), idle) == ([0, 1], True)

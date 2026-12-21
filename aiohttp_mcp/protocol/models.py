@@ -67,6 +67,9 @@ class VersionRules:
     request_log_level: bool
     # ping exists. 2026-07-28 removes it (Key Changes, Major changes, item 5)
     ping: bool
+    # A POST body may be a JSON array batching requests and notifications, or responses (2025-03-26, Streamable HTTP,
+    # Sending Messages to the Server, item 3); later revisions require a single message
+    batches: bool
     # The HTTP status of a handler error whose code the revision ties to one; every other response gets 200
     error_statuses: Mapping[int, HTTPStatus]
 
@@ -80,6 +83,7 @@ _LEGACY = VersionRules(
     unknown_resource_code=RESOURCE_NOT_FOUND,
     structured_output=StructuredOutput.OBJECT,
     ping=True,
+    batches=False,
     # A legacy revision ties no status to an error code
     error_statuses={},
 )
@@ -96,6 +100,7 @@ VERSION_RULES: dict[str, VersionRules] = {
         unknown_resource_code=INVALID_PARAMS,
         structured_output=StructuredOutput.ANY,
         ping=False,
+        batches=False,
         # Streamable HTTP, Protocol Version Header: "If the server does not implement the requested RPC method, it
         # **MUST** respond with `404 Not Found`". Basic, `_meta`: for a MissingRequiredClientCapabilityError "On
         # HTTP, the response status **MUST** be `400 Bad Request`"; nothing returns it yet (#190)
@@ -106,7 +111,7 @@ VERSION_RULES: dict[str, VersionRules] = {
     ),
     "2025-11-25": _LEGACY,
     "2025-06-18": _LEGACY,
-    "2025-03-26": replace(_LEGACY, structured_output=StructuredOutput.NONE),
+    "2025-03-26": replace(_LEGACY, structured_output=StructuredOutput.NONE, batches=True),
 }
 
 # Latest version the initialize handshake can negotiate
