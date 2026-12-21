@@ -747,9 +747,14 @@ def _build_structured_content(adapter: TypeAdapter[Any], result: Any, *, object_
     """The return value as ``structuredContent`` and its JSON text.
 
     ``structuredContent`` is any JSON value, or only an object when ``object_only``. It is checked against the
-    return type when the value is converted: a pydantic model changed after construction is not validated again,
-    so a value that breaks a field constraint can go out (#160). A model with
-    ``ConfigDict(validate_assignment=True)`` refuses such an assignment inside the tool, which becomes a tool error.
+    return type when the value is converted, and an instance of a model or dataclass is sent as it is: a model
+    changed after construction, or a stdlib dataclass built with a value that breaks a field constraint, goes out
+    with that value (#160). ``ConfigDict(validate_assignment=True)`` makes an assignment to a model's own fields
+    raise inside the tool, which becomes a tool error; it does not cover ``model_construct()``,
+    ``model_copy(update=...)``, a change inside a container field or a nested model without the setting.
+
+    A NaN or infinity becomes a tool error here only if pydantic leaves it a float: under a serializer without a
+    return type pydantic writes it as ``None`` (#158).
     """
     try:
         validated = adapter.validate_python(result)
@@ -757,7 +762,7 @@ def _build_structured_content(adapter: TypeAdapter[Any], result: Any, *, object_
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             structured = adapter.dump_python(validated, mode="json", by_alias=True)
-        # JSON has no NaN or Infinity: pydantic would send null against the schema, json.dumps invalid JSON (#158)
+        # JSON has no NaN or Infinity: the transport would send null against the schema, json.dumps invalid JSON (#158)
         text = _json_module.dumps(structured, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     except Exception as e:
         raise ToolError(f"Tool output does not match its output schema: {e}") from e

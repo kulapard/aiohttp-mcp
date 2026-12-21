@@ -14,7 +14,7 @@ from typing import Annotated, Any, Literal, TypedDict, cast
 
 import pytest
 import typing_extensions
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, TypeAdapter, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, TypeAdapter, field_serializer, model_validator
 
 from aiohttp_mcp import AiohttpMCP, CallToolResult
 from aiohttp_mcp.protocol.models import Content, TextContent
@@ -1035,8 +1035,9 @@ def test_structured_content_must_be_an_object() -> None:
         _build_structured_content(TypeAdapter(list[int]), [1], object_only=True)
 
 
-# -- Tests: a structured result must conform to its outputSchema (issues #158, #160) --
-# 2026-07-28, Tools, Output Schema: "Servers **MUST** provide structured results that conform to this schema."
+# -- Tests: NaN and Infinity in a structured result (issue #158) --
+# 2026-07-28, Tools, Output Schema: "Servers **MUST** provide structured results that conform to this schema." JSON
+# has no NaN or Infinity, and a tool error for them is the project's choice (#92)
 
 
 class Reading(BaseModel):
@@ -1070,8 +1071,63 @@ async def test_non_finite_float_in_a_model_is_a_tool_error(version: str, value: 
         await mcp.call_tool("reading", {}, version=version)
 
 
-# #160: structuredContent is checked when the value is converted, and pydantic does not validate a model instance
-# again; ConfigDict(validate_assignment=True) is the documented way to refuse a change that breaks a constraint
+class Rounded(BaseModel):
+    x: float
+
+    @field_serializer("x")
+    def two_places(self, x: float):  # type: ignore[no-untyped-def]
+        return round(x, 2)
+
+
+class TypedRounded(BaseModel):
+    x: float
+
+    @field_serializer("x")
+    def two_places(self, x: float) -> float:
+        return round(x, 2)
+
+
+@pytest.mark.parametrize("version", STRUCTURED_VERSIONS)
+async def test_non_finite_float_under_a_serializer_without_return_type_goes_out_as_null(version: str) -> None:
+    """The documented limit: pydantic writes the serializer's NaN as null before the server sees it."""
+    mcp = AiohttpMCP()
+
+    @mcp.tool()
+    def rounded() -> Rounded:
+        return Rounded(x=math.nan)
+
+    result = await mcp.call_tool("rounded", {}, version=version)
+
+    assert result == {"content": [TextContent(text='{"x":null}')], "structuredContent": {"x": None}}
+
+
+@pytest.mark.parametrize("version", STRUCTURED_VERSIONS)
+async def test_non_finite_float_under_a_serializer_with_return_type_is_a_tool_error(version: str) -> None:
+    mcp = AiohttpMCP()
+
+    @mcp.tool()
+    def rounded() -> TypedRounded:
+        return TypedRounded(x=math.nan)
+
+    with pytest.raises(ToolError, match="does not match its output schema"):
+        await mcp.call_tool("rounded", {}, version=version)
+
+
+async def test_integer_too_long_for_json_text_is_a_tool_error() -> None:
+    """Python refuses to write an integer of more than 4300 digits, which the JSON text block needs."""
+    mcp = AiohttpMCP()
+
+    @mcp.tool()
+    def huge() -> int:
+        return 10**5000
+
+    with pytest.raises(ToolError, match="does not match its output schema"):
+        await mcp.call_tool("huge", {}, version="2026-07-28")
+
+
+# -- Tests: a model changed after construction (issue #160) --
+# structuredContent is checked when the value is converted, and pydantic does not validate a model instance again;
+# ConfigDict(validate_assignment=True) is the documented way to refuse a change that breaks a constraint
 
 
 class Count(BaseModel):
@@ -1083,31 +1139,57 @@ class CheckedCount(BaseModel):
     n: int = Field(gt=0)
 
 
-@pytest.mark.parametrize("version", STRUCTURED_VERSIONS)
-async def test_model_that_validates_assignment_refuses_a_change_that_breaks_a_constraint(version: str) -> None:
-    mcp = AiohttpMCP()
+def checked_count() -> CheckedCount:
+    x = CheckedCount(n=1)
+    x.n = -1
+    return x
 
-    @mcp.tool()
-    def count() -> CheckedCount:
-        x = CheckedCount(n=1)
-        x.n = -1
-        return x
+
+def checked_counts() -> list[CheckedCount]:
+    x = CheckedCount(n=1)
+    x.n = -1
+    return [CheckedCount(n=2), x]
+
+
+def changed_count() -> Count:
+    x = Count(n=1)
+    x.n = -1
+    return x
+
+
+def changed_counts() -> list[Count]:
+    x = Count(n=1)
+    x.n = -1
+    return [Count(n=2), x]
+
+
+# The tool with validate_assignment, the one without, the version, and what the one without sends; a list of models
+# has an outputSchema only at 2026-07-28
+CHANGED_COUNTS = [
+    *[pytest.param(checked_count, changed_count, v, {"n": -1}, id=f"model-{v}") for v in STRUCTURED_VERSIONS],
+    pytest.param(checked_counts, changed_counts, "2026-07-28", [{"n": 2}, {"n": -1}], id="list-2026-07-28"),
+]
+
+
+@pytest.mark.parametrize(("checked", "changed", "version", "sent"), CHANGED_COUNTS)
+async def test_model_that_validates_assignment_refuses_a_change_that_breaks_a_constraint(
+    checked: Callable[..., Any], changed: Callable[..., Any], version: str, sent: Any
+) -> None:
+    mcp = AiohttpMCP()
+    mcp.add_tool(checked, name="count")
 
     with pytest.raises(ToolError, match="greater than 0"):
         await mcp.call_tool("count", {}, version=version)
 
 
-@pytest.mark.parametrize("version", STRUCTURED_VERSIONS)
-async def test_model_changed_after_construction_to_break_a_constraint_goes_out_as_it_is(version: str) -> None:
+@pytest.mark.parametrize(("checked", "changed", "version", "sent"), CHANGED_COUNTS)
+async def test_model_changed_after_construction_to_break_a_constraint_goes_out_as_it_is(
+    checked: Callable[..., Any], changed: Callable[..., Any], version: str, sent: Any
+) -> None:
     """The documented limit: without validate_assignment the value is not checked again."""
     mcp = AiohttpMCP()
-
-    @mcp.tool()
-    def count() -> Count:
-        x = Count(n=1)
-        x.n = -1
-        return x
+    mcp.add_tool(changed, name="count")
 
     result = await mcp.call_tool("count", {}, version=version)
 
-    assert result == {"content": [TextContent(text='{"n":-1}')], "structuredContent": {"n": -1}}
+    assert result == {"content": [TextContent(text=json.dumps(sent, separators=(",", ":")))], "structuredContent": sent}
