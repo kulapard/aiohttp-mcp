@@ -1,9 +1,10 @@
 import asyncio
+import json
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
-from aiohttp import web
+from aiohttp import ClientResponse, web
 from pydantic import AnyUrl, BaseModel
 
 from aiohttp_mcp import AiohttpMCP
@@ -153,3 +154,11 @@ async def no_task_left(before: set[asyncio.Task[Any]]) -> bool:
             return True
         await asyncio.sleep(0.05)
     return False
+
+
+async def response_messages(response: ClientResponse) -> list[dict[str, Any]]:
+    """The JSON-RPC messages of a response: the events of an SSE stream, or its one JSON object."""
+    if response.content_type == "text/event-stream":
+        lines = (await response.text()).splitlines()
+        return [json.loads(line.removeprefix("data:")) for line in lines if line.startswith("data:")]
+    return [await response.json()]

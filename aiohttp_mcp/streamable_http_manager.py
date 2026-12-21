@@ -12,7 +12,7 @@ from .admission import Refused, admit
 from .protocol.models import INTERNAL_ERROR, JSONRPCRequest
 from .protocol.server import MCPServer
 from .protocol.typedefs import RequestId
-from .streamable_http import error_response, json_response, sse_stream
+from .streamable_http import error_response, json_response, respond, response_status
 
 logger = logging.getLogger(__name__)
 
@@ -60,14 +60,18 @@ class StreamableHTTPSessionManager:
             served_version = decision.served_version
             if self.json_response:
                 # A JSON response carries only the response: the request's notifications are dropped
-                return json_response(
-                    await self.server.handle_request(rpc_request, served_version, http_request=request)
-                )
-            return await sse_stream(
+                response = await self.server.handle_request(rpc_request, served_version, http_request=request)
+                return json_response(response, response_status(response, served_version))
+            return await respond(
                 request,
-                lambda send: self.server.handle_request(
-                    rpc_request, served_version, http_request=request, send_notification=send
+                lambda send, method_found: self.server.handle_request(
+                    rpc_request,
+                    served_version,
+                    http_request=request,
+                    send_notification=send,
+                    method_found=method_found,
                 ),
+                served_version,
             )
         except Exception as err:
             logger.exception("Error handling POST request")

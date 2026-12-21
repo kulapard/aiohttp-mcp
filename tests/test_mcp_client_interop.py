@@ -17,6 +17,7 @@ from mcp.types import (
     ContentBlock,
     DiscoverResult,
     LoggingMessageNotificationParams,
+    PromptReference,
     PromptsCapability,
     ResourcesCapability,
     ServerCapabilities,
@@ -353,6 +354,19 @@ async def test_unknown_resource_error_code(mode: str, code: int) -> None:
                 await asyncio.wait_for(client.read_resource("missing://x"), 5)
 
     assert (error.value.code, error.value.error.data) == (code, {"uri": "missing://x"})
+
+
+@pytest.mark.parametrize("json_response", [False, True])
+@pytest.mark.parametrize("mode", ["auto", "legacy"])
+async def test_official_client_gets_method_not_found_from_the_body(mode: str, json_response: bool) -> None:
+    """At 2026-07-28 the error comes with 404, at legacy versions with 200: the client reads it from the body either
+    way, not the bare "Not Found" it falls back to for a 404 without a JSON-RPC error."""
+    async with run_server(build_app_builder(json_response=json_response)) as url:
+        async with Client(url, mode=mode) as client:
+            with pytest.raises(MCPError) as error:
+                await asyncio.wait_for(client.complete(PromptReference(name="p"), {"name": "a", "value": ""}), 5)
+
+    assert (error.value.code, error.value.error.message) == (-32601, "Method not found: completion/complete")
 
 
 async def test_output_made_invalid_after_construction_is_a_tool_error() -> None:

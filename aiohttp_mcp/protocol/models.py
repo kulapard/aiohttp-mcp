@@ -4,8 +4,10 @@ Defines all JSON-RPC and MCP entity types needed for the protocol,
 replacing imports from the `mcp` package.
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from enum import StrEnum
+from http import HTTPStatus
 from typing import Annotated, Any, Literal, NotRequired, TypedDict
 
 from pydantic import AnyUrl, BaseModel, ConfigDict, Field, RootModel, field_validator
@@ -56,6 +58,10 @@ class VersionRules:
     # The error code of resources/read for a URI no resource matches
     unknown_resource_code: int
     structured_output: StructuredOutput
+    # ping exists. 2026-07-28 removes it, and logging/setLevel with it (Key Changes, Major changes, item 5)
+    ping: bool
+    # The HTTP status of a handler error whose code the revision ties to one; every other response gets 200
+    error_statuses: Mapping[int, HTTPStatus]
 
 
 _LEGACY = VersionRules(
@@ -64,6 +70,9 @@ _LEGACY = VersionRules(
     result_fields=False,
     unknown_resource_code=RESOURCE_NOT_FOUND,
     structured_output=StructuredOutput.OBJECT,
+    ping=True,
+    # A legacy revision ties no status to an error code
+    error_statuses={},
 )
 
 # Every version the server speaks, newest first, and how a request served at it is handled
@@ -75,6 +84,10 @@ VERSION_RULES: dict[str, VersionRules] = {
         # 2026-07-28 retired -32002 for -32602 (SEP-2164)
         unknown_resource_code=INVALID_PARAMS,
         structured_output=StructuredOutput.ANY,
+        ping=False,
+        # Streamable HTTP, Protocol Version Header: "If the server does not implement the requested RPC method, it
+        # **MUST** respond with `404 Not Found`". -32021 gets 400 (Basic, `_meta`) once something returns it (#190)
+        error_statuses={METHOD_NOT_FOUND: HTTPStatus.NOT_FOUND},
     ),
     "2025-11-25": _LEGACY,
     "2025-06-18": _LEGACY,

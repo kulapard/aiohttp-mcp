@@ -1,16 +1,20 @@
 """Streamable HTTP responses: one JSON-RPC response as JSON, or an SSE stream of a request's messages."""
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from http import HTTPStatus
 from typing import Any
 
 from aiohttp import web
-from aiohttp_sse import sse_response
+from aiohttp_sse import EventSourceResponse
+from pydantic_core import PydanticSerializationError
 
 from .admission import CONTENT_TYPE_JSON
 from .protocol.models import (
+    INTERNAL_ERROR,
     INVALID_REQUEST,
+    VERSION_RULES,
     ErrorData,
     JSONRPCError,
     JSONRPCNotification,
@@ -54,38 +58,104 @@ def json_response(message: JSONRPCResponse | JSONRPCError | None, status: HTTPSt
     )
 
 
-async def sse_stream(
-    request: web.Request, handle: Callable[[NotificationSink], Awaitable[JSONRPCResponse | JSONRPCError]]
-) -> web.StreamResponse:
-    """Open an SSE stream, then send the notifications ``handle`` produces and its response, each as an event.
+def response_status(message: JSONRPCResponse | JSONRPCError, served_version: str) -> HTTPStatus:
+    """The HTTP status of a request's response: 200, unless the served version ties one to its error code."""
+    if isinstance(message, JSONRPCError):
+        return VERSION_RULES[served_version].error_statuses.get(message.error.code, HTTPStatus.OK)
+    return HTTPStatus.OK
 
-    The response ends the stream: a message sent after it, such as one from a task the tool left running, is
+
+# Handles one request: sends its notifications to the sink, calls the second argument once the dispatcher has found
+# the method, and returns its response
+RequestHandler = Callable[[NotificationSink, Callable[[], None]], Awaitable[JSONRPCResponse | JSONRPCError]]
+
+
+async def respond(request: web.Request, handle: RequestHandler, served_version: str) -> web.StreamResponse:
+    """Answer with ``handle``'s response as JSON, or with an SSE stream once it sends a notification or runs long.
+
+    The response waits for the request's first message (ADR 0002). The result or an error goes out as JSON with
+    its status (``response_status``). A notification opens an SSE stream with 200, and so does a request that sends
+    nothing within aiohttp-sse's ping interval once the dispatcher has found its method: the stream then carries
+    the notifications and the response, each as a ``message`` event, and aiohttp-sse's pings keep it alive.
+
+    The response ends the request: a message sent after it, such as one from a task the tool left running, is
     dropped. A client that closes the stream gets nothing more for the request, but the request runs to
     completion: a write that fails drops that message and every later one. Neither case raises into the tool;
     a notification that cannot be serialized does, such as a log message with a lone surrogate, so the tool
-    fails with it instead of leaving the client without a response.
+    fails with it instead of leaving the client without a response. A response that cannot be serialized gets
+    ``-32603`` with the request id: as JSON with 500 (raised to the caller), or as the stream's last event.
     """
-    async with sse_response(request, headers=SSE_HEADERS, allow_all_methods=True) as sse:
-        open_ = True
+    held = _HeldResponse(request)
+    try:
+        return await held.finish(await handle(held.send, held.start_timer), served_version)
+    finally:
+        await held.close()
 
-        async def write(message: JSONRPCNotification | JSONRPCResponse | JSONRPCError) -> None:
-            nonlocal open_
-            data = message.model_dump_json(by_alias=True, exclude_none=True)
+
+class _HeldResponse:
+    """The response to one request, held until the request produces its first message."""
+
+    def __init__(self, request: web.Request) -> None:
+        self._request = request
+        self._sse = EventSourceResponse(headers=SSE_HEADERS, allow_all_methods=True)
+        # Prepares the SSE stream: started once, by the first notification or by the timer, awaited by every write
+        self._opening: asyncio.Task[Any] | None = None
+        self._timer: asyncio.TimerHandle | None = None
+        # False once the response is decided or the client is gone: nothing is sent after that
+        self._open = True
+
+    def start_timer(self) -> None:
+        """Open the stream if the request sends nothing within aiohttp-sse's ping interval from now."""
+        # Read at call time, so that tests can shorten it
+        interval = EventSourceResponse.DEFAULT_PING_INTERVAL
+        self._timer = asyncio.get_running_loop().call_later(interval, self._open_stream)
+
+    async def send(self, notification: JSONRPCNotification) -> None:
+        if self._open:
+            await self._write(notification.model_dump_json(by_alias=True, exclude_none=True))
+
+    async def finish(self, response: JSONRPCResponse | JSONRPCError, served_version: str) -> web.StreamResponse:
+        """Send the response: as JSON if nothing has opened the stream, else as the stream's last event."""
+        if self._timer is not None:
+            self._timer.cancel()
+        # Closed before the write, so that nothing a still running task sends can follow the response
+        was_open, self._open = self._open, False
+        if self._opening is None:
+            return json_response(response, response_status(response, served_version))
+        if was_open:
             try:
-                await sse.send(data=data, event="message")
-            except (ConnectionResetError, TimeoutError):
-                # ConnectionResetError: the client closed the stream. TimeoutError: aiohttp-sse found the client
-                # stalled past its send timeout and aborted the connection
-                logger.debug("Client is gone: dropping the messages of this request from now on")
-                open_ = False
+                data = response.model_dump_json(by_alias=True, exclude_none=True)
+            except PydanticSerializationError as err:
+                # The stream has started: the error goes out on it, since the client gets no second response
+                logger.exception("Cannot serialize the response")
+                error = ErrorData(code=INTERNAL_ERROR, message=f"Cannot serialize the response: {err}")
+                data = JSONRPCError(id=response.id, error=error).model_dump_json(by_alias=True, exclude_none=True)
+            await self._write(data)
+        return self._sse
 
-        async def send(notification: JSONRPCNotification) -> None:
-            if open_:
-                await write(notification)
+    async def close(self) -> None:
+        """Stop the timer, and the stream's pings if it opened."""
+        if self._timer is not None:
+            self._timer.cancel()
+        if self._opening is not None:
+            # Never cancelled inside prepare(), which ends at once: only a prepared stream has pings to stop
+            await asyncio.wait({self._opening})
+            if not self._opening.cancelled() and self._opening.exception() is None:
+                self._sse.stop_streaming()
+                await self._sse.wait()
 
-        response = await handle(send)
-        if open_:
-            # Closed before the write, so that nothing a still running task sends can follow the response
-            open_ = False
-            await write(response)
-    return sse
+    def _open_stream(self) -> None:
+        if self._opening is None:
+            self._opening = asyncio.ensure_future(self._sse.prepare(self._request))
+
+    async def _write(self, data: str) -> None:
+        self._open_stream()
+        assert self._opening is not None
+        try:
+            await self._opening
+            await self._sse.send(data=data, event="message")
+        except (ConnectionResetError, TimeoutError):
+            # ConnectionResetError: the client closed the stream. TimeoutError: aiohttp-sse found the client
+            # stalled past its send timeout and aborted the connection
+            logger.debug("Client is gone: dropping the messages of this request from now on")
+            self._open = False

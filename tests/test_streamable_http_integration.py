@@ -28,7 +28,7 @@ from aiohttp_mcp import AiohttpMCP, AppBuilder, Context, build_mcp_app
 from aiohttp_mcp.admission import CONTENT_TYPE_JSON, CONTENT_TYPE_SSE
 from aiohttp_mcp.protocol.models import MCP_PROTOCOL_VERSION_HEADER
 
-from .utils import register_mcp_resources, rpc_headers, rpc_params, run_on_default_runner
+from .utils import register_mcp_resources, response_messages, rpc_headers, rpc_params, run_on_default_runner
 
 TEST_PATH = "/streamable-mcp"
 DONE = {"content": [{"type": "text", "text": "done"}], "isError": False}
@@ -179,8 +179,7 @@ class TestOneHandlerPerRequest:
                 json=tools_call("echo_tool", request_id, arguments={"message": str(request_id)}),
                 headers=rpc_headers(None),
             )
-            text = await response.text()
-            [message] = sse_messages(text) if not json_response else [json.loads(text)]
+            [message] = await response_messages(response)
             assert message["id"] == request_id
             return str(message["result"]["content"][0]["text"])
 
@@ -258,13 +257,23 @@ def log_message(text: str) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "method": "notifications/message", "params": {"level": "info", "data": text}}
 
 
+@pytest.fixture
+def short_interval(monkeypatch: pytest.MonkeyPatch) -> float:
+    """Shorten how long a response waits for its first message before the SSE stream opens."""
+    interval = 0.05
+    monkeypatch.setattr(EventSourceResponse, "DEFAULT_PING_INTERVAL", interval)
+    return interval
+
+
 @pytest.mark.parametrize("protocol_version", ["2026-07-28", "2025-11-25"])
+@pytest.mark.usefixtures("short_interval")
 async def test_tool_runs_to_completion_after_client_closes_its_sse_stream(
     protocol_version: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A 2026-07-28 client closes the response stream to cancel a request, e.g. on its read timeout.
 
-    The request still runs to completion (cancelling it is #180), and the handler ends with it.
+    The request still runs to completion (cancelling it is #180), and the handler ends with it. The tool is silent
+    until then: the stream opens once the interval passes.
     """
     entered = asyncio.Event()
     release = asyncio.Event()
@@ -311,6 +320,56 @@ async def test_tool_runs_to_completion_after_client_closes_its_sse_stream(
 
         async with asyncio.timeout(5.0):
             await wait_for_disconnect(requests[0])
+            release.set()
+            await handled.wait()
+
+    assert finished.is_set()
+    assert [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING] == []
+
+
+async def test_tool_runs_to_completion_when_the_client_leaves_before_the_stream_opens(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The client gives up while the response waits: the stream then fails to open, and the request still ends."""
+    interval = 0.2
+    monkeypatch.setattr(EventSourceResponse, "DEFAULT_PING_INTERVAL", interval)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    handled = asyncio.Event()
+    finished = asyncio.Event()
+    requests: list[web.Request] = []
+    mcp = AiohttpMCP()
+
+    @web.middleware
+    async def mark_handled(
+        request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
+    ) -> web.StreamResponse:
+        try:
+            return await handler(request)
+        finally:
+            handled.set()
+
+    @mcp.tool()
+    async def slow() -> str:
+        """Finish once released"""
+        ctx = mcp.get_context()
+        assert ctx.request is not None
+        requests.append(ctx.request)
+        entered.set()
+        await release.wait()
+        finished.set()
+        return "done"
+
+    app = build_mcp_app(mcp, path=TEST_PATH)
+    app.middlewares.append(mark_handled)
+    async with run_on_default_runner(app, TEST_PATH) as url, ClientSession() as session:
+        posting = asyncio.create_task(session.post(url, json=tools_call("slow"), headers=rpc_headers(None)))
+        async with asyncio.timeout(5.0):
+            await entered.wait()
+            posting.cancel()
+            await wait_for_disconnect(requests[0])
+            # The interval passes after the disconnect: the stream fails to open
+            await asyncio.sleep(interval * 2)
             release.set()
             await handled.wait()
 
@@ -367,17 +426,17 @@ async def test_nothing_follows_the_response_on_the_sse_stream() -> None:
     app = build_mcp_app(mcp, path=TEST_PATH)
     async with run_on_default_runner(app, TEST_PATH) as url, ClientSession() as session:
         response = await session.post(url, json=tools_call("spawn"), headers=rpc_headers(None))
-        body = await response.text()
+        messages = await response_messages(response)
         answered.set()
         async with asyncio.timeout(5.0):
             await asyncio.gather(*tasks)
 
-    assert sse_messages(body) == [{"jsonrpc": "2.0", "id": 1, "result": DONE}]
+    assert (response.content_type, messages) == (CONTENT_TYPE_JSON, [{"jsonrpc": "2.0", "id": 1, "result": DONE}])
     assert outcomes == ["dropped", "dropped"]
 
 
 async def test_notification_that_cannot_be_serialized_fails_the_tool() -> None:
-    """A lone surrogate has no UTF-8 encoding: the error reaches the tool, and the client gets its error result."""
+    """A lone surrogate has no UTF-8 encoding: the error reaches the tool, which fails without opening the stream."""
     mcp = AiohttpMCP()
 
     @mcp.tool()
@@ -389,7 +448,183 @@ async def test_notification_that_cannot_be_serialized_fails_the_tool() -> None:
     app = build_mcp_app(mcp, path=TEST_PATH)
     async with TestClient(TestServer(app)) as http:
         response = await http.post(TEST_PATH, json=tools_call("bad_note"), headers=rpc_headers(None))
-        body = await response.text()
+        message = await response.json()
 
-    [message] = sse_messages(body)
     assert (response.status, message["id"], message["result"]["isError"]) == (HTTPStatus.OK, 1, True)
+
+
+def method_not_found(method: str) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": 1, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+
+
+class TestResponseWaitsForHandler:
+    """A response waits for the request's first message, so its status can follow the result (ADR 0002)."""
+
+    @pytest.mark.parametrize("json_response", [False, True])
+    @pytest.mark.parametrize("method", ["no/such/method", "ping", "logging/setLevel"])
+    async def test_modern_unknown_method_gets_404(self, method: str, json_response: bool) -> None:
+        """2026-07-28, Streamable HTTP, Protocol Version Header: "If the server does not implement the requested RPC
+        method, it **MUST** respond with `404 Not Found` and a JSON-RPC error with code `-32601`". Key Changes, Major
+        changes, item 5: "Remove `ping`, `logging/setLevel`, and `notifications/roots/list_changed`"."""
+        app = build_mcp_app(AiohttpMCP(), path=TEST_PATH, json_response=json_response)
+        async with TestClient(TestServer(app)) as http:
+            response = await http.post(
+                TEST_PATH,
+                json={"jsonrpc": "2.0", "id": 1, "method": method, "params": rpc_params("2026-07-28", {})},
+                headers=rpc_headers("2026-07-28"),
+            )
+            body = await response.json()
+
+        assert (response.status, response.content_type, body) == (
+            HTTPStatus.NOT_FOUND,
+            CONTENT_TYPE_JSON,
+            method_not_found(method),
+        )
+
+    @pytest.mark.parametrize("json_response", [False, True])
+    @pytest.mark.parametrize("protocol_version", [None, "2025-06-18", "2025-11-25"])
+    async def test_legacy_unknown_method_gets_200(self, protocol_version: str | None, json_response: bool) -> None:
+        """Legacy revisions tie no HTTP status to a JSON-RPC error code."""
+        app = build_mcp_app(AiohttpMCP(), path=TEST_PATH, json_response=json_response)
+        async with TestClient(TestServer(app)) as http:
+            response = await http.post(
+                TEST_PATH,
+                json={"jsonrpc": "2.0", "id": 1, "method": "server/discover"},
+                headers=rpc_headers(protocol_version),
+            )
+            body = await response.json()
+
+        assert (response.status, response.content_type, body) == (
+            HTTPStatus.OK,
+            CONTENT_TYPE_JSON,
+            method_not_found("server/discover"),
+        )
+
+    @pytest.mark.parametrize("json_response", [False, True])
+    @pytest.mark.parametrize("protocol_version", [None, "2025-06-18", "2025-11-25"])
+    async def test_legacy_ping_gets_its_result(self, protocol_version: str | None, json_response: bool) -> None:
+        app = build_mcp_app(AiohttpMCP(), path=TEST_PATH, json_response=json_response)
+        async with TestClient(TestServer(app)) as http:
+            response = await http.post(
+                TEST_PATH, json={"jsonrpc": "2.0", "id": 1, "method": "ping"}, headers=rpc_headers(protocol_version)
+            )
+            body = await response.json()
+
+        assert (response.status, body) == (HTTPStatus.OK, {"jsonrpc": "2.0", "id": 1, "result": {}})
+
+    @pytest.mark.parametrize("protocol_version", [None, "2026-07-28"])
+    async def test_notification_opens_the_stream(self, protocol_version: str | None) -> None:
+        app = build_mcp_app(build_notifying_mcp(), path=TEST_PATH)
+        async with TestClient(TestServer(app)) as http:
+            response = await http.post(
+                TEST_PATH,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": rpc_params(protocol_version, {"name": "notifying", "arguments": {}}),
+                },
+                headers=rpc_headers(protocol_version),
+            )
+            messages = await response_messages(response)
+
+        assert (response.status, response.content_type, [message.get("method") for message in messages]) == (
+            HTTPStatus.OK,
+            CONTENT_TYPE_SSE,
+            ["notifications/message", "notifications/message", None],
+        )
+
+    async def test_silent_request_opens_the_stream_after_the_interval(self, short_interval: float) -> None:
+        """A tool that sends nothing within the interval gets an SSE stream, then its result on it."""
+        mcp = AiohttpMCP()
+
+        @mcp.tool()
+        async def slow() -> str:
+            """Finish after the interval, then notify"""
+            await asyncio.sleep(short_interval * 4)
+            await mcp.get_context().info("late")
+            return "done"
+
+        app = build_mcp_app(mcp, path=TEST_PATH)
+        async with TestClient(TestServer(app)) as http:
+            response = await http.post(TEST_PATH, json=tools_call("slow"), headers=rpc_headers(None))
+            headers_at = asyncio.get_running_loop().time()
+            messages = await response_messages(response)
+            body_at = asyncio.get_running_loop().time()
+
+        assert (response.status, response.content_type, messages) == (
+            HTTPStatus.OK,
+            CONTENT_TYPE_SSE,
+            [log_message("late"), {"jsonrpc": "2.0", "id": 1, "result": DONE}],
+        )
+        # The headers went out before the tool finished
+        assert body_at - headers_at >= short_interval
+
+    @pytest.mark.parametrize("json_response", [False, True])
+    async def test_dispatch_delayed_past_the_interval_still_gets_404(
+        self, short_interval: float, json_response: bool
+    ) -> None:
+        """A busy event loop can delay dispatch: the interval starts only once the dispatcher has found the method."""
+        mcp = AiohttpMCP()
+        handle_request = mcp.server.handle_request
+
+        async def delayed(*args: Any, **kwargs: Any) -> Any:
+            await asyncio.sleep(short_interval * 4)
+            return await handle_request(*args, **kwargs)
+
+        app = build_mcp_app(mcp, path=TEST_PATH, json_response=json_response)
+        with patch.object(mcp.server, "handle_request", delayed):
+            async with TestClient(TestServer(app)) as http:
+                response = await http.post(
+                    TEST_PATH,
+                    json={"jsonrpc": "2.0", "id": 1, "method": "ping", "params": rpc_params("2026-07-28", {})},
+                    headers=rpc_headers("2026-07-28"),
+                )
+                body = await response.json()
+
+        assert (response.status, body) == (HTTPStatus.NOT_FOUND, method_not_found("ping"))
+
+
+class TestResponseThatCannotBeSerialized:
+    """A lone surrogate has no UTF-8 encoding, so a result that carries one cannot be sent as it is."""
+
+    async def test_before_the_response_starts_gets_500(self) -> None:
+        mcp = AiohttpMCP()
+
+        @mcp.tool()
+        async def bad_result() -> str:
+            """Return a string JSON cannot encode"""
+            return "\ud800"
+
+        app = build_mcp_app(mcp, path=TEST_PATH)
+        async with TestClient(TestServer(app)) as http:
+            response = await http.post(TEST_PATH, json=tools_call("bad_result"), headers=rpc_headers(None))
+            body = await response.json()
+
+        assert (response.status, response.content_type, body["id"], body["error"]["code"]) == (
+            HTTPStatus.INTERNAL_SERVER_ERROR,
+            CONTENT_TYPE_JSON,
+            1,
+            -32603,
+        )
+
+    async def test_after_the_stream_opened_ends_it_with_an_error(self) -> None:
+        mcp = AiohttpMCP()
+
+        @mcp.tool()
+        async def bad_result(ctx: Context) -> str:
+            """Notify, then return a string JSON cannot encode"""
+            await ctx.info("one")
+            return "\ud800"
+
+        app = build_mcp_app(mcp, path=TEST_PATH)
+        async with TestClient(TestServer(app)) as http:
+            response = await http.post(TEST_PATH, json=tools_call("bad_result"), headers=rpc_headers(None))
+            *notifications, last = await response_messages(response)
+
+        assert (response.status, response.content_type, notifications) == (
+            HTTPStatus.OK,
+            CONTENT_TYPE_SSE,
+            [log_message("one")],
+        )
+        assert (last["id"], last["error"]["code"]) == (1, -32603)
