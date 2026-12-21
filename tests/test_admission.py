@@ -21,7 +21,7 @@ from aiohttp.streams import StreamReader
 from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 
 from aiohttp_mcp import AiohttpMCP, build_mcp_app
-from aiohttp_mcp.admission import Admitted, Refused, admit
+from aiohttp_mcp.admission import Admitted, AdmittedBatch, Refused, admit
 from aiohttp_mcp.protocol.models import (
     HANDSHAKE_PROTOCOL_VERSIONS,
     HEADER_MISMATCH,
@@ -31,7 +31,9 @@ from aiohttp_mcp.protocol.models import (
     SUPPORTED_PROTOCOL_VERSIONS,
     UNSUPPORTED_PROTOCOL_VERSION,
     ErrorData,
+    JSONRPCError,
     JSONRPCMessage,
+    JSONRPCRequest,
 )
 from aiohttp_mcp.protocol.typedefs import RequestId
 
@@ -80,6 +82,18 @@ NAME_MISSING = "Header mismatch: Mcp-Name header is missing"
 NAME_REPEATED = "Header mismatch: Mcp-Name header is repeated"
 NAME_INVALID = "Header mismatch: Mcp-Name header contains invalid characters"
 NAME_NOT_BASE64 = "Header mismatch: Mcp-Name header is not Base64-encoded UTF-8"
+BATCH_NOT_SERVED = "Invalid Request: a batch is served only at 2025-03-26"
+BATCH_EMPTY = "Invalid Request: the batch is empty"
+BATCH_TOO_LARGE = "Invalid Request: a batch has more than 100 elements"
+BATCH_MIXED = "Invalid Request: a batch cannot mix responses with requests or notifications"
+NOT_A_MESSAGE = "Invalid Request: not a JSON-RPC request or notification"
+INITIALIZE_IN_BATCH = "Invalid Request: initialize must not be part of a batch"
+INITIALIZE: dict[str, Any] = {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "initialize",
+    "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "c", "version": "1"}},
+}
 
 
 def name_differs(param: str) -> str:
@@ -138,6 +152,19 @@ def log_level_meta(protocol_version: str, level: Any) -> dict[str, Any]:
 
 def admitted(served_version: str, body: dict[str, Any]) -> Admitted:
     return Admitted(served_version=served_version, message=JSONRPCMessage.model_validate(body))
+
+
+def admitted_batch(served_version: str, *elements: dict[str, Any] | JSONRPCError) -> AdmittedBatch:
+    """A batch whose requests are ``elements``, each a request to handle or the error that answers it."""
+    return AdmittedBatch(
+        served_version=served_version,
+        elements=[JSONRPCRequest.model_validate(e) if isinstance(e, dict) else e for e in elements],
+    )
+
+
+def element_error(code: int, message: str, request_id: RequestId | None = None) -> JSONRPCError:
+    error = ErrorData(code=code, message=message)
+    return JSONRPCError(error=error) if request_id is None else JSONRPCError(id=request_id, error=error)
 
 
 def refused(
@@ -660,9 +687,153 @@ class StartsWith:
             ),
             id="post-meta-checked-before-headers",
         ),
+        # 2025-03-26, Streamable HTTP, Sending Messages to the Server, item 3: the body may be "An array batching one
+        # or more requests and/or notifications" or "An array batching one or more responses". Later revisions
+        # require "a single JSON-RPC request, notification, or response"
+        *[
+            pytest.param(
+                Case(headers=rpc_headers(version), body=[TOOLS_LIST, INITIALIZED, {**TOOLS_LIST, "id": "b"}]),
+                admitted_batch("2025-03-26", TOOLS_LIST, {**TOOLS_LIST, "id": "b"}),
+                id=f"post-batch-served-at-2025-03-26-{version}",
+            )
+            for version in [None, "2025-03-26"]
+        ],
+        *[
+            pytest.param(
+                Case(headers=rpc_headers(version), body=[TOOLS_LIST]),
+                refused(HTTPStatus.BAD_REQUEST, INVALID_REQUEST, BATCH_NOT_SERVED),
+                id=f"post-batch-not-served-at-{version}",
+            )
+            for version in ["2025-06-18", "2025-11-25", MODERN]
+        ],
+        pytest.param(
+            Case(headers=rpc_headers("2099-01-01"), body=[TOOLS_LIST]),
+            unsupported_version(),
+            id="post-batch-unsupported-version-has-no-id",
+        ),
+        pytest.param(
+            Case(headers=[*rpc_headers("2025-03-26").items(), ("MCP-Protocol-Version", MODERN)], body=[TOOLS_LIST]),
+            refused(
+                HTTPStatus.BAD_REQUEST,
+                UNSUPPORTED_PROTOCOL_VERSION,
+                "Bad Request: MCP-Protocol-Version header is repeated",
+                data={"supported": SUPPORTED_PROTOCOL_VERSIONS, "requested": f"2025-03-26, {MODERN}"},
+            ),
+            id="post-batch-protocol-version-repeated-has-no-id",
+        ),
+        # JSON-RPC 2.0, Batch: an empty array gets "a single Response object" with an Invalid Request error
+        pytest.param(
+            Case(headers=rpc_headers(None), body=[]),
+            refused(HTTPStatus.BAD_REQUEST, INVALID_REQUEST, BATCH_EMPTY),
+            id="post-batch-empty",
+        ),
+        pytest.param(
+            Case(headers=rpc_headers(MODERN), body=[]),
+            refused(HTTPStatus.BAD_REQUEST, INVALID_REQUEST, BATCH_NOT_SERVED),
+            id="post-batch-version-checked-before-empty",
+        ),
+        *[
+            pytest.param(
+                Case(headers=rpc_headers(None), body=[other, CLIENT_RESPONSE]),
+                refused(HTTPStatus.BAD_REQUEST, INVALID_REQUEST, BATCH_MIXED),
+                id=f"post-batch-mixes-a-response-with-a-{name}",
+            )
+            for name, other in [("request", TOOLS_LIST), ("notification", INITIALIZED)]
+        ],
+        pytest.param(
+            Case(
+                headers=rpc_headers(None), body=[INITIALIZED, {"jsonrpc": "2.0", "method": "notifications/cancelled"}]
+            ),
+            admitted_batch("2025-03-26"),
+            id="post-batch-of-notifications-has-no-request",
+        ),
+        pytest.param(
+            Case(headers=rpc_headers(None), body=[CLIENT_RESPONSE, CLIENT_ERROR_WITHOUT_ID]),
+            admitted_batch("2025-03-26"),
+            id="post-batch-of-responses-has-no-request",
+        ),
+        pytest.param(
+            Case(headers=rpc_headers(None), body=[{**TOOLS_LIST, "id": True}, TOOLS_LIST, {**TOOLS_LIST, "id": None}]),
+            admitted_batch(
+                "2025-03-26",
+                element_error(INVALID_REQUEST, INVALID_REQUEST_ID_MESSAGE),
+                TOOLS_LIST,
+                element_error(INVALID_REQUEST, INVALID_REQUEST_ID_MESSAGE),
+            ),
+            id="post-batch-element-with-invalid-id-gets-its-own-error",
+        ),
+        pytest.param(
+            Case(headers=rpc_headers(None), body=[1, {"jsonrpc": "2.0", "id": 7}, TOOLS_LIST]),
+            admitted_batch(
+                "2025-03-26",
+                element_error(INVALID_REQUEST, NOT_A_MESSAGE),
+                element_error(INVALID_REQUEST, NOT_A_MESSAGE),
+                TOOLS_LIST,
+            ),
+            id="post-batch-element-not-a-message-gets-its-own-error",
+        ),
+        pytest.param(
+            Case(headers=rpc_headers(None), body=[1, CLIENT_RESPONSE]),
+            admitted_batch("2025-03-26", element_error(INVALID_REQUEST, NOT_A_MESSAGE)),
+            id="post-batch-invalid-element-is-answered-beside-a-response",
+        ),
+        # JSON-RPC 2.0, Request object: jsonrpc "MUST be exactly "2.0"", and params, if present, "MUST be" a structured
+        # value. 2025-03-26, Basic, Responses: "a response MUST NOT set both" result and error. Checked on the element
+        # as sent, before the message models fill in a default
+        *[
+            pytest.param(
+                Case(headers=rpc_headers(None), body=[element, {**TOOLS_LIST, "id": "b"}]),
+                admitted_batch("2025-03-26", element_error(INVALID_REQUEST, NOT_A_MESSAGE), {**TOOLS_LIST, "id": "b"}),
+                id=f"post-batch-element-{name}-gets-its-own-error",
+            )
+            for name, element in [
+                ("without-jsonrpc", {key: value for key, value in TOOLS_LIST.items() if key != "jsonrpc"}),
+                ("with-jsonrpc-1-0", {**TOOLS_LIST, "jsonrpc": "1.0"}),
+                ("with-jsonrpc-a-number", {**TOOLS_LIST, "jsonrpc": 2.0}),
+                ("with-params-null", {**TOOLS_LIST, "params": None}),
+                ("notification-without-jsonrpc", {"method": "notifications/initialized"}),
+                ("with-result-and-error", {**CLIENT_RESPONSE, "error": {"code": PARSE_ERROR, "message": "oops"}}),
+                ("response-without-jsonrpc", {"id": 3, "result": {}}),
+                # A request or a response, not both: it would count as a response and refuse the batch as mixed,
+                # or run as a request carrying a result
+                ("with-method-and-error", {**TOOLS_LIST, "error": {"code": PARSE_ERROR, "message": "oops"}}),
+                ("with-method-and-result", {**TOOLS_LIST, "result": {}}),
+            ]
+        ],
+        pytest.param(
+            Case(headers=rpc_headers(None), body=[{"id": 3, "result": {}}, CLIENT_RESPONSE]),
+            admitted_batch("2025-03-26", element_error(INVALID_REQUEST, NOT_A_MESSAGE)),
+            id="post-batch-response-without-jsonrpc-is-not-a-response",
+        ),
+        pytest.param(
+            Case(headers=rpc_headers(None), body=[{**TOOLS_LIST, "id": n} for n in range(100)]),
+            admitted_batch("2025-03-26", *[{**TOOLS_LIST, "id": n} for n in range(100)]),
+            id="post-batch-of-100-elements",
+        ),
+        pytest.param(
+            Case(headers=rpc_headers(None), body=[INITIALIZED] * 101),
+            refused(HTTPStatus.BAD_REQUEST, INVALID_REQUEST, BATCH_TOO_LARGE),
+            id="post-batch-over-100-elements",
+        ),
+        pytest.param(
+            Case(headers=rpc_headers(MODERN), body=[INITIALIZED] * 101),
+            refused(HTTPStatus.BAD_REQUEST, INVALID_REQUEST, BATCH_NOT_SERVED),
+            id="post-batch-served-checked-before-size",
+        ),
+        # 2025-03-26, Lifecycle, Initialization: "The initialize request MUST NOT be part of a JSON-RPC batch"
+        pytest.param(
+            Case(headers=rpc_headers(None), body=[INITIALIZE, TOOLS_LIST]),
+            admitted_batch("2025-03-26", element_error(INVALID_REQUEST, INITIALIZE_IN_BATCH, request_id=1), TOOLS_LIST),
+            id="post-batch-initialize-gets-its-own-error",
+        ),
+        pytest.param(
+            Case(headers=rpc_headers(None), body=[with_params(TOOLS_LIST, request_meta(MODERN)), INITIALIZED]),
+            admitted_batch("2025-03-26", element_error(HEADER_MISMATCH, HEADER_MISMATCH_MESSAGE, request_id=7)),
+            id="post-batch-element-refused-by-meta-gets-its-own-error",
+        ),
     ],
 )
-async def test_admit(case: Case, decision: Admitted | Refused) -> None:
+async def test_admit(case: Case, decision: Admitted | AdmittedBatch | Refused) -> None:
     assert await admit(build_request(case), case.supported_versions) == decision
 
 
@@ -727,4 +898,16 @@ async def test_header_bytes_that_are_not_ascii_are_refused() -> None:
     assert (status_line, json.loads(rest.partition(b"\r\n\r\n")[2])) == (
         b"HTTP/1.1 400 Bad Request",
         {"jsonrpc": "2.0", "id": 7, "error": {"code": HEADER_MISMATCH, "message": NAME_INVALID}},
+    )
+
+
+async def test_batch_over_the_cap_is_refused_before_any_element_is_read() -> None:
+    """The cap bounds the work one POST costs: a larger array is refused before a message model is built."""
+    body = [{**TOOLS_LIST, "id": n} for n in range(101)]
+    with mock.patch.object(JSONRPCMessage, "model_validate", wraps=JSONRPCMessage.model_validate) as model_validate:
+        decision = await admit(build_request(Case(headers=rpc_headers(None), body=body)), SUPPORTED_PROTOCOL_VERSIONS)
+
+    assert (decision, model_validate.call_count) == (
+        refused(HTTPStatus.BAD_REQUEST, INVALID_REQUEST, BATCH_TOO_LARGE),
+        0,
     )

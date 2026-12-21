@@ -33,6 +33,8 @@ app = app_builder.build()
 # For more control, build the app manually:
 # app = web.Application()
 # app.router.add_route("*", "/mcp", custom_handler)
-# app.on_shutdown.append(app_builder.end_subscriptions)  # end open subscriptions on shutdown
+# # End subscriptions and cancel the requests still running at shutdown, before the app's own clean-up
+# # (build() does this)
+# app_builder.end_requests_on_shutdown(app)
 
 web.run_app(app)

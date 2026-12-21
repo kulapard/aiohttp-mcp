@@ -1,9 +1,11 @@
 import asyncio
+import contextlib
+import json
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
-from aiohttp import web
+from aiohttp import ClientResponse, web
 from pydantic import AnyUrl, BaseModel
 
 from aiohttp_mcp import AiohttpMCP
@@ -118,13 +120,16 @@ def rpc_params(protocol_version: str | None, params: dict[str, Any]) -> dict[str
 
 
 @asynccontextmanager
-async def run_on_default_runner(app: web.Application, path: str) -> AsyncIterator[str]:
+async def run_on_default_runner(
+    app: web.Application, path: str, *, handler_cancellation: bool = False
+) -> AsyncIterator[str]:
     """Serve like production: aiohttp's default runner keeps a handler running after its client disconnects.
 
-    aiohttp's TestServer cancels the handler instead, which hides what a disconnect does to the transport.
+    aiohttp's TestServer cancels the handler instead, which hides what a disconnect does to the transport;
+    ``handler_cancellation=True`` serves the same way, for an application that turns it on.
     """
     # A failing test can leave a handler waiting on its tool: do not wait the default 60 s for it at cleanup
-    runner = web.AppRunner(app, shutdown_timeout=1.0)
+    runner = web.AppRunner(app, shutdown_timeout=1.0, handler_cancellation=handler_cancellation)
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", 0)
     await site.start()
@@ -168,3 +173,55 @@ async def no_task_left(before: set[asyncio.Task[Any]]) -> bool:
             return True
         await asyncio.sleep(0.05)
     return False
+
+
+async def response_messages(response: ClientResponse) -> list[dict[str, Any]]:
+    """The JSON-RPC messages of a response: the events of an SSE stream, or its one JSON object."""
+    if response.content_type == "text/event-stream":
+        lines = (await response.text()).splitlines()
+        return [json.loads(line.removeprefix("data:")) for line in lines if line.startswith("data:")]
+    return [await response.json()]
+
+
+@web.middleware
+async def taskgroup_with_handled_failure(
+    request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
+) -> web.StreamResponse:
+    """Look two things up in a TaskGroup, handle the one that fails, then call the handler.
+
+    On Python 3.11 the TaskGroup leaves the handler's task with a cancel count of 1 (``Task.cancelling()``): a
+    cancel that is not the handler's own.
+    """
+
+    async def miss() -> None:
+        await asyncio.sleep(0)
+        raise KeyError("cache miss")
+
+    async def hit() -> None:
+        await asyncio.sleep(0)
+
+    try:
+        async with asyncio.TaskGroup() as group:
+            group.create_task(miss())
+            group.create_task(hit())
+    except* KeyError:
+        pass
+    return await handler(request)
+
+
+@web.middleware
+async def swallowed_cancel(
+    request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
+) -> web.StreamResponse:
+    """Take a cancel of the handler's task without ``uncancel()``, then call the handler: its cancel count stays at
+    1 on every Python version, as a TaskGroup leaves it on 3.11."""
+    task = asyncio.current_task()
+    assert task is not None
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await asyncio.sleep(0)
+    return await handler(request)
+
+
+# Middlewares after which the handler's task has a cancel count that is not its own
+STALE_CANCEL_COUNT_MIDDLEWARES = [taskgroup_with_handled_failure, swallowed_cancel]

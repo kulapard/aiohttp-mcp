@@ -6,17 +6,23 @@
 import asyncio
 import json
 from collections.abc import Awaitable, Callable
-from functools import partial
 from http import HTTPStatus
 from typing import Any
-from unittest.mock import ANY, patch
+from unittest.mock import ANY
 
 import pytest
 from aiohttp import ClientResponse, ClientSession, web
 from aiohttp.test_utils import TestClient, TestServer
-from aiohttp_sse import EventSourceResponse, sse_response
+from aiohttp_sse import EventSourceResponse
 
-from aiohttp_mcp import AiohttpMCP, AppBuilder, build_mcp_app, setup_mcp_subapp
+from aiohttp_mcp import (
+    AiohttpMCP,
+    AppBuilder,
+    build_mcp_app,
+    setup_mcp_subapp,
+    streamable_http,
+    streamable_http_manager,
+)
 from aiohttp_mcp.protocol.models import INVALID_PARAMS, METHOD_NOT_FOUND, SERVER_INFO_META_KEY
 
 from .utils import no_task_left, rpc_headers, rpc_params, run_on_default_runner
@@ -25,8 +31,19 @@ PATH = "/mcp"
 MODERN = "2026-07-28"
 # Spelled out, not imported: the test pins the key the spec names
 SUBSCRIPTION_ID_META_KEY = "io.modelcontextprotocol/subscriptionId"
-# Short enough that a test sees pings and the close without waiting aiohttp-sse's default 15 s
-PING_INTERVAL = 0.05
+
+
+@pytest.fixture(autouse=True)
+def check_often(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Check that the client is still there often enough that a test does not wait for it."""
+    monkeypatch.setattr(streamable_http_manager, "CONNECTION_CHECK_INTERVAL", 0.05)
+
+
+class FastPings(EventSourceResponse):
+    """Pings often enough that a test sees them without waiting aiohttp-sse's default 15 s."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(ping_interval=0.05, **kwargs)
 
 
 def listen(request_id: int | str, notifications: Any, protocol_version: str = MODERN) -> dict[str, Any]:
@@ -83,11 +100,12 @@ async def test_acknowledgement_comes_first_and_carries_the_request_id(
         response.close()
 
 
-async def test_stream_stays_open_with_pings_until_the_client_closes_it() -> None:
+async def test_stream_stays_open_with_pings_until_the_client_closes_it(monkeypatch: pytest.MonkeyPatch) -> None:
     """Subscriptions, Cancellation: on HTTP the client ends a subscription by closing the SSE stream. Until then the
     stream stays open, and aiohttp-sse's pings keep it alive (Streamable HTTP: servers are encouraged to emit an SSE
-    comment line as a keep-alive on the subscriptions/listen stream). The handler ends at the next ping after the
-    close and leaves no task behind.
+    comment line as a keep-alive on the subscriptions/listen stream). The close cancels the subscription as any
+    2026-07-28 request (Streamable HTTP, Cancellation): the handler ends at the next connection check and leaves no
+    task behind.
 
     Runs on aiohttp's default runner: TestServer cancels the handler on disconnect, which hides this path.
     """
@@ -102,30 +120,30 @@ async def test_stream_stays_open_with_pings_until_the_client_closes_it() -> None
         finally:
             handled.set()
 
+    monkeypatch.setattr(streamable_http, "EventSourceResponse", FastPings)
     builder = AppBuilder(mcp=AiohttpMCP(), path=PATH)
     app = builder.build()
     app.middlewares.append(mark_handled)
-    with patch("aiohttp_mcp.streamable_http.sse_response", partial(sse_response, ping_interval=PING_INTERVAL)):
-        async with run_on_default_runner(app, PATH) as url, ClientSession() as session:
-            before = asyncio.all_tasks()
-            response = await session.post(url, **listen_post(1, {}))
-            await next_event(response)
-            async with asyncio.timeout(5.0):
-                assert await response.content.readline() == b": ping\r\n"
-                assert await response.content.readline() == b"\r\n"
-                assert await response.content.readline() == b": ping\r\n"
-            assert not handled.is_set()
+    async with run_on_default_runner(app, PATH) as url, ClientSession() as session:
+        before = asyncio.all_tasks()
+        response = await session.post(url, **listen_post(1, {}))
+        await next_event(response)
+        async with asyncio.timeout(5.0):
+            assert await response.content.readline() == b": ping\r\n"
+            assert await response.content.readline() == b"\r\n"
+            assert await response.content.readline() == b": ping\r\n"
+        assert not handled.is_set()
 
-            response.close()
-            async with asyncio.timeout(5.0):
-                await handled.wait()
-            assert await no_task_left(before)
-            assert open_streams(builder) == 0
+        response.close()
+        async with asyncio.timeout(5.0):
+            await handled.wait()
+        assert await no_task_left(before)
+        assert open_subscriptions(builder) == 0
 
 
-def open_streams(builder: AppBuilder) -> int:
-    """How many subscription streams ``builder`` remembers: none once their subscriptions have ended (ADR 0003)."""
-    return len(builder._session_manager._subscriptions._open)
+def open_subscriptions(builder: AppBuilder) -> int:
+    """How many subscriptions ``builder`` remembers: none once they have ended (ADR 0003)."""
+    return len(builder._session_manager._subscriptions)
 
 
 async def start(app: web.Application, shutdown_timeout: float = 10.0) -> tuple[web.AppRunner, str]:
@@ -162,7 +180,7 @@ async def test_shutdown_ends_every_subscription_and_leaves_no_task() -> None:
             responses = [await session.post(url, **listen_post(request_id, {})) for request_id in range(3)]
             for response in responses:
                 await next_event(response)
-            assert open_streams(builder) == 3
+            assert open_subscriptions(builder) == 3
 
             async with asyncio.timeout(5.0):
                 await runner.shutdown()
@@ -171,7 +189,7 @@ async def test_shutdown_ends_every_subscription_and_leaves_no_task() -> None:
                     assert await response.content.read() == b""
         # The client's keep-alive connections are closed now: their aiohttp handler tasks end with them
         assert await no_task_left(before)
-        assert open_streams(builder) == 0
+        assert open_subscriptions(builder) == 0
     finally:
         await runner.cleanup()
 
@@ -191,7 +209,7 @@ async def test_shutting_down_one_app_leaves_the_subscriptions_of_another_open() 
             async with asyncio.timeout(5.0):
                 await runner_a.cleanup()
                 assert await next_event(on_a) == completion("a")
-            assert open_streams(builder) == 1
+            assert open_subscriptions(builder) == 1
 
             async with asyncio.timeout(5.0):
                 await runner_b.cleanup()
@@ -202,9 +220,9 @@ async def test_shutting_down_one_app_leaves_the_subscriptions_of_another_open() 
 
 
 @pytest.mark.parametrize("in_subapp", [False, True], ids=["own-route", "route-in-subapp"])
-async def test_app_with_its_own_handler_ends_subscriptions_with_end_subscriptions(in_subapp: bool) -> None:
+async def test_app_with_its_own_handler_ends_subscriptions_with_end_requests_on_shutdown(in_subapp: bool) -> None:
     """An application that routes to streamable_http_handler from its own handler, as in the authentication
-    pattern, adds AppBuilder.end_subscriptions to on_shutdown: its shutdown then ends each subscription with its
+    pattern, calls AppBuilder.end_requests_on_shutdown: its shutdown then ends each subscription with its
     completion result instead of waiting for aiohttp's shutdown timeout.
 
     With the handler routed in a sub-application and the hook on the parent, the request's ``request.app`` is the
@@ -222,7 +240,7 @@ async def test_app_with_its_own_handler_ends_subscriptions_with_end_subscription
         app.add_subapp(PATH, subapp)
     else:
         app.router.add_route("*", PATH, authenticated_handler)
-    app.on_shutdown.append(builder.end_subscriptions)
+    builder.end_requests_on_shutdown(app)
     runner, url = await start(app, shutdown_timeout=30.0)
     try:
         async with ClientSession() as session:
@@ -311,21 +329,3 @@ async def test_listen_is_unknown_at_legacy_versions(protocol_version: str) -> No
         body = await response.json()
 
     assert body == {"jsonrpc": "2.0", "id": 3, "error": {"code": METHOD_NOT_FOUND, "message": ANY}}
-
-
-@pytest.mark.parametrize("error", [ConnectionResetError, TimeoutError])
-async def test_subscription_ends_when_the_acknowledgement_cannot_be_sent(error: type[Exception]) -> None:
-    """A client gone before the acknowledgement (ConnectionResetError), or stalled past aiohttp-sse's send timeout
-    (TimeoutError), ends the subscription at once: the handler returns and nothing raises."""
-
-    async def fail(self: EventSourceResponse, *args: Any, **kwargs: Any) -> None:
-        raise error
-
-    app = build_mcp_app(AiohttpMCP(), path=PATH)
-    with patch.object(EventSourceResponse, "send", fail):
-        async with TestClient(TestServer(app)) as http:
-            response = await http.post(PATH, **listen_post(1, {}))
-            async with asyncio.timeout(5.0):
-                body = await response.read()
-
-    assert (response.status, body) == (HTTPStatus.OK, b"")

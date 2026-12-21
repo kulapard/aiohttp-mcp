@@ -4,8 +4,10 @@ Defines all JSON-RPC and MCP entity types needed for the protocol,
 replacing imports from the `mcp` package.
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from enum import StrEnum
+from http import HTTPStatus
 from typing import Annotated, Any, Literal, NotRequired, TypedDict, get_args
 
 from pydantic import AnyUrl, BaseModel, ConfigDict, Field, RootModel, field_validator
@@ -25,6 +27,7 @@ RESOURCE_NOT_FOUND: int = -32002
 # 2026-07-28 error codes; UnsupportedProtocolVersion was renumbered from -32004
 # (see https://modelcontextprotocol.io/specification/2026-07-28/changelog)
 HEADER_MISMATCH: int = -32020
+MISSING_REQUIRED_CLIENT_CAPABILITY: int = -32021
 UNSUPPORTED_PROTOCOL_VERSION: int = -32022
 
 
@@ -64,6 +67,16 @@ class VersionRules:
     # A request asks for log messages with params["_meta"] LOG_LEVEL_META_KEY and gets none without it, and
     # logging/setLevel does not exist. At the other versions a request gets every log message
     request_log_level: bool
+    # ping exists. 2026-07-28 removes it (Key Changes, Major changes, item 5)
+    ping: bool
+    # A POST body may be a JSON array batching requests and notifications, or responses (2025-03-26, Streamable HTTP,
+    # Sending Messages to the Server, item 3); later revisions require a single message. A batch's requests are not
+    # checked for standard_headers and get 200 whatever error_statuses says: only a version without either may set it
+    batches: bool
+    # The HTTP status of a handler error whose code the revision ties to one; every other response gets 200
+    error_statuses: Mapping[int, HTTPStatus]
+    # A client that disconnects cancels its request; otherwise the request runs on and its messages are dropped
+    disconnect_cancels: bool
 
 
 _LEGACY = VersionRules(
@@ -75,6 +88,13 @@ _LEGACY = VersionRules(
     request_log_level=False,
     unknown_resource_code=RESOURCE_NOT_FOUND,
     structured_output=StructuredOutput.OBJECT,
+    ping=True,
+    batches=False,
+    # A legacy revision ties no status to an error code
+    error_statuses={},
+    # 2025-11-25, Streamable HTTP, Sending Messages to the Server, item 6: "Disconnection SHOULD NOT be interpreted
+    # as the client cancelling its request"
+    disconnect_cancels=False,
 )
 
 # Every version the server speaks, newest first, and how a request served at it is handled
@@ -89,10 +109,22 @@ VERSION_RULES: dict[str, VersionRules] = {
         # 2026-07-28 retired -32002 for -32602 (SEP-2164)
         unknown_resource_code=INVALID_PARAMS,
         structured_output=StructuredOutput.ANY,
+        ping=False,
+        batches=False,
+        # Streamable HTTP, Protocol Version Header: "If the server does not implement the requested RPC method, it
+        # **MUST** respond with `404 Not Found`". Basic, `_meta`: for a MissingRequiredClientCapabilityError "On
+        # HTTP, the response status **MUST** be `400 Bad Request`"; nothing returns it yet (#190)
+        error_statuses={
+            METHOD_NOT_FOUND: HTTPStatus.NOT_FOUND,
+            MISSING_REQUIRED_CLIENT_CAPABILITY: HTTPStatus.BAD_REQUEST,
+        },
+        # 2026-07-28, Streamable HTTP, Cancellation: "Closing the SSE response stream MUST be treated by the server
+        # as cancellation of that request"
+        disconnect_cancels=True,
     ),
     "2025-11-25": _LEGACY,
     "2025-06-18": _LEGACY,
-    "2025-03-26": replace(_LEGACY, structured_output=StructuredOutput.NONE),
+    "2025-03-26": replace(_LEGACY, structured_output=StructuredOutput.NONE, batches=True),
 }
 
 # Latest version the initialize handshake can negotiate
