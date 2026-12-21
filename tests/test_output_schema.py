@@ -14,6 +14,7 @@ import types
 from collections.abc import Callable, Iterable, Sequence
 from typing import Annotated, Any, Generic, Literal, TypedDict, TypeVar, cast
 
+import pydantic
 import pytest
 import typing_extensions
 from pydantic import (
@@ -1102,6 +1103,13 @@ UNRESOLVED_NAMES = [
         "Payload",
         id="defined-in-a-class-body",
     ),
+    # An annotation that is one string as a whole: a name quoted inside it is a forward reference like any other
+    pytest.param("def own() -> \"list['Missing']\":\n    return []\n", "Missing", id="quoted-inside-a-string"),
+    pytest.param(
+        "from __future__ import annotations\n\ndef own() -> list['Missing']:\n    return []\n",
+        "Missing",
+        id="quoted-under-future-annotations",
+    ),
     *(
         pytest.param(f"def own() -> tuple[Tagged['blue!'], {name!r}]:\n    return 3, 4\n", name, id=f"local-{name}")
         for name in BUILDER_LOCALS
@@ -1163,9 +1171,9 @@ async def test_forward_reference_to_a_class_defined_below_the_tool_resolves_only
     }
 
 
-def models_module(monkeypatch: pytest.MonkeyPatch, source: str) -> types.ModuleType:
-    """A module ``models_of_217`` that tool modules import, with ``source`` run in it."""
-    module = types.ModuleType("models_of_217")
+def models_module(monkeypatch: pytest.MonkeyPatch, source: str, name: str = "models_of_217") -> types.ModuleType:
+    """A module in ``sys.modules`` with ``source`` run in it: ``models_of_217``, which tool modules import."""
+    module = types.ModuleType(name)
     vars(module).update(tool_module(""))
     monkeypatch.setitem(sys.modules, module.__name__, module)
     exec(source, vars(module))
@@ -1419,19 +1427,55 @@ async def test_same_string_argument_of_a_generic_model_resolves_in_each_tool_mod
     assert list(schemas["second"]["$defs"]["Payload"]["properties"]) == ["second"]
 
 
-@pytest.mark.parametrize("kind", list(BOXES))
-async def test_string_argument_only_the_module_of_the_generic_can_resolve_resolves_there(
-    kind: str, monkeypatch: pytest.MonkeyPatch
+# pydantic 2.14 before Python 3.14 reads the string of a generic model in the module that subscripts it
+MODEL_STRING_READ_IN_THE_TOOL_MODULE = sys.version_info < (3, 14) and pydantic.version.version_short() >= "2.14"
+ONLY_THEIR_PAYLOAD = [
+    pytest.param("alias", True, id="alias"),
+    pytest.param("dataclass", True, id="dataclass"),
+    pytest.param("model", not MODEL_STRING_READ_IN_THE_TOOL_MODULE, id="model"),
+]
+
+
+@pytest.mark.parametrize(("kind", "resolves"), ONLY_THEIR_PAYLOAD)
+async def test_string_argument_only_the_module_of_the_generic_can_resolve_resolves_where_pydantic_reads_it(
+    kind: str, resolves: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # A limit: pydantic reads the string the tool's module cannot resolve in the module of the generic
+    # A limit: the string the tool's module cannot resolve is left to pydantic, which reads it in the module
+    # of the generic. The tool's module is a real one: pydantic looks up the module that subscripts a model
     models_module(monkeypatch, THEIR_PAYLOAD + BOXES[kind])
     source = "from models_of_217 import Box\n\ndef own() -> Box['Payload']:\n    return []\n"
+    tool = vars(models_module(monkeypatch, source, "tool_of_217"))["own"]
+    registry = Registry()
+
+    if not resolves:
+        with pytest.raises(InvalidSignature, match="return annotation of 'own': name 'Payload' is not defined"):
+            registry.register_tool(tool)
+        return
+    registry.register_tool(tool)
+    tools = await registry.list_tools("2026-07-28")
+    assert tools[0].outputSchema is not None
+    assert list(tools[0].outputSchema["$defs"]["Payload"]["properties"]) == ["theirs"]
+
+
+async def test_generic_model_is_named_after_the_class_its_string_argument_resolves_to() -> None:
+    # pydantic names a model after the string it was given: Page[list[str]], with the key Page_list_str__
+    source = (
+        "class Item(TypedDict):\n"
+        "    n: int\n"
+        "\n"
+        "class Page(BaseModel, Generic[T]):\n"
+        "    items: T\n"
+        "\n"
+        "def own() -> list[Page[list['Item']]]:\n"
+        "    return []\n"
+    )
     registry = Registry()
     registry.register_tool(tool_module(source)["own"])
 
     tools = await registry.list_tools("2026-07-28")
     assert tools[0].outputSchema is not None
-    assert list(tools[0].outputSchema["$defs"]["Payload"]["properties"]) == ["theirs"]
+    assert tools[0].outputSchema["items"] == {"$ref": "#/$defs/Page_list_Item__"}
+    assert tools[0].outputSchema["$defs"]["Page_list_Item__"]["title"] == "Page[list[Item]]"
 
 
 @pytest.mark.parametrize("kind", list(BOXES))
