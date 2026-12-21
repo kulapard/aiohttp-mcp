@@ -573,7 +573,7 @@ async def test_content_block_annotated_otherwise_goes_to_content_unchanged(annot
 
 
 @pytest.mark.skipif(sys.version_info < (3, 12), reason="type statement needs Python 3.12")
-async def test_alias_pydantic_cannot_resolve_registers_without_output_schema() -> None:
+async def test_cyclic_alias_registers_without_output_schema() -> None:
     namespace: dict[str, Any] = {}
     exec("type Alias = Alias", namespace)
 
@@ -939,18 +939,25 @@ OWN_ICON_SCHEMA = {
     "title": "Icon",
     "type": "object",
 }
-# Local variables of the functions that build the adapter, on master or here
+# Local variables of the functions between register_tool and pydantic: on master, here,
+# and in the attempt of #225 that was reverted (type_adapter)
 BUILDER_LOCALS = [
     "adapter",
     "annotation",
     "argument",
+    "caller",
+    "e",
     "fn",
-    "frame",
     "function",
+    "is_dc",
+    "is_model",
     "name",
     "namespace",
+    "owner",
+    "return_only",
     "return_type",
     "schema",
+    "serialization_adapter",
     "sig",
     "type_adapter",
 ]
@@ -990,7 +997,9 @@ async def test_module_name_spelled_like_a_local_of_the_adapter_builder_resolves_
     registry.register_tool(tool_module(source)["own"])
 
     tools = await registry.list_tools("2026-07-28")
+    result = await registry.call_tool_result("own", {}, "2026-07-28")
     assert tools[0].outputSchema == pair_schema(OWN_ICON_SCHEMA)
+    assert result["structuredContent"] == [3, {"value": 1}]
 
 
 @pytest.mark.parametrize("first", ["value", "text"])
@@ -1048,6 +1057,29 @@ UNRESOLVED_NAMES = [
         "adapter",
         id="in-a-field-of-a-deferred-model",
     ),
+    pytest.param(
+        "from typing import TYPE_CHECKING\n"
+        "\n"
+        "if TYPE_CHECKING:\n"
+        "    from decimal import Decimal\n"
+        "\n"
+        "def own() -> list['Decimal']:\n"
+        "    return []\n",
+        "Decimal",
+        id="imported-for-type-checking-only",
+    ),
+    pytest.param(
+        "class Own:\n"
+        "    class Payload(TypedDict):\n"
+        "        text: str\n"
+        "\n"
+        "    def __call__(self) -> list['Payload']:\n"
+        "        return []\n"
+        "\n"
+        "own = Own()\n",
+        "Payload",
+        id="defined-in-a-class-body",
+    ),
     *(
         pytest.param(f"def own() -> tuple[Tagged['blue!'], {name!r}]:\n    return 3, 4\n", name, id=f"local-{name}")
         for name in BUILDER_LOCALS
@@ -1089,6 +1121,73 @@ async def test_forward_reference_to_a_class_defined_inside_a_function_is_refused
 
     with pytest.raises(InvalidSignature, match="'Local' in the return annotation of 'tool'"):
         registry.register_tool(tool)
+
+
+async def test_forward_reference_to_a_class_defined_below_the_tool_resolves_only_once_it_is_defined() -> None:
+    # A decorator registers the tool before the module reaches the class
+    namespace = tool_module("def own() -> list['Later']:\n    return [{'text': 'hi'}]\n")
+    registry = Registry()
+
+    with pytest.raises(InvalidSignature, match="'Later' in the return annotation of 'own'"):
+        registry.register_tool(namespace["own"])
+    exec("class Later(TypedDict):\n    text: str\n", namespace)
+    registry.register_tool(namespace["own"])
+
+    tools = await registry.list_tools("2026-07-28")
+    assert tools[0].outputSchema == {
+        "$defs": {"Later": text_schema("Later")},
+        "items": {"$ref": "#/$defs/Later"},
+        "type": "array",
+    }
+
+
+def models_module(monkeypatch: pytest.MonkeyPatch, source: str) -> types.ModuleType:
+    """A module ``models_of_217`` that tool modules import, with ``source`` run in it."""
+    module = types.ModuleType("models_of_217")
+    vars(module)["TypedDict"] = typing_extensions.TypedDict
+    exec(source, vars(module))
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    return module
+
+
+HOLDER = "class Holder(TypedDict):\n    icon: 'Icon'\n"
+HOLDER_TOOL = (
+    "from models_of_217 import Holder\n"
+    "\n"
+    "def own() -> tuple[Tagged['blue!'], Holder, 'Icon']:\n"
+    "    return 3, {'icon': {'value': 1}}, {'text': 'hi'}\n"
+)
+
+
+async def test_forward_reference_in_a_field_resolves_in_the_module_of_its_class(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Each module has its own Icon: the field of Holder names the one next to Holder, the tool its own
+    models = models_module(monkeypatch, OWN_ICON + HOLDER)
+    namespace = tool_module("Icon = dict[str, str]\n\n" + HOLDER_TOOL)
+    registry = Registry()
+    registry.register_tool(namespace["own"])
+
+    tools = await registry.list_tools("2026-07-28")
+    result = await registry.call_tool_result("own", {}, "2026-07-28")
+    assert models.Holder.__module__ == "models_of_217"
+    assert tools[0].outputSchema is not None
+    assert tools[0].outputSchema["$defs"]["Holder"]["properties"] == {"icon": {"$ref": "#/$defs/Icon"}}
+    assert tools[0].outputSchema["$defs"]["Icon"] == OWN_ICON_SCHEMA
+    assert tools[0].outputSchema["prefixItems"][2] == {"additionalProperties": {"type": "string"}, "type": "object"}
+    assert result["structuredContent"] == [3, {"icon": {"value": 1}}, {"text": "hi"}]
+
+
+async def test_forward_reference_in_a_field_does_not_resolve_in_the_tool_module(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Icon is defined next to the tool, not next to Holder, whose field names it
+    models_module(monkeypatch, HOLDER)
+    namespace = tool_module(OWN_ICON + HOLDER_TOOL)
+    registry = Registry()
+
+    with pytest.raises(InvalidSignature, match="'Icon' in the return annotation of 'own'"):
+        registry.register_tool(namespace["own"])
 
 
 DEFERRED_BUILDS = {

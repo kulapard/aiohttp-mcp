@@ -631,10 +631,11 @@ def _type_adapter(annotation: Any, namespace: dict[str, Any]) -> TypeAdapter[Any
     Raises ``PydanticUndefinedAnnotation`` for a name pydantic reads and cannot resolve. A string it never
     reads, such as the parameter of a generic whose schema hook ignores it, raises nothing.
 
-    A new adapter is incomplete in two cases that ``pydantic_complete`` does not tell apart: a name it could
-    not resolve, and a type with ``ConfigDict(defer_build=True)``. ``rebuild`` builds the second and raises
-    for the first. An incomplete adapter never leaves this function: it would build itself on first use,
-    in the namespace of the frame that uses it, which is this module's.
+    A new adapter is incomplete in cases that ``pydantic_complete`` does not tell apart: a name it could
+    not resolve, a type with ``ConfigDict(defer_build=True)``, and a core schema that refers to a definition
+    nothing provides. ``rebuild`` raises for the first, builds the second and returns False for the third,
+    which is a ``TypeError`` here. So an incomplete adapter never leaves this function: it would build itself
+    on first use, in the namespace of the frame that uses it, which is this module's.
     """
     adapter: TypeAdapter[Any] = _call_in_namespace(namespace, TypeAdapter, annotation)
     if not adapter.pydantic_complete and not _call_in_namespace(namespace, TypeAdapter.rebuild, adapter):
@@ -649,10 +650,10 @@ def _call_in_namespace(namespace: dict[str, Any], function: Callable[[Any], Any]
     rebuilds it. Created here in the usual way, it would find the names this module imports (``Icon``,
     ``TextContent``) and the caller's local variables, whatever they are called.
     """
-    frame = types.FunctionType(_frame_without_locals.__code__, namespace)()
-    next(frame)
-    frame.send(function)
-    return frame.send(argument)
+    caller = types.FunctionType(_frame_without_locals.__code__, namespace)()
+    next(caller)
+    caller.send(function)
+    return caller.send(argument)
 
 
 def _frame_without_locals() -> Generator[Any, Any, None]:
