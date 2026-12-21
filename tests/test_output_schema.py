@@ -11,6 +11,7 @@ import sys
 from collections.abc import Callable, Iterable, Sequence
 from typing import Annotated, Any, Literal, TypedDict
 
+import pydantic
 import pytest
 import typing_extensions
 from pydantic import (
@@ -1047,30 +1048,6 @@ def called() -> Annotated[Callable[[], int], PlainSerializer(lambda f: f(), retu
     return lambda: 3
 
 
-# Types whose serialization schema differs from their validation schema: validating what they send would reject a
-# value that conforms, so they keep the check of the Python value
-@pytest.mark.parametrize(
-    ("fn", "versions", "structured", "text"),
-    [
-        pytest.param(closed, STRUCTURED_VERSIONS, {"a": 1, "b": 2}, '{"a":1,"b":2}', id="computed-field-extra-forbid"),
-        pytest.param(derived, STRUCTURED_VERSIONS, {"a": 1, "b": 2}, '{"a":1,"b":2}', id="computed-field"),
-        pytest.param(priced, STRUCTURED_VERSIONS, {"price": "1.50"}, '{"price":"1.50"}', id="decimal"),
-        pytest.param(renamed, STRUCTURED_VERSIONS, {"wireValue": 1}, '{"wireValue":1}', id="serialization-alias"),
-        pytest.param(stamped, STRUCTURED_VERSIONS, {"t": "01 Jan 2027"}, '{"t":"01 Jan 2027"}', id="field-serializer"),
-        pytest.param(called, ["2026-07-28"], 3, "3", id="no-validation-schema"),
-    ],
-)
-async def test_result_of_a_type_that_does_not_validate_what_it_sends_is_unchanged(
-    fn: Callable[..., Any], versions: list[str], structured: Any, text: str
-) -> None:
-    mcp = AiohttpMCP()
-    mcp.add_tool(fn, name="tool")
-
-    results = [await mcp.call_tool("tool", {}, version=v) for v in versions]
-
-    assert results == [{"content": [TextContent(text=text)], "structuredContent": structured}] * len(versions)
-
-
 class Untyped(BaseModel):
     t: datetime.datetime
 
@@ -1079,33 +1056,8 @@ class Untyped(BaseModel):
         return t.strftime("%d %b %Y")
 
 
-async def test_field_serializer_without_return_type_that_validation_cannot_read_is_a_tool_error() -> None:
-    """The residual risk of validating the JSON sent: without a return annotation the serializer leaves the schema of
-    the field as it was, so validation reads what it writes, and fails here."""
-    mcp = AiohttpMCP()
-
-    @mcp.tool()
-    def untyped() -> Untyped:
-        return Untyped(t=datetime.datetime(2027, 1, 1))
-
-    with pytest.raises(ToolError, match="does not match its output schema"):
-        await mcp.call_tool("untyped", {}, version="2025-11-25")
-
-
-async def test_model_with_a_computed_field_changed_to_break_a_constraint_is_sent_unchecked() -> None:
-    """The limit of validating the JSON sent: a type whose serialization schema differs from its validation schema
-    keeps only the check of the Python value, which does not look into a model instance again (#160)."""
-    mcp = AiohttpMCP()
-
-    @mcp.tool()
-    def derived() -> Derived:
-        x = Derived(a=1)
-        x.a = -1
-        return x
-
-    result = await mcp.call_tool("derived", {}, version="2025-11-25")
-
-    assert result == {"content": [TextContent(text='{"a":-1,"b":0}')], "structuredContent": {"a": -1, "b": 0}}
+def untyped() -> Untyped:
+    return Untyped(t=datetime.datetime(2027, 1, 1))
 
 
 class Packed(BaseModel):
@@ -1119,14 +1071,181 @@ class Packed(BaseModel):
         return s.decode()
 
 
-async def test_before_validator_that_cannot_read_what_the_type_serializes_is_a_tool_error() -> None:
-    """The other residual risk: validation runs the model's validators on the JSON sent, and this one only reads
-    bytes."""
+def packed() -> Packed:
+    return Packed(s=b"hi")  # type: ignore[arg-type]
+
+
+class Tags(BaseModel):
+    tags: set[int]
+
+
+def tags_out_of_order() -> Tags:
+    # A set that shrank keeps its large table: it iterates as [1, 8, 33], and a set built from that list as [8, 1, 33]
+    s = set(range(100))
+    for i in range(100):
+        if i not in (1, 8, 33):
+            s.discard(i)
+    x = Tags(tags=set())
+    x.tags = s
+    return x
+
+
+class WireOnly(BaseModel):
+    # Validates by name only: at pydantic 2.11 its validation schema still names the field "wire", as the dump does
+    model_config = ConfigDict(validate_by_alias=False, validate_by_name=True)
+    n: int = Field(alias="wire")
+
+
+def wire_only() -> WireOnly:
+    return WireOnly.model_validate({"n": 1})
+
+
+class Blob(BaseModel):
+    # Serializes bytes as base64, and validation reads a JSON string as UTF-8: b"xyz" goes out as "eHl6", which
+    # conforms to maxLength 4, and dumps back as "ZUhsNg=="
+    model_config = ConfigDict(ser_json_bytes="base64")
+    data: bytes = Field(max_length=4)
+
+
+def blob() -> Blob:
+    return Blob(data=b"xyz")
+
+
+# Types that keep the check of the Python value: their serialization schema differs from their validation schema, or
+# they run code of their own when validated or serialized, which could reject or change a value that conforms (a date
+# in a custom format conforms to "format": "date-time", since JSON Schema 2020-12 does not assert formats by default),
+# or they hold a set, whose elements a round trip could reorder
+@pytest.mark.parametrize(
+    ("fn", "versions", "structured", "text"),
+    [
+        pytest.param(closed, STRUCTURED_VERSIONS, {"a": 1, "b": 2}, '{"a":1,"b":2}', id="computed-field-extra-forbid"),
+        pytest.param(derived, STRUCTURED_VERSIONS, {"a": 1, "b": 2}, '{"a":1,"b":2}', id="computed-field"),
+        pytest.param(priced, STRUCTURED_VERSIONS, {"price": "1.50"}, '{"price":"1.50"}', id="decimal"),
+        pytest.param(renamed, STRUCTURED_VERSIONS, {"wireValue": 1}, '{"wireValue":1}', id="serialization-alias"),
+        pytest.param(stamped, STRUCTURED_VERSIONS, {"t": "01 Jan 2027"}, '{"t":"01 Jan 2027"}', id="field-serializer"),
+        pytest.param(called, ["2026-07-28"], 3, "3", id="no-validation-schema"),
+        pytest.param(
+            untyped, STRUCTURED_VERSIONS, {"t": "01 Jan 2027"}, '{"t":"01 Jan 2027"}', id="untyped-field-serializer"
+        ),
+        pytest.param(packed, STRUCTURED_VERSIONS, {"s": "hi"}, '{"s":"hi"}', id="before-validator"),
+        pytest.param(tags_out_of_order, STRUCTURED_VERSIONS, {"tags": [1, 8, 33]}, '{"tags":[1,8,33]}', id="set"),
+        pytest.param(wire_only, STRUCTURED_VERSIONS, {"wire": 1}, '{"wire":1}', id="validate-by-name-only"),
+        pytest.param(blob, STRUCTURED_VERSIONS, {"data": "eHl6"}, '{"data":"eHl6"}', id="bytes-read-back-differently"),
+    ],
+)
+async def test_result_of_a_type_that_keeps_the_python_value_check_is_unchanged(
+    fn: Callable[..., Any], versions: list[str], structured: Any, text: str
+) -> None:
+    mcp = AiohttpMCP()
+    mcp.add_tool(fn, name="tool")
+
+    results = [await mcp.call_tool("tool", {}, version=v) for v in versions]
+
+    assert results == [{"content": [TextContent(text=text)], "structuredContent": structured}] * len(versions)
+
+
+async def test_model_with_a_computed_field_changed_to_break_a_constraint_is_sent_unchecked() -> None:
+    """The limit of the check: a type that keeps only the check of the Python value, which does not look into a model
+    instance again, sends a model changed after construction as it is (#160)."""
     mcp = AiohttpMCP()
 
     @mcp.tool()
-    def packed() -> Packed:
-        return Packed(s=b"hi")  # type: ignore[arg-type]
+    def derived() -> Derived:
+        x = Derived(a=1)
+        x.a = -1
+        return x
 
-    with pytest.raises(ToolError, match="does not match its output schema"):
-        await mcp.call_tool("packed", {}, version="2025-11-25")
+    result = await mcp.call_tool("derived", {}, version="2025-11-25")
+
+    assert result == {"content": [TextContent(text='{"a":-1,"b":0}')], "structuredContent": {"a": -1, "b": 0}}
+
+
+class Letter(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    s: str = Field(max_length=1)
+
+
+def padded_letter() -> Letter:
+    # Validation strips the spaces and accepts "x": validating the JSON sent alone would pass " x "
+    x = Letter(s="x")
+    x.s = " x "
+    return x
+
+
+class Counts(BaseModel):
+    cs: Iterable[Count]
+
+
+def changed_counts_iterable() -> Counts:
+    # An Iterable validates its items lazily, when it is read
+    x = Count(n=1)
+    x.n = -1
+    return Counts(cs=[x])
+
+
+def changed_iterable() -> Iterable[Count]:
+    x = Count(n=1)
+    x.n = -1
+    return [x]
+
+
+class WireCount(BaseModel):
+    n: int = Field(gt=0, alias="wire")
+
+
+def changed_wire_count() -> WireCount:
+    x = WireCount(wire=1)
+    x.n = -1
+    return x
+
+
+@pytest.mark.parametrize(
+    ("fn", "versions"),
+    [
+        pytest.param(padded_letter, STRUCTURED_VERSIONS, id="normalized-by-validation"),
+        pytest.param(changed_counts_iterable, STRUCTURED_VERSIONS, id="iterable-field"),
+        pytest.param(changed_iterable, ["2026-07-28"], id="iterable"),
+        pytest.param(changed_wire_count, STRUCTURED_VERSIONS, id="alias"),
+    ],
+)
+async def test_value_that_validation_would_hide_is_a_tool_error(fn: Callable[..., Any], versions: list[str]) -> None:
+    mcp = AiohttpMCP()
+    mcp.add_tool(fn, name="tool")
+
+    for version in versions:
+        with pytest.raises(ToolError, match="does not match its output schema"):
+            await mcp.call_tool("tool", {}, version=version)
+
+
+async def test_valid_result_of_an_aliased_model_is_unchanged() -> None:
+    mcp = AiohttpMCP()
+
+    @mcp.tool()
+    def wire_count() -> WireCount:
+        return WireCount(wire=2)
+
+    results = [await mcp.call_tool("wire_count", {}, version=v) for v in STRUCTURED_VERSIONS]
+
+    assert results == [{"content": [TextContent(text='{"wire":2}')], "structuredContent": {"wire": 2}}] * 3
+
+
+@pytest.mark.skipif(
+    tuple(int(part) for part in pydantic.VERSION.split(".")[:2]) < (2, 12), reason="ser_json_temporal needs 2.12"
+)
+async def test_result_of_a_model_that_reads_its_dates_back_differently_is_unchanged() -> None:
+    """A date as milliseconds since the epoch, which validation would read back as seconds: its serialization schema
+    is a number, so the type keeps the check of the Python value."""
+
+    class Stamp(BaseModel):
+        model_config = ConfigDict(ser_json_temporal="milliseconds")
+        t: datetime.datetime
+
+    mcp = AiohttpMCP()
+
+    @mcp.tool()
+    def stamp() -> Stamp:
+        return Stamp(t=datetime.datetime(1970, 1, 2, tzinfo=datetime.UTC))
+
+    result = await mcp.call_tool("stamp", {}, version="2025-11-25")
+
+    assert result == {"content": [TextContent(text='{"t":86400000.0}')], "structuredContent": {"t": 86400000.0}}

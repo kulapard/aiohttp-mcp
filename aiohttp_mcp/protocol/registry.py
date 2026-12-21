@@ -14,7 +14,7 @@ import sys
 import types
 import typing
 import warnings
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Annotated, Any, Union, get_args, get_origin, get_type_hints
 
@@ -759,12 +759,16 @@ def _build_structured_content(
             structured = adapter.dump_python(validated, mode="json", by_alias=True)
         # JSON has no NaN or Infinity: pydantic would send null against the schema, json.dumps invalid JSON (#158)
         text = _json_module.dumps(structured, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-        # An existing model instance passes validate_python without its fields being checked again (#160)
+        # An existing model instance passes validate_python without its fields being checked again (#160).
+        # Validation may also change what it reads, such as stripping a string, or defer it, as an Iterable does:
+        # the JSON sent conforms if it validates and dumps back to itself, which also reads what was deferred
         if check_sent_json:
-            adapter.validate_json(text)
+            dumped_back = adapter.dump_python(adapter.validate_json(text, by_alias=True), mode="json", by_alias=True)
     except Exception as e:
         raise ToolError(f"Tool output does not match its output schema: {e}") from e
 
+    if check_sent_json and dumped_back != structured:
+        raise ToolError("Tool output does not match its output schema: validation changes it")
     if object_only and not isinstance(structured, dict):
         raise ToolError("Tool output does not match its output schema: not an object")
 
@@ -772,25 +776,59 @@ def _build_structured_content(
 
 
 def _validates_what_it_serializes(adapter: TypeAdapter[Any]) -> bool:
-    """Whether validating the JSON a return type sends checks it against the type's ``outputSchema``.
+    """Whether a return type's JSON can be checked against its ``outputSchema`` by validating it and dumping it back.
 
-    The ``outputSchema`` is the serialization schema, and validation reads the validation schema. Where the two are
-    equal, validating the JSON sent checks it against the schema: constrained fields, and models, dataclasses and
-    lists of them built from such fields. Where they differ, validation could reject a value that conforms, so the
-    type keeps only the check of the Python value, and a model changed after construction goes out unchecked (#160):
-    any ``computed_field``, a ``Decimal`` field, a ``serialization_alias`` or ``validation_alias``, a field with
-    ``exclude=True``, a serializer that declares its return type.
+    The ``outputSchema`` is the serialization schema, and validation reads the validation schema. The check needs
+    the two equal, and pydantic's own code on both sides: constrained fields, and models, dataclasses, lists and
+    dicts built from such fields. Every other type keeps only the check of the Python value, which does not look
+    into a model instance again, so such a model changed after construction goes out unchecked (#160):
 
-    The schemas say what a serializer declares, not what it returns. A ``field_serializer``, ``PlainSerializer`` or
-    ``model_serializer`` without a return type leaves them equal, and if validation cannot read what it writes, such
-    as a date in a custom format, a conforming value becomes a tool error; so does a ``mode="before"`` validator that
-    cannot read what the type serializes. Validators run a second time, on the JSON.
+    - schemas that differ, where validation could reject a value that conforms: any ``computed_field``, a
+      ``Decimal`` field, an alias for one direction only, a field with ``exclude=True``, a serializer that declares
+      a return type of another schema;
+    - a validator or serializer function (``field_validator``, ``model_validator``, ``field_serializer``,
+      ``model_serializer``, ``BeforeValidator``, ``PlainSerializer`` and the like): user code that could reject or
+      change a value that conforms, such as a date in a custom format, which conforms to ``"format": "date-time"``
+      since JSON Schema 2020-12 does not assert formats by default;
+    - a ``set`` or ``frozenset``, whose elements a round trip could reorder;
+    - a model whose config writes bytes in JSON that validation reads back as other bytes (``ser_json_bytes``
+      other than ``val_json_bytes``).
+
+    The check is pydantic's validation, so it finds what pydantic validates: a constraint in the JSON Schema that
+    pydantic does not enforce on the way in goes unchecked.
     """
     try:
-        return adapter.json_schema(mode="validation") == adapter.json_schema(mode="serialization")
+        if adapter.json_schema(mode="validation") != adapter.json_schema(mode="serialization"):
+            return False
+        return not any(
+            node.get("type") in _UNCHECKED_CORE_SCHEMAS or _reads_json_back_differently(node)
+            for node in _nested_mappings(adapter.core_schema)
+        )
     except Exception:
         # A type with a serialization schema but none for validation, such as a callable with a PlainSerializer
         return False
+
+
+# Core schemas that run user code ("function-plain" and "function-wrap" also name serializer functions) or reorder
+_UNCHECKED_CORE_SCHEMAS = frozenset(
+    {"function-before", "function-after", "function-wrap", "function-plain", "set", "frozenset"}
+)
+
+
+def _reads_json_back_differently(config: Mapping[str, Any]) -> bool:
+    """Whether a core schema config writes bytes in a JSON form that validation does not read back."""
+    return bool(config.get("ser_json_bytes", "utf8") != config.get("val_json_bytes", "utf8"))
+
+
+def _nested_mappings(schema: Any) -> Iterator[Mapping[str, Any]]:
+    """Every mapping nested in a pydantic core schema: its schemas, serialization schemas and configs."""
+    if isinstance(schema, list):
+        for item in schema:
+            yield from _nested_mappings(item)
+    elif isinstance(schema, Mapping):
+        yield schema
+        for value in schema.values():
+            yield from _nested_mappings(value)
 
 
 _CONTENT_TYPES = (TextContent, ImageContent, AudioContent, EmbeddedResource, ResourceLink)
