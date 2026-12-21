@@ -553,18 +553,13 @@ git clone https://github.com/kulapard/aiohttp-mcp.git
 cd aiohttp-mcp
 ```
 
-2. Create and activate a virtual environment:
-
-```bash
-uv venv
-source .venv/bin/activate  # On Windows: .venv\Scripts\activate
-```
-
-3. Install development dependencies:
+2. Install development dependencies:
 
 ```bash
 uv sync --all-extras
 ```
+
+`uv sync` creates the project's `.venv` itself. Run commands with `uv run`, as the commands below and the Makefile do, without activating it.
 
 ### Running Tests
 
