@@ -10,6 +10,7 @@ import functools
 import inspect
 import json as _json_module
 import logging
+import operator
 import re
 import sys
 import types
@@ -624,36 +625,83 @@ def _output_schema_at(td: ToolDef, version: str | None) -> dict[str, Any] | None
     return None
 
 
-def _resolved_return_annotation(annotation: Any, namespace: dict[str, Any], type_params: dict[str, Any]) -> Any:
+class _RefersToItself(Exception):
+    """A forward reference whose value holds that reference again."""
+
+
+def _resolved_return_annotation(
+    annotation: Any, namespace: dict[str, Any], type_params: dict[str, Any], resolving: frozenset[str] = frozenset()
+) -> Any:
     """``annotation``, the return annotation of the tool's signature, with forward references resolved, metadata kept.
 
     They resolve in ``namespace``, the globals of the function the signature comes from (``_signature_owner``),
     and in its ``type_params``. ``get_type_hints`` fails for the whole annotation on one string it cannot
     evaluate, whatever it raises, also on a string pydantic never reads (``Tagged["1/0"]``). The type
-    arguments are then resolved one by one, so that a string stays only where this namespace cannot
-    resolve it: pydantic would read ``Box["Payload"]`` in the module that defines ``Box``.
+    arguments are then resolved one by one (``_with_resolved_arguments``), so that pydantic gets as a string
+    only what this namespace does not resolve: it would read ``Box["Payload"]`` in the module that defines
+    ``Box``.
+
+    ``resolving`` holds the strings being resolved. One whose value holds it again
+    (``Tree = list[Box["Tree"]]``) stays a string, which pydantic follows as a recursive type.
 
     Up to Python 3.13 equal ``Annotated[...]`` expressions in different modules share one ``ForwardRef``,
     which keeps the value it was first evaluated to. A ``localns`` that is not the module's globals makes
     ``get_type_hints`` evaluate it again, in that module.
     """
+    name = annotation if isinstance(annotation, str) else getattr(annotation, "__forward_arg__", None)
+    if name is None:
+        return _evaluated(annotation, namespace, type_params, resolving)
+    if name in resolving:
+        raise _RefersToItself
+    try:
+        return _evaluated(annotation, namespace, type_params, resolving | {name})
+    except _RefersToItself:
+        return annotation
+
+
+def _evaluated(
+    annotation: Any, namespace: dict[str, Any], type_params: dict[str, Any], resolving: frozenset[str]
+) -> Any:
+    """``annotation`` as ``get_type_hints`` evaluates it, or else as written, with its type arguments resolved."""
     return_only = types.SimpleNamespace(__annotations__={"return": annotation})
+    read = False
     with contextlib.suppress(Exception):
         annotation = get_type_hints(return_only, namespace, type_params, include_extras=True)["return"]
+        read = True
+    return _with_resolved_arguments(annotation, namespace, type_params, resolving, read)
+
+
+def _with_resolved_arguments(
+    annotation: Any, namespace: dict[str, Any], type_params: dict[str, Any], resolving: frozenset[str], read: bool
+) -> Any:
+    """``annotation`` with its type arguments resolved one by one (see ``_resolved_return_annotation``).
+
+    ``read`` says that ``get_type_hints`` evaluated ``annotation``. Its arguments are then as resolved as
+    they get: a ``ForwardRef`` left in them is a name that refers to itself, and evaluating it again
+    would never end. Only the arguments of a generic pydantic model are still as written, since
+    ``get_type_hints`` does not look into that class.
+
+    An argument that is neither a string nor a subscription stays as it is: it may be data, such as the
+    ``None`` of a generic that takes values. The generic is subscripted again only if an argument changed,
+    from a frame without local variables (``_call_in_namespace``): a generic pydantic model rebuilds itself
+    with the local variables of the frame that subscripts it.
+    """
     subscription = _subscription(annotation)
     if subscription is None:
         return annotation
     generic, arguments, metadata = subscription
+    as_written = not read or get_origin(annotation) is None
     resolved = tuple(
-        _resolved_return_annotation(argument, namespace, type_params)
-        if isinstance(argument, str | ForwardRef) or _subscription(argument)
-        else argument
+        _resolved_return_annotation(argument, namespace, type_params, resolving)
+        if as_written and (isinstance(argument, str | ForwardRef) or _subscription(argument))
+        else _with_resolved_arguments(argument, namespace, type_params, resolving, read=True)
         for argument in arguments
     )
     if any(new is not old for new, old in zip(resolved, arguments, strict=True)):
         key = (*resolved, *metadata)
-        with contextlib.suppress(Exception):  # a generic that does not take these arguments keeps its strings
-            annotation = generic[key if len(key) > 1 else key[0]]
+        with contextlib.suppress(Exception):  # a generic that does not take these arguments stays as written
+            subscript = functools.partial(operator.getitem, generic)
+            annotation = _call_in_namespace(namespace, subscript, key if len(key) > 1 else key[0])
     return annotation
 
 

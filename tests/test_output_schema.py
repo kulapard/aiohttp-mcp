@@ -1,5 +1,6 @@
 """Tests for structured return types (BaseModel, dataclass) and outputSchema generation."""
 
+import builtins
 import dataclasses
 import datetime
 import enum
@@ -28,6 +29,7 @@ from pydantic import (
 from pydantic_core import CoreSchema, core_schema
 
 from aiohttp_mcp import AiohttpMCP, CallToolResult
+from aiohttp_mcp.protocol import registry as registry_module
 from aiohttp_mcp.protocol.func_metadata import InvalidSignature
 from aiohttp_mcp.protocol.models import Content, TextContent
 from aiohttp_mcp.protocol.registry import Registry, ToolError, _build_output_adapter, _build_structured_content
@@ -965,30 +967,22 @@ OWN_ICON_SCHEMA = {
     "title": "Icon",
     "type": "object",
 }
-# Local variables of the functions between register_tool and pydantic: on master, here,
-# and in the attempt of #225 that was reverted (type_adapter)
-BUILDER_LOCALS = [
-    "adapter",
-    "annotation",
-    "argument",
-    "arguments",
-    "built",
-    "caller",
-    "e",
-    "fn",
-    "function",
-    "is_dc",
-    "is_model",
-    "name",
-    "namespace",
-    "owner",
-    "return_only",
-    "return_type",
-    "schema",
-    "serialization_adapter",
-    "sig",
-    "type_adapter",
-]
+
+
+def local_names(code: types.CodeType) -> set[str]:
+    """The local variables, cells included, of every function compiled into ``code``."""
+    nested = [const for const in code.co_consts if isinstance(const, types.CodeType)]
+    return {*code.co_varnames, *code.co_cellvars, *code.co_freevars}.union(*map(local_names, nested))
+
+
+# Every local variable of registry.py, so that a new one is a row, and two that earlier attempts had (#225).
+# Not the names the tool modules of these tests or the builtins define, which resolve.
+BUILDER_LOCALS = sorted(
+    name
+    for name in local_names(compile(inspect.getsource(registry_module), "registry.py", "exec"))
+    | {"frame", "type_adapter"}
+    if name.isidentifier() and name not in tool_module("") and not hasattr(builtins, name)
+)
 
 
 def pair_schema(second: dict[str, Any]) -> dict[str, Any]:
@@ -1173,8 +1167,8 @@ def models_module(monkeypatch: pytest.MonkeyPatch, source: str) -> types.ModuleT
     """A module ``models_of_217`` that tool modules import, with ``source`` run in it."""
     module = types.ModuleType("models_of_217")
     vars(module).update(tool_module(""))
-    exec(source, vars(module))
     monkeypatch.setitem(sys.modules, module.__name__, module)
+    exec(source, vars(module))
     return module
 
 
@@ -1276,7 +1270,7 @@ TITLES = [
 
 
 @pytest.mark.parametrize(("titled", "title"), TITLES)
-async def test_argument_that_is_data_reaches_the_schema_hook_as_it_was_written(titled: str, title: str) -> None:
+async def test_argument_left_as_it_was_written_reaches_the_schema_hook_unchanged(titled: str, title: str) -> None:
     tool = f"def own() -> tuple[Tagged['blue!'], {titled}, Literal['Icon']]:\n    return 3, {title!r}, 'Icon'\n"
     registry = Registry()
     registry.register_tool(tool_module(OWN_ICON + tool)["own"])
@@ -1290,6 +1284,20 @@ async def test_argument_that_is_data_reaches_the_schema_hook_as_it_was_written(t
     ]
 
 
+@pytest.mark.parametrize(
+    "annotation", ["Titled['Icon']", "tuple[Tagged['blue!'], Titled['Icon']]"], ids=["alone", "tag"]
+)
+async def test_data_string_that_names_a_class_of_the_module_reaches_the_schema_hook_as_that_class(
+    annotation: str,
+) -> None:
+    # Next to a string get_type_hints cannot read, the hook got the string until #217: now the same either way
+    registry = Registry()
+    registry.register_tool(tool_module(OWN_ICON + f"def own() -> {annotation}:\n    return None\n")["own"])
+
+    tools = await registry.list_tools("2026-07-28")
+    assert '"const": "<class \'Icon\'>"' in json.dumps(tools[0].outputSchema)
+
+
 async def test_annotated_metadata_is_not_evaluated_as_a_forward_reference() -> None:
     tool = "def own() -> tuple[Tagged['blue!'], Annotated['Icon', 'seen.append(1)']]:\n    return 3, {'value': 1}\n"
     namespace = tool_module(OWN_ICON + "seen = []\n\n" + tool)
@@ -1299,6 +1307,100 @@ async def test_annotated_metadata_is_not_evaluated_as_a_forward_reference() -> N
     tools = await registry.list_tools("2026-07-28")
     assert tools[0].outputSchema == pair_schema(OWN_ICON_SCHEMA)
     assert namespace["seen"] == []
+
+
+@pytest.mark.parametrize("name", BUILDER_LOCALS)
+async def test_field_of_a_generic_model_does_not_resolve_in_a_local_of_registry(
+    name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # pydantic rebuilds a generic model with the local variables of the frame that subscripts it
+    models_module(monkeypatch, f"class Pair(BaseModel, Generic[T]):\n    first: T\n    second: {name!r}\n")
+    source = BOX_TOOL.replace("import Box", "import Pair").format(annotation="Pair['Payload']")
+    registry = Registry()
+
+    with pytest.raises(InvalidSignature, match=f"return annotation of 'own': name '{name}' is not defined"):
+        registry.register_tool(tool_module(source)["own"])
+
+
+RECORDED = (
+    "class Recorded(Titled):\n"
+    "    items = []\n"
+    "\n"
+    "    def __class_getitem__(cls, item):\n"
+    "        cls.items.append(item)\n"
+    "        return super().__class_getitem__(item)\n"
+    "\n"
+)
+
+
+def test_generic_is_subscripted_again_with_its_one_resolved_argument_as_the_item() -> None:
+    # Neither typing nor the walk can read the whole argument, so the walk alone resolves Icon inside it
+    tool = "def own() -> Recorded[tuple['Icon', Tagged['blue!']]]:\n    return None\n"
+    namespace = tool_module(OWN_ICON + RECORDED + tool)
+    Registry().register_tool(namespace["own"])
+
+    item = namespace["Recorded"].items[-1]
+    assert item == types.GenericAlias(tuple, (namespace["Icon"], types.GenericAlias(namespace["Tagged"], "blue!")))
+
+
+def test_generic_whose_arguments_stay_as_written_is_not_subscripted_again() -> None:
+    tool = "def own() -> tuple[Tagged['blue!'], Recorded[None], 'Icon']:\n    return None\n"
+    namespace = tool_module(OWN_ICON + RECORDED + tool)
+    Registry().register_tool(namespace["own"])
+
+    # typing subscripts it once more, with a tuple
+    assert namespace["Recorded"].items.count(None) == 1
+
+
+SELF_REFERENCES = {
+    "union": "Loop = dict[str, 'Loop'] | list['Loop'] | str | None\n",
+    "list": "Loop = list['Loop']\n",
+}
+
+
+@pytest.mark.parametrize("tagged", [False, True], ids=["alone", "next-to-a-tag"])
+@pytest.mark.parametrize("alias", list(SELF_REFERENCES.values()), ids=list(SELF_REFERENCES))
+async def test_name_whose_value_refers_to_it_again_registers_without_output_schema(
+    alias: str, tagged: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    # typing leaves the inner reference unevaluated, and evaluating what it leaves would never end
+    annotation = "tuple[Tagged['blue!'], Loop]" if tagged else "Loop"
+    namespace = tool_module(alias + f"\ndef own() -> {annotation}:\n    return None\n")
+    registry = Registry()
+    registry.register_tool(namespace["own"])
+
+    # Loop as typing evaluates it once
+    loop = typing_extensions.get_type_hints(
+        types.SimpleNamespace(__annotations__={"loop": namespace["Loop"]}), namespace
+    )
+    pair = types.GenericAlias(tuple, (types.GenericAlias(namespace["Tagged"], "blue!"), loop["loop"]))
+    logged = pair if tagged else loop["loop"]
+    tools = await registry.list_tools("2026-07-28")
+    assert tools[0].outputSchema is None
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == [
+        f"Could not generate outputSchema for 'own' with return annotation {logged!r}"
+    ]
+
+
+@pytest.mark.parametrize("annotation", ["Box['Tree']", "tuple[Tagged['blue!'], Box['Tree']]"], ids=["alone", "tag"])
+async def test_argument_of_a_generic_model_that_refers_to_itself_stays_the_recursive_type_it_was(
+    annotation: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The model and the name are of one module, where pydantic follows the string of Box['Tree']
+    source = BOXES["model"] + f"Tree = list[Box['Tree']]\n\ndef own() -> {annotation}:\n    return None\n"
+    registry = Registry()
+    registry.register_tool(vars(models_module(monkeypatch, source))["own"])
+
+    tools = await registry.list_tools("2026-07-28")
+    assert tools[0].outputSchema is not None
+    assert tools[0].outputSchema["$defs"] == {
+        "Box_Tree_": {
+            "properties": {"item": {"items": {"$ref": "#/$defs/Box_Tree_"}, "title": "Item", "type": "array"}},
+            "required": ["item"],
+            "title": "Box[Tree]",
+            "type": "object",
+        }
+    }
 
 
 async def test_same_string_argument_of_a_generic_model_resolves_in_each_tool_module(
@@ -1317,11 +1419,12 @@ async def test_same_string_argument_of_a_generic_model_resolves_in_each_tool_mod
     assert list(schemas["second"]["$defs"]["Payload"]["properties"]) == ["second"]
 
 
+@pytest.mark.parametrize("kind", list(BOXES))
 async def test_string_argument_only_the_module_of_the_generic_can_resolve_resolves_there(
-    monkeypatch: pytest.MonkeyPatch,
+    kind: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # A limit: pydantic reads the string the tool's module cannot resolve in the module of the alias
-    models_module(monkeypatch, THEIR_PAYLOAD + BOXES["alias"])
+    # A limit: pydantic reads the string the tool's module cannot resolve in the module of the generic
+    models_module(monkeypatch, THEIR_PAYLOAD + BOXES[kind])
     source = "from models_of_217 import Box\n\ndef own() -> Box['Payload']:\n    return []\n"
     registry = Registry()
     registry.register_tool(tool_module(source)["own"])
@@ -1329,6 +1432,22 @@ async def test_string_argument_only_the_module_of_the_generic_can_resolve_resolv
     tools = await registry.list_tools("2026-07-28")
     assert tools[0].outputSchema is not None
     assert list(tools[0].outputSchema["$defs"]["Payload"]["properties"]) == ["theirs"]
+
+
+@pytest.mark.parametrize("kind", list(BOXES))
+async def test_string_argument_another_module_wrote_resolves_in_the_tool_module_too(
+    kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A limit: a generic keeps the string, not the module that wrote it. For a generic model the string
+    # resolved in the module of the model until #217, as it still does when the tool's module has no Payload
+    models_module(monkeypatch, THEIR_PAYLOAD + BOXES[kind] + "PayloadBox = Box['Payload']\n")
+    source = BOX_TOOL.replace("import Box", "import PayloadBox").format(annotation="PayloadBox")
+    registry = Registry()
+    registry.register_tool(tool_module(source)["own"])
+
+    tools = await registry.list_tools("2026-07-28")
+    assert tools[0].outputSchema is not None
+    assert tools[0].outputSchema["$defs"]["Payload"] == OWN_PAYLOAD_SCHEMA
 
 
 @pytest.mark.parametrize("version", ["2025-11-25", "2026-07-28"])
@@ -1421,6 +1540,15 @@ async def test_annotation_pydantic_cannot_build_for_another_reason_registers_wit
     assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == [
         f"Could not generate outputSchema for 'own' with return annotation {tool.__annotations__['return']!r}"
     ]
+
+
+def test_adapter_still_incomplete_after_its_rebuild_is_not_asked_for_a_schema(caplog: pytest.LogCaptureFixture) -> None:
+    # Asked for one, it would rebuild itself with the globals and locals of registry.py
+    Registry().register_tool(tool_module("def own() -> list[Dangling]:\n    return [3]\n")["own"])
+
+    [record] = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert record.exc_info is not None
+    assert str(record.exc_info[1]).startswith("pydantic could not build a schema for list[")
 
 
 # -- Tests: structured results for any return type at 2026-07-28 (issue #101) --
