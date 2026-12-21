@@ -107,7 +107,8 @@ async def test_stream_stays_open_with_pings_until_the_client_closes_it(monkeypat
     2026-07-28 request (Streamable HTTP, Cancellation): the handler ends at the next connection check and leaves no
     task behind.
 
-    Runs on aiohttp's default runner: TestServer cancels the handler on disconnect, which hides this path.
+    Runs on aiohttp's default runner, where only the connection check notices the close: TestServer cancels the
+    handler on disconnect, which hides that path.
     """
     handled = asyncio.Event()
 

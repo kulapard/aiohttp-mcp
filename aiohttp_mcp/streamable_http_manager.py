@@ -61,7 +61,7 @@ class StreamableHTTPSessionManager:
         self.server = server
         self.json_response = json_response
         # The task of every request that runs, with the applications its request was routed through
-        # (request.match_info.apps): cancel_requests() ends them, and a legacy request that runs on after aiohttp
+        # (request.match_info.apps): cancel_requests(app) ends them, and a legacy request that runs on after aiohttp
         # cancelled its handler has no other reference (asyncio keeps only weak ones)
         self._running: dict[asyncio.Task[JSONRPCResponse | JSONRPCError], tuple[web.Application, ...]] = {}
         # The tasks of _running this manager has cancelled: a second cancel from it would interrupt the tool's own

@@ -359,7 +359,8 @@ async def test_shutdown_ends_a_subscription_then_cancels_a_request_left_running_
         request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
     ) -> web.StreamResponse:
         response = await handler(request)
-        events.append("handler returned")  # Only the subscription's: the tool's handler ends cancelled
+        # Only the subscription's: the tool's handler ends cancelled
+        events.append(f"subscription ended, tool cancelled: {tool.cancelled.is_set()}")
         return response
 
     async def resource(app: web.Application) -> AsyncIterator[None]:
@@ -389,7 +390,7 @@ async def test_shutdown_ends_a_subscription_then_cancels_a_request_left_running_
 
     assert completion["id"] == "sub"
     assert completion["result"]["resultType"] == "complete"
-    assert events == ["handler returned", "cleanup, tool cancelled: True"]
+    assert events == ["subscription ended, tool cancelled: False", "cleanup, tool cancelled: True"]
     assert await no_task_left(before)
     assert warnings_logged(caplog) == []
 
