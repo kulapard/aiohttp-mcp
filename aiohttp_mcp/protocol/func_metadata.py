@@ -4,12 +4,15 @@ Inspects function signatures and builds Pydantic models to generate
 JSON Schema for MCP tool inputSchema. Ported from FastMCP's func_metadata.
 """
 
+import functools
 import inspect
 import json
+import types
 from collections.abc import Callable, Iterator, Sequence
-from typing import Annotated, Any
+from typing import Annotated, Any, ForwardRef, Literal, get_args, get_origin, get_type_hints
 
 from pydantic import BaseModel, ConfigDict, Field, WithJsonSchema, create_model
+from pydantic.errors import PydanticUndefinedAnnotation
 from pydantic.fields import FieldInfo
 from pydantic.json_schema import GenerateJsonSchema, JsonSchemaMode
 
@@ -136,27 +139,131 @@ async def call_awaiting(fn: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
     return result
 
 
+# Rule 3 of #217: how to write what a string in a type position stood for
+_FIXES = (
+    "pass the class itself to a generic pydantic model, as in Box[Payload], and define a recursive alias as "
+    'type JSON = ... (Python 3.12+) or JSON = TypeAliasType("JSON", "dict[str, JSON] | list[JSON] | str")'
+)
+
+
+def resolved_signature(fn: Callable[..., Any], label: str) -> inspect.Signature:
+    """The signature of ``fn`` with every annotation resolved in its tool module, or ``InvalidSignature`` (#217).
+
+    ``inspect.signature`` evaluates an annotation that is one string as a whole in the function it reaches; a
+    callable it cannot read has no signature (#226). The strings left inside an annotation, such as the one of
+    ``list["Payload"]``, are then evaluated in the globals of the tool module, the module of the function the
+    signature comes from (``_signature_owner``), with the function's own type parameters (PEP 695). Whatever does
+    not resolve refuses ``fn``, and so does a string left in a type position (``_left_unresolved``). ``label`` names
+    what is registered in the error, as ``Tool 'name'``.
+    """
+    try:
+        signature = inspect.signature(fn, eval_str=True)
+    except (ValueError, TypeError) as e:
+        raise InvalidSignature(f"{label} has no signature: {e}") from e
+    except Exception as e:  # any exception an annotation raises
+        raise InvalidSignature(f"{label} has an annotation that does not resolve: {e}") from e
+    owner = _signature_owner(fn)
+    namespace = getattr(owner, "__globals__", {}), {p.__name__: p for p in getattr(owner, "__type_params__", ())}
+    parameters = [
+        p.replace(annotation=_resolved(p.annotation, f"{label} parameter {p.name} annotation", *namespace))
+        for p in signature.parameters.values()
+    ]
+    return_annotation = _resolved(signature.return_annotation, f"{label} return annotation", *namespace)
+    return signature.replace(parameters=parameters, return_annotation=return_annotation)
+
+
+def _resolved(annotation: Any, place: str, globalns: dict[str, Any], type_params: dict[str, Any]) -> Any:
+    """``annotation`` with the strings inside it evaluated in ``globalns`` and ``type_params``, metadata kept.
+
+    Up to Python 3.13 equal ``Annotated[...]`` expressions in different modules share one ``ForwardRef``, which keeps
+    the value it was first evaluated to unless the ``localns`` is not the ``globalns``: a new dict of the type
+    parameters, even an empty one, makes ``get_type_hints`` evaluate it again, in this module.
+    """
+    if annotation is inspect.Parameter.empty:
+        return annotation
+    holder = types.SimpleNamespace(__annotations__={"annotation": annotation})
+    try:
+        resolved = get_type_hints(holder, globalns, dict(type_params), include_extras=True)["annotation"]
+    except Exception as e:  # any exception a string inside the annotation raises
+        raise InvalidSignature(f"{place} {annotation!r} does not resolve in its tool module: {e}") from e
+    if (left := _left_unresolved(resolved)) is not None:
+        name = left.__forward_arg__ if isinstance(left, ForwardRef) else left
+        raise InvalidSignature(f"{place} keeps {name!r} as a string: {_FIXES}")
+    return resolved
+
+
+def _left_unresolved(annotation: Any) -> Any:
+    """The first ``str`` or ``ForwardRef`` in a type position of ``annotation``, or None (rule 3 of #217).
+
+    ``get_type_hints`` leaves one in a recursive alias such as ``JSON = dict[str, "JSON"] | str``, and in the
+    parameters of a generic pydantic model, which is a class it does not look into.
+    """
+    if isinstance(annotation, str | ForwardRef):
+        return annotation
+    return next((left for arg in _type_arguments(annotation) if (left := _left_unresolved(arg)) is not None), None)
+
+
+def _type_arguments(annotation: Any) -> tuple[Any, ...]:
+    """The arguments of ``annotation`` in type positions: not ``Literal`` values or ``Annotated`` metadata.
+
+    A generic pydantic model, such as ``Box["Payload"]``, keeps the parameters it was given as written.
+    """
+    model = getattr(annotation, "__pydantic_generic_metadata__", None) if isinstance(annotation, type) else None
+    if model and model["origin"] is not None:
+        return tuple(model["args"])
+    if get_origin(annotation) is Literal:
+        return ()
+    if get_origin(annotation) is Annotated:
+        return get_args(annotation)[:1]
+    return get_args(annotation)
+
+
+def _signature_owner(fn: Callable[..., Any]) -> Any:
+    """The callable whose signature ``inspect.signature(fn)`` gives, so its module is the tool module.
+
+    It follows what ``inspect.signature`` follows, in any order: ``__wrapped__``, the ``func`` of a
+    ``functools.partial``, and the ``__call__`` of a callable instance's class, a classmethod's function
+    included. Like ``inspect.signature`` it stops at an explicit ``__signature__``, and an object with a
+    ``__signature__`` of ``None`` ends only its ``__wrapped__`` chain. It also stops at an object it has
+    already passed, since ``__wrapped__`` may lead back to a partial it came from.
+    """
+    owner: Any = fn
+    seen: set[int] = set()  # ids of objects fn holds, so none is freed and reused during the walk
+    while id(owner) not in seen and not isinstance(getattr(owner, "__signature__", None), inspect.Signature):
+        seen.add(id(owner))
+        if hasattr(owner, "__wrapped__") and not hasattr(owner, "__signature__"):
+            owner = owner.__wrapped__
+        elif isinstance(owner, functools.partial):
+            owner = owner.func
+        elif inspect.isfunction(call := type(owner).__call__):
+            owner = call
+        elif inspect.ismethod(call):  # a classmethod __call__, bound to the class
+            owner = call.__func__
+        else:
+            break
+    return owner
+
+
 def func_metadata(
     func: Callable[..., Any],
+    signature: inspect.Signature,
+    label: str,
     skip_names: Sequence[str] = (),
 ) -> FuncMetadata:
     """Extract metadata from a function, including a pydantic model for its parameters.
 
     Args:
         func: The function to introspect.
+        signature: Its signature, resolved (``resolved_signature``).
+        label: What is registered, as ``Tool 'name'``, for a refusal of a type the parameters name (#217).
         skip_names: Parameter names to exclude (e.g., context parameters).
 
     Returns:
         FuncMetadata with arg_model for validation and schema generation.
     """
-    try:
-        sig = inspect.signature(func, eval_str=True)
-    except NameError as e:
-        raise InvalidSignature(f"Unable to evaluate type annotations for {get_fn_name(func)!r}") from e
-
     dynamic_pydantic_model_params: dict[str, Any] = {}
 
-    for param in sig.parameters.values():
+    for param in signature.parameters.values():
         if param.name.startswith("_"):
             raise InvalidSignature(f"Parameter {param.name} of {get_fn_name(func)} cannot start with '_'")
         if param.name in skip_names:
@@ -169,6 +276,13 @@ def func_metadata(
         __base__=ArgModelBase,
         **dynamic_pydantic_model_params,
     )
+    try:
+        # Builds what is deferred; a name a type's own annotations leave undefined refuses the function (#217)
+        arguments_model.model_rebuild()
+    except PydanticUndefinedAnnotation as e:
+        raise InvalidSignature(
+            f"{label} parameter annotations name a type whose annotation does not resolve: {e.message}"
+        ) from e
 
     _refuse_x_mcp_header(arguments_model, get_fn_name(func))
     return FuncMetadata(arg_model=arguments_model)

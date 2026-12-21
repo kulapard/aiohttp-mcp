@@ -409,6 +409,15 @@ def wrapper_without_wraps(*args: Any, **kwargs: Any) -> Any:
     return function(*args, **kwargs)
 
 
+class UnreadableSignature:
+    """A callable whose ``__signature__`` is not a signature, which ``inspect.signature`` cannot read."""
+
+    __signature__ = 0
+
+    def __call__(self, x: str) -> str:
+        return x
+
+
 # Refused for tools, resources and prompts alike: the reason the error gives, after the name
 REFUSED: dict[str, tuple[Callable[..., Any], str]] = {
     "positional-only parameter": (positional_only, "parameter x is positional-only"),
@@ -417,6 +426,7 @@ REFUSED: dict[str, tuple[Callable[..., Any], str]] = {
     # Python 3.15 names it number, earlier versions x
     "built-in with a positional-only parameter": (abs, r"parameter \w+ is positional-only"),
     "class without a signature": (int, "has no signature"),
+    "__signature__ that is not a signature": (UnreadableSignature(), "has no signature"),
 }
 
 # Refused for tools only: a tool's input schema cannot describe them. Prompts and resources take them (#173)

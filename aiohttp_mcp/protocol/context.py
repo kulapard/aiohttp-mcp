@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import contextvars
 import inspect
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, get_args, get_origin
 
@@ -190,14 +190,9 @@ def reset_current_context(token: contextvars.Token[Context | None]) -> None:
     _current_context.reset(token)
 
 
-def find_context_kwarg(fn: Callable[..., Any]) -> str | None:
-    """Find the parameter name typed as Context in a function signature."""
-    try:
-        sig = inspect.signature(fn, eval_str=True)
-    except (ValueError, TypeError):
-        return None
-
-    for param in sig.parameters.values():
+def find_context_kwarg(signature: inspect.Signature) -> str | None:
+    """The name of the parameter typed as Context in ``signature``, a function's resolved signature (#217)."""
+    for param in signature.parameters.values():
         if _names_context(param.annotation):
             return param.name
     return None

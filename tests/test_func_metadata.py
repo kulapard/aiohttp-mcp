@@ -7,7 +7,7 @@ import pytest
 from pydantic import BaseModel, ConfigDict, Field, WithJsonSchema
 
 from aiohttp_mcp import AiohttpMCP
-from aiohttp_mcp.protocol.func_metadata import InvalidSignature, func_metadata
+from aiohttp_mcp.protocol.func_metadata import FuncMetadata, InvalidSignature, func_metadata, resolved_signature
 
 from .utils import Node
 
@@ -25,11 +25,17 @@ class Deployment(BaseModel):
     placement: Placement
 
 
+def metadata(fn: Callable[..., Any], skip_names: tuple[str, ...] = ()) -> FuncMetadata:
+    """``func_metadata`` of ``fn`` as registration calls it, with the resolved signature of a tool named after it."""
+    label = f"Tool {fn.__name__!r}"
+    return func_metadata(fn, resolved_signature(fn, label), label, skip_names)
+
+
 async def test_basic_function_metadata() -> None:
     def f(x: int, y: str) -> str:
         return f"{x}-{y}"
 
-    meta = func_metadata(f)
+    meta = metadata(f)
     schema = meta.arg_model.clean_schema()
     assert "x" in schema["properties"]
     assert "y" in schema["properties"]
@@ -42,7 +48,7 @@ async def test_skip_names() -> None:
     def f(x: int, ctx: str) -> str:
         return ""
 
-    meta = func_metadata(f, skip_names=("ctx",))
+    meta = metadata(f, ("ctx",))
     schema = meta.arg_model.clean_schema()
     assert "x" in schema["properties"]
     assert "ctx" not in schema["properties"]
@@ -52,7 +58,7 @@ async def test_unannotated_parameter() -> None:
     def f(x) -> str:  # type: ignore[no-untyped-def]
         return str(x)
 
-    meta = func_metadata(f)
+    meta = metadata(f)
     schema = meta.arg_model.clean_schema()
     assert "x" in schema["properties"]
     # Unannotated params get a string-typed fallback schema
@@ -64,7 +70,7 @@ async def test_parameter_starting_with_underscore_raises() -> None:
         return _private
 
     with pytest.raises(InvalidSignature, match="cannot start with '_'"):
-        func_metadata(f)
+        metadata(f)
 
 
 async def test_alias_for_basemodel_attribute() -> None:
@@ -73,7 +79,7 @@ async def test_alias_for_basemodel_attribute() -> None:
     def f(json: str) -> str:
         return json
 
-    meta = func_metadata(f)
+    meta = metadata(f)
     schema = meta.arg_model.clean_schema()
     # The schema should still expose the original name "json"
     assert "json" in schema["properties"]
@@ -85,7 +91,7 @@ async def test_pre_parse_json_list_string() -> None:
     def f(items: list[str]) -> list[str]:
         return items
 
-    meta = func_metadata(f)
+    meta = metadata(f)
     result = await meta.call_fn_with_arg_validation(
         fn=f,
         arguments_to_validate={"items": '["a", "b"]'},
@@ -100,7 +106,7 @@ async def test_pre_parse_json_ignores_plain_string() -> None:
     def f(name: str) -> str:
         return name
 
-    meta = func_metadata(f)
+    meta = metadata(f)
     result = await meta.call_fn_with_arg_validation(
         fn=f,
         arguments_to_validate={"name": "hello"},
@@ -115,7 +121,7 @@ async def test_pre_parse_json_ignores_scalar() -> None:
     def f(count: int) -> int:
         return count
 
-    meta = func_metadata(f)
+    meta = metadata(f)
     result = await meta.call_fn_with_arg_validation(
         fn=f,
         arguments_to_validate={"count": "42"},
@@ -128,7 +134,7 @@ async def test_default_parameter_values() -> None:
     def f(x: int, y: str = "default") -> str:
         return f"{x}-{y}"
 
-    meta = func_metadata(f)
+    meta = metadata(f)
     schema = meta.arg_model.clean_schema()
     assert schema["required"] == ["x"]
     assert "y" not in schema.get("required", [])
@@ -138,7 +144,7 @@ async def test_call_async_function() -> None:
     async def f(x: int) -> int:
         return x * 2
 
-    meta = func_metadata(f)
+    meta = metadata(f)
     result = await meta.call_fn_with_arg_validation(
         fn=f,
         arguments_to_validate={"x": 5},
@@ -151,7 +157,7 @@ async def test_call_with_extra_args() -> None:
     def f(x: int, extra: str) -> str:
         return f"{x}-{extra}"
 
-    meta = func_metadata(f, skip_names=("extra",))
+    meta = metadata(f, ("extra",))
     result = await meta.call_fn_with_arg_validation(
         fn=f,
         arguments_to_validate={"x": 1},
@@ -166,7 +172,7 @@ async def test_pre_parse_json_dict_string() -> None:
     def f(data: dict[str, Any]) -> dict[str, Any]:
         return data
 
-    meta = func_metadata(f)
+    meta = metadata(f)
     result = await meta.call_fn_with_arg_validation(
         fn=f,
         arguments_to_validate={"data": '{"a": 1}'},
@@ -180,7 +186,7 @@ async def test_clean_schema_strips_title_and_description() -> None:
         """Some docstring."""
         return x
 
-    meta = func_metadata(f)
+    meta = metadata(f)
     schema = meta.arg_model.clean_schema()
     assert "title" not in schema
     assert "description" not in schema
@@ -226,7 +232,7 @@ async def test_x_mcp_header_is_refused_until_it_is_supported(fn: Callable[..., N
     the server "MUST validate that encoded header values [...] match the corresponding values in the request body"
     (2026-07-28, Streamable HTTP, Server Behavior for Custom Headers)."""
     with pytest.raises(InvalidSignature) as error:
-        func_metadata(fn)
+        metadata(fn)
 
     assert str(error.value) == (
         f"Parameter {parameter} of {fn.__name__} has x-mcp-header in its input schema, which is not supported"
@@ -236,7 +242,7 @@ async def test_x_mcp_header_is_refused_until_it_is_supported(fn: Callable[..., N
 async def test_recursive_model_without_x_mcp_header_is_accepted() -> None:
     def walk(tree: Node, depth: int) -> None: ...
 
-    assert set(func_metadata(walk).arg_model.clean_schema()["properties"]) == {"tree", "depth"}
+    assert set(metadata(walk).arg_model.clean_schema()["properties"]) == {"tree", "depth"}
 
 
 async def test_tool_with_x_mcp_header_is_not_registered() -> None:
@@ -285,7 +291,7 @@ def key_in_dependencies(item: NamedByDependency) -> None: ...
 )
 async def test_x_mcp_header_as_data_is_accepted(fn: Callable[..., None]) -> None:
     """Only the ``x-mcp-header`` keyword of a schema asks for a header, not a property or a value of that name."""
-    func_metadata(fn)
+    metadata(fn)
 
 
 async def test_unresolvable_annotation_raises() -> None:
@@ -293,8 +299,8 @@ async def test_unresolvable_annotation_raises() -> None:
 
     f.__annotations__["x"] = "Missing"
 
-    with pytest.raises(InvalidSignature, match="Unable to evaluate type annotations for 'f'"):
-        func_metadata(f)
+    with pytest.raises(InvalidSignature, match=r"^Tool 'f' has an annotation that does not resolve: name 'Missing'"):
+        metadata(f)
 
 
 async def test_pre_parse_json_aliased_parameter() -> None:
@@ -303,7 +309,7 @@ async def test_pre_parse_json_aliased_parameter() -> None:
     def f(json: list[str]) -> list[str]:
         return json
 
-    meta = func_metadata(f)
+    meta = metadata(f)
     result = await meta.call_fn_with_arg_validation(
         fn=f,
         arguments_to_validate={"json": '["a", "b"]'},
@@ -318,7 +324,7 @@ async def test_pre_parse_json_ignores_text_that_is_not_json() -> None:
     def f(name: str | None) -> str | None:
         return name
 
-    meta = func_metadata(f)
+    meta = metadata(f)
     result = await meta.call_fn_with_arg_validation(
         fn=f,
         arguments_to_validate={"name": "hello"},
@@ -332,7 +338,7 @@ async def test_pre_parse_json_ignores_unknown_key() -> None:
 
     def f(items: list[str]) -> None: ...
 
-    meta = func_metadata(f)
+    meta = metadata(f)
     assert meta._pre_parse_json({"items": '["a"]', "other": '["b"]'}) == {"items": ["a"], "other": '["b"]'}
 
 
@@ -344,4 +350,4 @@ async def test_deeply_nested_schema_is_accepted() -> None:
 
     def deep(x: Annotated[list[Any], WithJsonSchema(schema)]) -> None: ...
 
-    assert set(func_metadata(deep).arg_model.clean_schema()["properties"]) == {"x"}
+    assert set(metadata(deep).arg_model.clean_schema()["properties"]) == {"x"}

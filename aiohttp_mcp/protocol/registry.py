@@ -6,7 +6,6 @@ Replaces FastMCP's internal tool/resource/prompt management.
 
 import contextlib
 import dataclasses
-import functools
 import inspect
 import json as _json_module
 import logging
@@ -17,12 +16,13 @@ import typing
 import warnings
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Annotated, Any, Union, get_args, get_origin, get_type_hints
+from typing import Annotated, Any, Union, get_args, get_origin
 
 from pydantic import AnyUrl, BaseModel, TypeAdapter
+from pydantic.errors import PydanticUndefinedAnnotation
 
 from .context import Context, find_context_kwarg, get_current_context
-from .func_metadata import FuncMetadata, InvalidSignature, call_awaiting, func_metadata
+from .func_metadata import FuncMetadata, InvalidSignature, call_awaiting, func_metadata, resolved_signature
 from .models import (
     SUPPORTED_PROTOCOL_VERSIONS,
     VERSION_RULES,
@@ -219,18 +219,20 @@ class Registry:
         icons: list[Icon] | None = None,
     ) -> None:
         tool_name = name or get_fn_name(fn)
-        _check_callable(fn, f"Tool {tool_name!r}", variadic=False)
+        label = f"Tool {tool_name!r}"
+        signature = resolved_signature(fn, label)
+        _check_callable(signature, label, variadic=False)
         tool_description = description or fn.__doc__ or ""
 
         if tool_name in self._tools and self._warn_on_duplicate_tools:
             logger.warning("Tool '%s' is already registered, overwriting", tool_name)
 
-        ctx_kwarg = find_context_kwarg(fn)
+        ctx_kwarg = find_context_kwarg(signature)
         skip_names = (ctx_kwarg,) if ctx_kwarg else ()
 
-        meta_obj = func_metadata(fn, skip_names=skip_names)
+        meta_obj = func_metadata(fn, signature, label, skip_names=skip_names)
 
-        output_schema, output_adapter, structured_adapter = _build_output_adapter(fn)
+        output_schema, output_adapter, structured_adapter = _build_output_adapter(signature, label)
 
         self._tools[tool_name] = ToolDef(
             fn=fn,
@@ -333,12 +335,14 @@ class Registry:
         icons: list[Icon] | None = None,
         annotations: Annotations | None = None,
     ) -> None:
-        _check_callable(fn, f"Resource {uri!r}", variadic=True)
+        label = f"Resource {uri!r}"
+        signature = resolved_signature(fn, label)
+        _check_callable(signature, label, variadic=True)
         resource_name = name or get_fn_name(fn)
         is_template = _is_uri_template(uri)
         uri_params = _extract_uri_params(uri) if is_template else []
-        ctx_kwarg = find_context_kwarg(fn)
-        _check_uri_parameters(fn, f"Resource {uri!r}", uri_params, ctx_kwarg)
+        ctx_kwarg = find_context_kwarg(signature)
+        _check_uri_parameters(signature, label, uri_params, ctx_kwarg)
 
         if uri in self._resources and self._warn_on_duplicate_resources:
             logger.warning("Resource '%s' is already registered, overwriting", uri)
@@ -438,11 +442,13 @@ class Registry:
         icons: list[Icon] | None = None,
     ) -> None:
         prompt_name = name or get_fn_name(fn)
-        _check_callable(fn, f"Prompt {prompt_name!r}", variadic=True)
+        label = f"Prompt {prompt_name!r}"
+        signature = resolved_signature(fn, label)
+        _check_callable(signature, label, variadic=True)
         if prompt_name in self._prompts and self._warn_on_duplicate_prompts:
             logger.warning("Prompt '%s' is already registered, overwriting", prompt_name)
 
-        ctx_kwarg = find_context_kwarg(fn)
+        ctx_kwarg = find_context_kwarg(signature)
 
         self._prompts[prompt_name] = PromptDef(
             fn=fn,
@@ -507,37 +513,36 @@ class Registry:
 # ---------------------------------------------------------------------------
 
 
-def _check_callable(fn: Callable[..., Any], label: str, *, variadic: bool) -> None:
-    """Raise ``InvalidSignature`` for a callable that would register and then fail or answer wrongly.
+def _check_callable(signature: inspect.Signature, label: str, *, variadic: bool) -> None:
+    """Raise ``InvalidSignature`` for a callable, of ``signature``, that would register and then fail or answer wrongly.
 
     A positional-only parameter has a name the call cannot take: a tool's input schema or a resource template's
     URI names it, and a call that sets it fails. Unless ``variadic``, as for a tool, whose input schema cannot
     describe them, ``*args`` and ``**kwargs`` are refused too. A resource or a prompt takes them: ``*args`` stays
     empty, a URI template's parameters fill a resource's ``**kwargs``, and a prompt with ``**kwargs`` takes any
-    argument (#173). ``label`` names what is registered in the error (#226).
+    argument (#173). ``label`` names what is registered in the error (#226). ``resolved_signature`` refuses a callable
+    without a signature.
     """
-    try:
-        parameters = inspect.signature(fn).parameters.values()
-    except (ValueError, TypeError) as e:
-        raise InvalidSignature(f"{label} has no signature: {e}") from e
-    for parameter in parameters:
+    for parameter in signature.parameters.values():
         if reason := _unpassable(parameter, variadic=variadic):
             raise InvalidSignature(f"{label} {reason}")
 
 
-def _check_uri_parameters(fn: Callable[..., Any], label: str, uri_params: list[str], context_kwarg: str | None) -> None:
+def _check_uri_parameters(
+    signature: inspect.Signature, label: str, uri_params: list[str], context_kwarg: str | None
+) -> None:
     """Raise ``InvalidSignature`` for a resource whose URI and function signature do not match.
 
     The URI names each parameter once, and not the injected ``Context`` parameter, whose value would replace the
     URI's. Each parameter without a default must be in the URI, and each URI parameter must be a parameter of the
-    function, unless it takes ``**kwargs``. The parameters are those of ``inspect.signature``, which a
-    ``functools.wraps`` wrapper takes from the function it wraps unless it sets ``__signature__`` (#226).
+    function, unless it takes ``**kwargs``. The parameters are those of ``signature``, from ``inspect.signature``,
+    which a ``functools.wraps`` wrapper takes from the function it wraps unless it sets ``__signature__`` (#226).
     """
     if repeated := next((p for i, p in enumerate(uri_params) if p in uri_params[:i]), None):
         raise InvalidSignature(f"{label} names URI parameter {repeated} more than once")
     if context_kwarg in uri_params:
         raise InvalidSignature(f"{label} URI parameter {context_kwarg} is the injected Context parameter")
-    parameters = inspect.signature(fn).parameters.values()
+    parameters = signature.parameters.values()
     named = {p.name for p in parameters if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)} - {context_kwarg}
     if missing := [p.name for p in parameters if p.name in named and p.default is p.empty and p.name not in uri_params]:
         raise InvalidSignature(f"{label} parameter {missing[0]} is not in its URI")
@@ -560,9 +565,13 @@ def _unpassable(parameter: inspect.Parameter, *, variadic: bool) -> str | None:
 
 
 def _build_output_adapter(
-    fn: Callable[..., Any],
+    signature: inspect.Signature, label: str
 ) -> tuple[dict[str, Any] | None, TypeAdapter[Any] | None, TypeAdapter[Any] | None]:
-    """Inspect a function's return annotation and build outputSchema + TypeAdapters.
+    """Build outputSchema + TypeAdapters from the return annotation of ``signature``, resolved (``resolved_signature``).
+
+    A name pydantic finds undefined in a type the annotation names, such as a field of a ``TypedDict``, raises
+    ``InvalidSignature`` with ``label``, which names the tool (#217). Any other failure to build a schema leaves the
+    tool without one, with a warning.
 
     Returns (output_schema, output_adapter, structured_adapter) where:
     - output_schema is the JSON Schema of the serialized return value, whatever its root;
@@ -574,21 +583,10 @@ def _build_output_adapter(
       special serialization via TypeAdapter.dump_json()
     - structured_adapter is set together with output_schema and produces ``structuredContent``
     """
-    try:
-        sig = inspect.signature(fn, eval_str=True)
-    except (ValueError, TypeError):
-        logger.debug(
-            "Could not inspect signature of '%s' for outputSchema generation",
-            getattr(fn, "__qualname__", fn),
-            exc_info=True,
-        )
+    annotation = signature.return_annotation
+    if annotation is inspect.Parameter.empty:
         return None, None, None
 
-    if sig.return_annotation is inspect.Parameter.empty:
-        return None, None, None
-
-    # Before TypeAdapter, which would resolve a forward reference in this module instead of the tool's
-    annotation = _resolved_return_annotation(fn, sig.return_annotation)
     return_type = get_args(annotation)[0] if get_origin(annotation) is Annotated else annotation
     # structuredContent would only repeat the text the tool returns
     if _read_through(return_type, set()) in _TEXT_LIKE_TYPES:
@@ -596,13 +594,15 @@ def _build_output_adapter(
 
     try:
         adapter = TypeAdapter(annotation)
+        adapter.rebuild()  # builds what is deferred, and raises for a name a type leaves undefined
         schema = adapter.json_schema(mode="serialization")
+    except PydanticUndefinedAnnotation as e:
+        raise InvalidSignature(
+            f"{label} return annotation names a type whose annotation does not resolve: {e.message}"
+        ) from e
     except Exception:
         logger.warning(
-            "Could not generate outputSchema for '%s' with return annotation %r",
-            getattr(fn, "__qualname__", fn),
-            annotation,
-            exc_info=True,
+            "Could not generate outputSchema for %s with return annotation %r", label, annotation, exc_info=True
         )
         return None, None, None
 
@@ -641,49 +641,6 @@ def _output_schema_at(td: ToolDef, version: str | None) -> dict[str, Any] | None
     if rule is StructuredOutput.ANY or td.output_schema.get("type") == "object":
         return td.output_schema
     return None
-
-
-def _resolved_return_annotation(fn: Callable[..., Any], annotation: Any) -> Any:
-    """``annotation``, the return annotation of the tool's signature, with forward references resolved, metadata kept.
-
-    They resolve in the module of the function the signature comes from (``_signature_owner``).
-    ``annotation`` itself where ``get_type_hints`` cannot resolve it: pydantic then resolves its forward
-    references in this module (issue #217). Up to Python 3.13 equal
-    ``Annotated[...]`` expressions in different modules share one ``ForwardRef``, which keeps the
-    value it was first evaluated to. A ``localns`` that is not the module's globals makes
-    ``get_type_hints`` evaluate it again, in that module.
-    """
-    owner = _signature_owner(fn)
-    return_only = types.SimpleNamespace(__annotations__={"return": annotation})
-    with contextlib.suppress(Exception):  # a name get_type_hints cannot resolve
-        annotation = get_type_hints(return_only, getattr(owner, "__globals__", {}), {}, include_extras=True)["return"]
-    return annotation
-
-
-def _signature_owner(fn: Callable[..., Any]) -> Any:
-    """The callable whose signature ``inspect.signature(fn)`` gives, so its module is where the annotations resolve.
-
-    It follows what ``inspect.signature`` follows, in any order: ``__wrapped__``, the ``func`` of a
-    ``functools.partial``, and the ``__call__`` of a callable instance's class, a classmethod's function
-    included. Like ``inspect.signature`` it stops at an explicit ``__signature__``, and an object with a
-    ``__signature__`` of ``None`` ends only its ``__wrapped__`` chain. It also stops at an object it has
-    already passed, since ``__wrapped__`` may lead back to a partial it came from.
-    """
-    owner: Any = fn
-    seen: set[int] = set()  # ids of objects fn holds, so none is freed and reused during the walk
-    while id(owner) not in seen and not isinstance(getattr(owner, "__signature__", None), inspect.Signature):
-        seen.add(id(owner))
-        if hasattr(owner, "__wrapped__") and not hasattr(owner, "__signature__"):
-            owner = owner.__wrapped__
-        elif isinstance(owner, functools.partial):
-            owner = owner.func
-        elif inspect.isfunction(call := type(owner).__call__):
-            owner = call
-        elif inspect.ismethod(call):  # a classmethod __call__, bound to the class
-            owner = call.__func__
-        else:
-            break
-    return owner
 
 
 def _returns_content_blocks(return_type: Any, core_schema: Mapping[str, Any]) -> bool:
