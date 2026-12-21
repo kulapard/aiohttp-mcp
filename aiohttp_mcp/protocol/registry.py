@@ -542,12 +542,12 @@ def _build_output_adapter(
         )
         return None, None, None
 
-    annotation = sig.return_annotation
-    if annotation is inspect.Parameter.empty:
+    if sig.return_annotation is inspect.Parameter.empty:
         return None, None, None
 
-    # Before TypeAdapter: up to Python 3.13 a forward reference keeps the first value it resolves to
-    return_type = _resolved_return_type(fn, annotation)
+    # Before TypeAdapter, which would resolve a forward reference in this module instead of the tool's
+    annotation = _resolved_return_annotation(fn, sig.return_annotation)
+    return_type = get_args(annotation)[0] if get_origin(annotation) is Annotated else annotation
     # structuredContent would only repeat the text the tool returns
     if _read_through(return_type, set()) in _TEXT_LIKE_TYPES:
         return None, None, None
@@ -601,16 +601,17 @@ def _output_schema_at(td: ToolDef, version: str | None) -> dict[str, Any] | None
     return None
 
 
-def _resolved_return_type(fn: Callable[..., Any], annotation: Any) -> Any:
-    """The return annotation with forward references resolved in the tool's module and ``Annotated`` looked through.
+def _resolved_return_annotation(fn: Callable[..., Any], annotation: Any) -> Any:
+    """The return annotation with forward references resolved in the tool's module, ``Annotated`` metadata kept.
 
-    Up to Python 3.13 equal ``Annotated[...]`` expressions in different modules share one
-    ``ForwardRef``, which keeps the value it was first evaluated to. A ``localns`` that is not
-    the module's globals makes ``get_type_hints`` evaluate it again, in this tool's module.
+    ``annotation`` itself where ``get_type_hints`` cannot read it. Up to Python 3.13 equal
+    ``Annotated[...]`` expressions in different modules share one ``ForwardRef``, which keeps the
+    value it was first evaluated to. A ``localns`` that is not the module's globals makes
+    ``get_type_hints`` evaluate it again, in this tool's module.
     """
     with contextlib.suppress(Exception):  # a callable or a name get_type_hints cannot read
         annotation = get_type_hints(fn, localns={}, include_extras=True).get("return", annotation)
-    return get_args(annotation)[0] if get_origin(annotation) is Annotated else annotation
+    return annotation
 
 
 def _returns_content_blocks(return_type: Any, core_schema: Mapping[str, Any]) -> bool:
