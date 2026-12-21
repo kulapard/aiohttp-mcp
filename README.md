@@ -4,6 +4,7 @@
 [![codecov](https://codecov.io/gh/kulapard/aiohttp-mcp/graph/badge.svg?token=BW3WBM8OVF)](https://codecov.io/gh/kulapard/aiohttp-mcp)
 [![pre-commit.ci status](https://results.pre-commit.ci/badge/github/kulapard/aiohttp-mcp/master.svg)](https://results.pre-commit.ci/latest/github/kulapard/aiohttp-mcp/master)
 [![PyPI - Version](https://img.shields.io/pypi/v/aiohttp-mcp?color=blue&label=pypi%20package)](https://pypi.org/project/aiohttp-mcp)
+[![GitHub pre-release](https://img.shields.io/github/v/release/kulapard/aiohttp-mcp?include_prereleases&label=pre-release)](https://github.com/kulapard/aiohttp-mcp/releases)
 [![PyPI Downloads](https://static.pepy.tech/badge/aiohttp-mcp)](https://pepy.tech/projects/aiohttp-mcp)
 ![PyPI - Python Version](https://img.shields.io/pypi/pyversions/aiohttp-mcp)
 ![GitHub License](https://img.shields.io/github/license/kulapard/aiohttp-mcp?style=flat&color=blue)
