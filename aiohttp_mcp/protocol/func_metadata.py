@@ -103,13 +103,14 @@ class FuncMetadata(BaseModel):
 
 
 async def call_awaiting(fn: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
-    """Call ``fn`` with ``kwargs`` and await what it returns if that is awaitable.
+    """Call ``fn`` with ``kwargs`` and await what it returns for as long as that is awaitable.
 
     The result decides, not ``fn``: a callable instance with ``async def __call__``, or a sync wrapper that
-    returns a coroutine, is not a coroutine function but returns one (#226).
+    returns a coroutine, is not a coroutine function but returns one, and an ``async def`` may return another
+    coroutine (#226).
     """
     result = fn(**kwargs)
-    if inspect.isawaitable(result):
+    while inspect.isawaitable(result):
         result = await result
     return result
 

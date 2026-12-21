@@ -124,7 +124,10 @@ class PromptDef:
     icons: list[Icon] | None = None
 
     def parameters(self) -> list[inspect.Parameter]:
-        """The parameters a client passes by name: not positional-only ones, ``*args``, ``**kwargs`` or the context."""
+        """The parameters a client passes by name: not ``*args``, ``**kwargs`` or the context.
+
+        Registration refuses a positional-only parameter (``_check_callable``).
+        """
         return [
             p
             for p in inspect.signature(self.fn).parameters.values()
@@ -517,13 +520,32 @@ def _check_callable(fn: Callable[..., Any], label: str, *, variadic: bool) -> No
         parameters = inspect.signature(fn).parameters.values()
     except (ValueError, TypeError) as e:
         raise InvalidSignature(f"{label} has no signature: {e}") from e
-    # What the call runs: inspect.isgeneratorfunction reads through a partial and a bound method, not __call__
-    called = fn if inspect.isroutine(fn) or isinstance(fn, functools.partial) else type(fn).__call__
+    called = _called_function(fn)
     if inspect.isgeneratorfunction(called) or inspect.isasyncgenfunction(called):
         raise InvalidSignature(f"{label} is a generator function, which is not supported: return a value instead")
     for parameter in parameters:
         if reason := _unpassable(parameter, variadic=variadic):
             raise InvalidSignature(f"{label} {reason}")
+
+
+def _called_function(fn: Any) -> Any:
+    """The function a call of ``fn`` runs, through partials, ``partialmethod`` and a callable instance's ``__call__``.
+
+    Not through ``__wrapped__``: a ``functools.wraps`` wrapper of a generator function may return a list.
+    ``inspect.isgeneratorfunction`` reads through a bound method itself, but not through ``__call__``, nor
+    through ``partialmethod`` before Python 3.13. A partial comes first, since Python 3.14 counts it as a
+    routine, and a ``partialmethod`` is read from the class statically, since reading it as an attribute
+    before Python 3.13 gives a wrapper function instead.
+    """
+    while True:
+        if isinstance(fn, functools.partial | functools.partialmethod):
+            fn = fn.func
+        elif inspect.isroutine(fn):
+            return fn
+        elif isinstance(call := inspect.getattr_static(type(fn), "__call__"), functools.partialmethod):
+            fn = call
+        else:
+            fn = type(fn).__call__
 
 
 def _unpassable(parameter: inspect.Parameter, *, variadic: bool) -> str | None:

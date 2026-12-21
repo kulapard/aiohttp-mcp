@@ -8,6 +8,7 @@ through ``MCPServer`` at a legacy and at the modern version.
 
 import asyncio
 import functools
+import textwrap
 from collections.abc import Callable
 from typing import Any
 
@@ -90,6 +91,10 @@ def sync_wrapper_returning_coroutine(*args: Any, **kwargs: Any) -> Any:
     return async_function(*args, **kwargs)
 
 
+async def returns_coroutine(x: str) -> Any:
+    return async_function(x)
+
+
 def returns_future(x: str) -> "asyncio.Future[str]":
     future: asyncio.Future[str] = asyncio.get_running_loop().create_future()
     future.set_result(x + "!")
@@ -115,6 +120,7 @@ SUPPORTED: dict[str, Callable[..., Any]] = {
     "functools.wraps of an async function by an async function": async_wrapper,
     "sync wrapper returning a coroutine": sync_wrapper_returning_coroutine,
     "function returning a future": returns_future,
+    "async function returning a coroutine": returns_coroutine,
 }
 
 
@@ -138,7 +144,6 @@ async def test_supported_form_as_tool(fn: Callable[..., Any], version: str) -> N
     result = await _handle(server, "tools/call", {"name": "t", "arguments": {"x": "a"}}, version)
     assert result["content"] == [{"type": "text", "text": "a!"}]
     assert not result.get("isError")
-
 
 
 @pytest.mark.parametrize("version", VERSIONS)
@@ -185,6 +190,13 @@ class GeneratorMethods:
         yield x + "!"
 
 
+class PartialMethodGeneratorCallable:
+    def _impl(self, x: str) -> Any:
+        yield x + "!"
+
+    __call__ = functools.partialmethod(_impl)
+
+
 class AsyncGeneratorCallable:
     async def __call__(self, x: str) -> Any:
         yield x + "!"
@@ -222,10 +234,16 @@ REFUSED: dict[str, tuple[Callable[..., Any], str]] = {
     "partial of a generator function": (functools.partial(generator), "is a generator function"),
     "callable instance with a generator __call__": (GeneratorMethods(), "is a generator function"),
     "callable instance with an async generator __call__": (AsyncGeneratorCallable(), "is a generator function"),
+    "partialmethod generator as __call__": (PartialMethodGeneratorCallable(), "is a generator function"),
+    "partial of a callable instance with a generator __call__": (
+        functools.partial(GeneratorMethods()),
+        "is a generator function",
+    ),
     "positional-only parameter": (positional_only, "parameter x is positional-only"),
     "positional-only parameter with a default": (positional_only_with_default, "parameter x is positional-only"),
     "positional-only context parameter": (positional_only_context, "parameter ctx is positional-only"),
-    "built-in with a positional-only parameter": (abs, "parameter x is positional-only"),
+    # Python 3.15 names it number, earlier versions x
+    "built-in with a positional-only parameter": (abs, r"parameter \w+ is positional-only"),
     "class without a signature": (int, "has no signature"),
 }
 
@@ -332,11 +350,18 @@ def test_discover_modules_raises_for_a_refused_form(tmp_path: Any, monkeypatch: 
     package.mkdir()
     (package / "__init__.py").write_text("")
     (package / "tools.py").write_text(
-        "from aiohttp_mcp import AiohttpMCP\n"
-        "mcp = AiohttpMCP()\n"
-        "@mcp.tool()\n"
-        "def numbers(x: int):\n"
-        "    yield x\n"
+        textwrap.dedent(
+            """
+            from aiohttp_mcp import AiohttpMCP
+
+            mcp = AiohttpMCP()
+
+
+            @mcp.tool()
+            def numbers(x: int):
+                yield x
+            """
+        )
     )
     monkeypatch.syspath_prepend(str(tmp_path))
 

@@ -349,11 +349,11 @@ At every version, `str`, `bytes`, `None` and `Any` get no schema, since `structu
 
 ### Callable Forms
 
-A tool, resource or prompt can be any callable whose parameters a client can pass by name: a function or `async def`, a lambda, a bound method, a `staticmethod` or `classmethod`, a `functools.partial`, an instance with a `__call__` (sync or `async def`), a class, or a wrapper made with `functools.wraps`. Whatever it returns that is awaitable, such as the coroutine of a sync wrapper around an `async def`, is awaited before its value is sent.
+A tool, resource or prompt can be any callable whose parameters a client can pass by name: a function or `async def`, a lambda, a bound method, a `staticmethod` or `classmethod`, a `functools.partial`, an instance with a `__call__` (sync or `async def`), a class, or a wrapper made with `functools.wraps`. Whatever it returns that is awaitable, such as the coroutine of a sync wrapper around an `async def`, is awaited before its value is sent, and so is an awaitable the awaited value is in turn.
 
 Registration raises `InvalidSignature` (`aiohttp_mcp.protocol.func_metadata`), with the tool name, resource URI or prompt name and the reason, for a callable that would fail or send something wrong on every call, so the decorator fails when its module is imported:
 
-- **A generator or async generator function**, also as a bound method, a `functools.partial` or a `__call__`: return a list instead of yielding values. A sync wrapper that returns a generator cannot be told apart from one that returns a list, and is not refused.
+- **A generator or async generator function**, also as a bound method, a `functools.partial`, a `functools.partialmethod` or a `__call__`: return a list instead of yielding values. A `functools.wraps` wrapper that returns a generator cannot be told apart from one that returns a list, and is not refused.
 - **A positional-only parameter** (`def f(x, /)`), also in built-ins such as `abs`: a client passes every argument by name. Drop the `/`, or wrap the built-in in a function with named parameters.
 - **`*args` or `**kwargs` in a tool**, which its input schema cannot describe, as in a decorator's `def wrapper(*args, **kwargs)`: name the parameters, or apply `functools.wraps(fn)` to the wrapper so that the tool gets the signature of `fn`. A resource or prompt may take them: `*args` stays empty, a resource template's URI parameters fill `**kwargs`, and a prompt with `**kwargs` takes any argument.
 - **A callable without a signature**, such as `int`.
