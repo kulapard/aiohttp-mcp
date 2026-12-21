@@ -9,9 +9,12 @@ from pydantic import AnyUrl, BaseModel
 from aiohttp_mcp import AiohttpMCP
 from aiohttp_mcp.protocol.models import (
     CLIENT_CAPABILITIES_META_KEY,
+    MCP_METHOD_HEADER,
+    MCP_NAME_HEADER,
     MCP_PROTOCOL_VERSION_HEADER,
     MODERN_PROTOCOL_VERSIONS,
     PROTOCOL_VERSION_META_KEY,
+    VERSION_RULES,
     AudioContent,
     Content,
     EmbeddedResource,
@@ -93,11 +96,13 @@ def rpc_headers(protocol_version: str | None, message: dict[str, Any] | None = N
     headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
     if protocol_version is not None:
         headers[MCP_PROTOCOL_VERSION_HEADER] = protocol_version
-    if message is not None and "id" in message and protocol_version in MODERN_PROTOCOL_VERSIONS:
-        headers["Mcp-Method"] = message["method"]
+    if message is None or "id" not in message or protocol_version not in VERSION_RULES:
+        return headers
+    if VERSION_RULES[protocol_version].standard_headers:
+        headers[MCP_METHOD_HEADER] = message["method"]
         name_param = NAME_PARAMS.get(message["method"])
         if name_param is not None:
-            headers["Mcp-Name"] = message["params"][name_param]
+            headers[MCP_NAME_HEADER] = message["params"][name_param]
     return headers
 
 

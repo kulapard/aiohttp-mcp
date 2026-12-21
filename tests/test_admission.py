@@ -49,6 +49,13 @@ CLIENT_ERROR_WITHOUT_ID = {"jsonrpc": "2.0", "error": {"code": PARSE_ERROR, "mes
 INVALID_REQUEST_ID_MESSAGE = "Invalid Request: id must be a string or an integer"
 NOT_ACCEPTABLE_POST = "Not Acceptable: Client must accept both application/json and text/event-stream"
 WEATHER = "get_weather"
+NOTES = "file:///notes.txt"
+RESOURCES_READ: dict[str, Any] = {
+    "jsonrpc": "2.0",
+    "id": 7,
+    "method": "resources/read",
+    "params": {"uri": NOTES, **request_meta(MODERN)},
+}
 TOOLS_CALL: dict[str, Any] = {
     "jsonrpc": "2.0",
     "id": 7,
@@ -349,7 +356,7 @@ class StartsWith:
         ),
         pytest.param(
             Case(
-                headers=mirrored("resources/read", "file:///notes.txt"),
+                headers=mirrored("resources/read", NOTES),
                 body={
                     **TOOLS_CALL,
                     "method": "resources/read",
@@ -446,11 +453,11 @@ class StartsWith:
         pytest.param(
             Case(
                 headers=mirrored("resources/read", WEATHER),
-                body={**TOOLS_CALL, "method": "resources/read", "params": {"name": WEATHER, **request_meta(MODERN)}},
+                body=with_params(RESOURCES_READ, {"name": WEATHER, **request_meta(MODERN)}),
             ),
             admitted(
                 MODERN,
-                {**TOOLS_CALL, "method": "resources/read", "params": {"name": WEATHER, **request_meta(MODERN)}},
+                with_params(RESOURCES_READ, {"name": WEATHER, **request_meta(MODERN)}),
             ),
             id="post-resources-read-without-uri-is-left-to-the-method",
         ),

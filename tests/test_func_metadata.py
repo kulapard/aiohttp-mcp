@@ -242,3 +242,22 @@ async def test_tool_with_x_mcp_header_is_not_registered() -> None:
         mcp.tool()(region_in_signature)
 
     assert await mcp.list_tools() == []
+
+
+class Aliased(BaseModel):
+    value: str = Field(alias="x-mcp-header")
+
+
+def key_in_property_name(item: Aliased) -> None: ...
+
+
+def key_in_default(options: dict[str, int] = {"x-mcp-header": 1}) -> None: ...  # noqa: B006
+
+
+def key_in_examples(region: Annotated[str, Field(examples=[{"x-mcp-header": "Region"}])]) -> None: ...
+
+
+@pytest.mark.parametrize("fn", [key_in_property_name, key_in_default, key_in_examples])
+async def test_x_mcp_header_as_data_is_accepted(fn: Callable[..., None]) -> None:
+    """Only the ``x-mcp-header`` keyword of a schema asks for a header, not a property or a value of that name."""
+    func_metadata(fn)
