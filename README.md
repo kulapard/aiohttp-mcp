@@ -127,7 +127,7 @@ A browser app on another domain, or served by the same application, must be list
 app = build_mcp_app(mcp, path="/mcp", allowed_origins=["https://app.example.com"])
 ```
 
-The check does not add CORS headers: a browser app on another origin needs the application to answer CORS preflight and set `Access-Control-Allow-Origin`, for example with [aiohttp-cors](https://github.com/aio-libs/aiohttp-cors).
+The check does not add CORS headers. A browser app on another origin needs the application to set `Access-Control-Allow-Origin` and to answer the CORS preflight `OPTIONS` itself, for example in a middleware: the MCP handler answers `OPTIONS` from an allowed origin with `405 Method Not Allowed`.
 
 ### Protocol 2026-07-28
 
