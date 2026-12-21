@@ -1,10 +1,10 @@
-.PHONY: install build clean publish test lint env
+.PHONY: install build clean publish test crap crap-check lint env
 
 # Load environment variables from .env file if it exists
 -include .env
 export
 
-all: test lint
+all: crap lint
 
 # Create and activate virtual environment
 venv:
@@ -42,6 +42,7 @@ clean:
 	rm -rf htmlcov
 	rm -rf *.egg-info
 	rm -f .coverage
+	rm -f coverage.json
 	rm -f .coverage.*
 	rm -rf build
 	rm -rf dist
@@ -58,6 +59,16 @@ publish:
 # Run tests
 test:
 	uv run pytest
+
+# Run tests, then check the CRAP score of every function
+crap:
+	uv run pytest
+	$(MAKE) crap-check
+
+# Check the CRAP score of every function on the coverage data of the last test run (.coverage)
+crap-check:
+	uv run coverage json -q -o coverage.json
+	uv run scripts/crap.py coverage.json
 
 cov-dev:
 	@uv run pytest --cov-report=html
@@ -91,6 +102,7 @@ help:
 	@echo "  make clean      - Clean build artifacts"
 	@echo "  make publish    - Publish to PyPI (requires UV_PUBLISH_TOKEN in .env)"
 	@echo "  make test       - Run tests"
+	@echo "  make crap       - Run tests, then check the CRAP score of every function"
 	@echo "  make lint       - Run linting"
 	@echo "  make format     - Format code"
 	@echo "  make release    - Create a new release (clean, build, publish)"
