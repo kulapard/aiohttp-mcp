@@ -15,3 +15,4 @@ Modern versions (2026-07-28 and later) have no sessions, no standalone GET strea
 
 - A legacy client gets no event replay and no messages outside the response to its own request. Notifications sent while a request runs still reach the client on that request's SSE stream.
 - Applications that need sessions stay on the 0.7.x line, which gets security fixes only, for six months after 1.0.0.
+- A subscription (`subscriptions/listen`, #181) is one request whose stream stays open: the server remembers it only while its request runs, so that application shutdown can end it with its completion result. Nothing of it is kept after the stream closes, and a client that reconnects opens a new subscription.

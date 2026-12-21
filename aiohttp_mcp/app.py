@@ -48,26 +48,38 @@ class AppBuilder:
         return app
 
     def setup_routes(self, app: web.Application, path: str) -> None:
-        """Setup routes for the MCP server (Streamable HTTP), and cancel the requests still running at clean-up."""
+        """Setup routes for the MCP server (Streamable HTTP), and end its requests when ``app`` shuts down."""
         app.router.add_route("*", path, self.streamable_http_handler)
-        self.cancel_requests_on_cleanup(app)
+        self.end_requests_on_shutdown(app)
 
-    def cancel_requests_on_cleanup(self, app: web.Application) -> None:
-        """Cancel the requests still running when ``app`` cleans up, before its own clean-up runs.
+    def end_requests_on_shutdown(self, app: web.Application) -> None:
+        """End the requests routed through ``app`` when it shuts down, before its own clean-up runs.
 
-        A legacy request whose client has gone runs on after its handler (#180), past aiohttp's shutdown: without
-        this it could use a resource the application has closed, such as a database pool in ``cleanup_ctx``. It
-        goes first in ``on_cleanup``, ahead of ``cleanup_ctx``, and not in ``on_shutdown``, which runs before
-        aiohttp's shutdown has ended the handlers. ``setup_routes`` calls it; an application that routes to
-        ``streamable_http_handler`` from its own handler calls it itself, and so does a parent application that
-        adds the sub-application by hand, since a sub-application cleans up after its parent's ``cleanup_ctx``.
-        Call it before ``app`` starts: aiohttp freezes ``on_cleanup`` then. Clean-up waits for every cancelled
-        request to stop, without a time limit.
+        Two steps, each in the one signal that works for it:
+
+        - ``on_shutdown``: each open subscription sends its completion result and its stream closes. It goes
+          before aiohttp's shutdown, which waits for the handlers to end, and a subscription's ends only when it is
+          ended.
+        - ``on_cleanup``, first, ahead of ``cleanup_ctx``: every request still running is cancelled, and clean-up
+          waits until each has stopped, without a time limit. A legacy request whose client has gone runs on after
+          its handler (#180), past aiohttp's shutdown: without this it could use a resource the application has
+          closed, such as a database pool in ``cleanup_ctx``. Not in ``on_shutdown``, which runs before aiohttp's
+          shutdown has ended the handlers.
+
+        ``setup_routes`` and ``setup_mcp_subapp`` call it. An application that routes to ``streamable_http_handler``
+        from its own handler calls it itself, and so does a parent application that adds the sub-application by
+        hand, since a sub-application cleans up after its parent's ``cleanup_ctx``. Call it before ``app`` starts:
+        aiohttp freezes its signals then. It ends only the requests routed through ``app``: another application
+        served by the same ``AppBuilder`` keeps its own.
         """
 
-        async def cancel_requests(app: web.Application) -> None:
-            await self._session_manager.cancel_requests()
+        async def end_subscriptions(app: web.Application) -> None:
+            self._session_manager.end_subscriptions(app)
 
+        async def cancel_requests(app: web.Application) -> None:
+            await self._session_manager.cancel_requests(app)
+
+        app.on_shutdown.append(end_subscriptions)
         app.on_cleanup.insert(0, cancel_requests)
 
     async def streamable_http_handler(self, request: web.Request) -> web.StreamResponse:
@@ -108,6 +120,6 @@ def setup_mcp_subapp(
     app_builder = AppBuilder(mcp=mcp, path=prefix, json_response=json_response, allowed_origins=allowed_origins)
     app.add_subapp(prefix, app_builder.build(is_subapp=True))
     # A sub-application cleans up after the application's own cleanup_ctx: cancel the requests before that
-    app_builder.cancel_requests_on_cleanup(app)
+    app_builder.end_requests_on_shutdown(app)
 
     mcp.setup_app(app)

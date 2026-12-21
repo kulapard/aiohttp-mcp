@@ -57,6 +57,8 @@ class VersionRules:
     standard_headers: bool
     # server/discover exists
     discover: bool
+    # subscriptions/listen exists
+    subscriptions: bool
     # Each result carries resultType and serverInfo in _meta, and a cacheable result ttlMs and cacheScope
     result_fields: bool
     # The error code of resources/read for a URI no resource matches
@@ -81,6 +83,7 @@ _LEGACY = VersionRules(
     request_meta=False,
     standard_headers=False,
     discover=False,
+    subscriptions=False,
     result_fields=False,
     request_log_level=False,
     unknown_resource_code=RESOURCE_NOT_FOUND,
@@ -100,6 +103,7 @@ VERSION_RULES: dict[str, VersionRules] = {
         request_meta=True,
         standard_headers=True,
         discover=True,
+        subscriptions=True,
         result_fields=True,
         request_log_level=True,
         # 2026-07-28 retired -32002 for -32602 (SEP-2164)
@@ -139,6 +143,9 @@ LoggingLevel = Literal["debug", "info", "notice", "warning", "error", "critical"
 LOG_LEVELS: tuple[LoggingLevel, ...] = get_args(LoggingLevel)
 # 2026-07-28 server identity in each result's _meta
 SERVER_INFO_META_KEY: str = "io.modelcontextprotocol/serverInfo"
+# 2026-07-28 subscription ID: the JSON-RPC id of the subscriptions/listen request, in the _meta of every message on
+# its stream
+SUBSCRIPTION_ID_META_KEY: str = "io.modelcontextprotocol/subscriptionId"
 # 2026-07-28 methods whose results carry the ttlMs and cacheScope caching hints
 CACHEABLE_METHODS: frozenset[str] = frozenset(
     {"server/discover", "tools/list", "prompts/list", "resources/list", "resources/templates/list", "resources/read"}

@@ -22,7 +22,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
 import pytest
-from aiohttp import ClientError, ClientSession, web
+from aiohttp import ClientError, ClientResponse, ClientSession, web
 from aiohttp.test_utils import TestClient, TestServer
 from yarl import URL
 
@@ -333,9 +333,92 @@ async def test_shutdown_cancels_a_legacy_request_left_running_before_the_applica
     assert warnings_logged(caplog) == []
 
 
+async def next_message(response: ClientResponse) -> dict[str, Any]:
+    """The next message of an SSE stream, skipping comments such as pings."""
+    while True:
+        line = await response.content.readline()
+        assert line, "the stream ended"
+        if line.startswith(b"data: "):
+            return json.loads(line.removeprefix(b"data: "))  # type: ignore[no-any-return]
+
+
+@pytest.mark.parametrize("handler_cancellation", [False, True])
+@pytest.mark.parametrize("subapp", [False, True])
+async def test_shutdown_ends_a_subscription_then_cancels_a_request_left_running_before_the_application_cleans_up(
+    subapp: bool, handler_cancellation: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Shutdown with a subscription open and a legacy request running on after its client has gone: the
+    subscription gets its completion result first, then the request is cancelled before cleanup_ctx, and no task
+    is left."""
+    tool = Tool()
+    mcp = waiting_mcp(tool)
+    events: list[str] = []
+
+    @web.middleware
+    async def record_returned(
+        request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
+    ) -> web.StreamResponse:
+        response = await handler(request)
+        # Only the subscription's: the tool's handler ends cancelled
+        events.append(f"subscription ended, tool cancelled: {tool.cancelled.is_set()}")
+        return response
+
+    async def resource(app: web.Application) -> AsyncIterator[None]:
+        yield
+        events.append(f"cleanup, tool cancelled: {tool.cancelled.is_set()}")
+
+    if subapp:
+        app = web.Application(middlewares=[record_returned])
+        setup_mcp_subapp(app, mcp, prefix=TEST_PATH)
+    else:
+        app = build_mcp_app(mcp, path=TEST_PATH)
+        app.middlewares.append(record_returned)
+    app.cleanup_ctx.append(resource)
+    params = rpc_params(MODERN, {"notifications": {}})
+    listen = {"jsonrpc": "2.0", "id": "sub", "method": "subscriptions/listen", "params": params}
+    before = asyncio.all_tasks()
+
+    async with ClientSession() as session:
+        async with run_on_default_runner(app, TEST_PATH, handler_cancellation=handler_cancellation) as url:
+            subscription = await session.post(url, json=listen, headers=rpc_headers(MODERN, listen))
+            assert (await next_message(subscription))["method"] == "notifications/subscriptions/acknowledged"
+            await disconnect_during_tool(url, LEGACY, tool)
+            await asyncio.sleep(0.2)  # Several connection checks
+            assert not tool.cancelled.is_set()
+        async with asyncio.timeout(5.0):
+            completion = await next_message(subscription)
+
+    assert completion["id"] == "sub"
+    assert completion["result"]["resultType"] == "complete"
+    assert events == ["subscription ended, tool cancelled: False", "cleanup, tool cancelled: True"]
+    assert await no_task_left(before)
+    assert warnings_logged(caplog) == []
+
+
+async def test_shutdown_cancels_a_legacy_request_left_running_in_a_sub_application_mounted_by_hand(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A sub-application mounted by hand has its hooks on itself only, the second application of the request's
+    ``match_info.apps``: its clean-up still cancels a legacy request that ran on after its client left. With
+    ``handler_cancellation=True``, since aiohttp's shutdown then neither waits for that request nor cancels it."""
+    tool = Tool()
+    app = web.Application()
+    app.add_subapp(TEST_PATH, build_mcp_app(waiting_mcp(tool), is_subapp=True))
+    before = asyncio.all_tasks()
+
+    async with run_on_default_runner(app, TEST_PATH, handler_cancellation=True) as url:
+        await disconnect_during_tool(url, LEGACY, tool)
+        await asyncio.sleep(0.2)  # Several connection checks
+        assert not tool.cancelled.is_set()
+
+    assert tool.cancelled.is_set()
+    assert await no_task_left(before)
+    assert warnings_logged(caplog) == []
+
+
 @pytest.mark.parametrize("json_response", [False, True])
 async def test_shutdown_cancels_a_legacy_request_of_an_application_without_the_hook(json_response: bool) -> None:
-    """An application that routes to streamable_http_handler itself and skips cancel_requests_on_cleanup: aiohttp's
+    """An application that routes to streamable_http_handler itself and skips end_requests_on_shutdown: aiohttp's
     own cancel at shutdown still reaches the tool, since only a disconnect lets a legacy request run on."""
     tool = Tool()
     app_builder = AppBuilder(mcp=waiting_mcp(tool), path=TEST_PATH, json_response=json_response)
@@ -464,4 +547,4 @@ async def test_manager_keeps_no_request_cancelled_as_it_finished(batch: bool, js
                 await response.read()
 
     manager = builder._session_manager
-    assert (len(handlers), returned, manager._running, manager._cancelled) == (3, ["done"] * 3, set(), set())
+    assert (len(handlers), returned, manager._running, manager._cancelled) == (3, ["done"] * 3, {}, set())

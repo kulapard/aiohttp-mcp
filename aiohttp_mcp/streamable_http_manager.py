@@ -14,7 +14,7 @@ from aiohttp import web
 
 from .admission import AdmittedBatch, Refused, admit
 from .protocol.models import INTERNAL_ERROR, VERSION_RULES, ErrorData, JSONRPCError, JSONRPCRequest, JSONRPCResponse
-from .protocol.server import MCPServer, NotificationSink
+from .protocol.server import MCPServer, NotificationSink, Subscription
 from .protocol.typedefs import RequestId
 from .streamable_http import (
     error_response,
@@ -60,24 +60,41 @@ class StreamableHTTPSessionManager:
     def __init__(self, server: MCPServer, json_response: bool = False) -> None:
         self.server = server
         self.json_response = json_response
-        # The task of every request that runs: cancel_requests() ends them, and a legacy request that runs on after
-        # aiohttp cancelled its handler has no other reference (asyncio keeps only weak ones)
-        self._running: set[asyncio.Task[JSONRPCResponse | JSONRPCError]] = set()
+        # The task of every request that runs, with the applications its request was routed through
+        # (request.match_info.apps): cancel_requests(app) ends them, and a legacy request that runs on after aiohttp
+        # cancelled its handler has no other reference (asyncio keeps only weak ones)
+        self._running: dict[asyncio.Task[JSONRPCResponse | JSONRPCError], tuple[web.Application, ...]] = {}
         # The tasks of _running this manager has cancelled: a second cancel from it would interrupt the tool's own
         # clean-up, as when aiohttp has cancelled the handler at shutdown and the application's clean-up follows
         self._cancelled: set[asyncio.Task[JSONRPCResponse | JSONRPCError]] = set()
+        # The open subscriptions, each by the event that ends it, with the applications its request was routed
+        # through: not session state (ADR 0003), since a subscription is here only while its request runs
+        self._subscriptions: dict[asyncio.Event, tuple[web.Application, ...]] = {}
 
-    async def cancel_requests(self) -> None:
-        """Cancel every request that still runs, and wait until each has stopped.
+    def end_subscriptions(self, app: web.Application) -> None:
+        """End every open subscription routed through ``app``: each sends its completion result, and its stream
+        closes.
+
+        Subscriptions, Graceful Closure: "When the server ends a subscription on its own initiative (for example,
+        during shutdown), it **SHOULD** respond to the original ``subscriptions/listen`` request with a completion
+        result before closing the stream."
+        """
+        for ended, apps in self._subscriptions.items():
+            if app in apps:
+                ended.set()
+
+    async def cancel_requests(self, app: web.Application) -> None:
+        """Cancel every request routed through ``app`` that still runs, and wait until each has stopped.
 
         A legacy request whose client is gone runs on after its handler, where aiohttp's shutdown neither waits
         for it nor cancels it; this ends it, and any other still running.
         """
-        if not self._running:
+        tasks = [task for task, apps in self._running.items() if app in apps]
+        if not tasks:
             return
-        for task in self._running:
+        for task in tasks:
             self._cancel(task)
-        await asyncio.wait(self._running)
+        await asyncio.wait(tasks)
 
     def _cancel(self, task: asyncio.Task[JSONRPCResponse | JSONRPCError]) -> None:
         """Cancel ``task`` once. Not ``task.cancelling()``: that counts the tool's own cancels too, such as one of
@@ -86,6 +103,37 @@ class StreamableHTTPSessionManager:
         if task not in self._cancelled and not task.done():
             self._cancelled.add(task)
             task.cancel()
+
+    def _forget(self, task: asyncio.Task[JSONRPCResponse | JSONRPCError]) -> None:
+        del self._running[task]
+        self._cancelled.discard(task)
+
+    async def _listen(
+        self, request: web.Request, subscription: Subscription, send_notification: NotificationSink
+    ) -> JSONRPCResponse:
+        """Serve a subscription: send its acknowledgement, then wait until ``end_subscriptions`` ends it, and return
+        its completion result.
+
+        The client ends it by closing the stream (Subscriptions, Cancellation), which cancels this request as any
+        other at 2026-07-28 (``_handle_until_disconnect``).
+
+        The server ends it with only the completion result, without ``notifications/cancelled``. The Cancellation
+        page says "A server **MUST** send ``notifications/cancelled`` referencing a ``subscriptions/listen`` request
+        ID when it tears down that subscription stream", but the schema confines that to stdio, on
+        ``CancelledNotification``: "On stdio, the server also sends this notification, solely to terminate a
+        {@link SubscriptionsListenRequest | subscriptions/listen} stream: it references the ID of the
+        ``subscriptions/listen`` request that opened the stream. Servers MUST NOT use this notification to cancel
+        any other request." (2026-07-28, ``basic/patterns/cancellation`` and ``schema.ts``). On Streamable HTTP the
+        completion result and the end of the stream end the subscription.
+        """
+        ended = asyncio.Event()
+        self._subscriptions[ended] = tuple(request.match_info.apps)
+        try:
+            await send_notification(subscription.acknowledgement)
+            await ended.wait()
+        finally:
+            del self._subscriptions[ended]
+        return subscription.completion
 
     async def _handle_until_disconnect(
         self,
@@ -105,9 +153,8 @@ class StreamableHTTPSessionManager:
         less than ``CONNECTION_CHECK_INTERVAL`` after the client has gone is taken for the disconnect.
         """
         task = asyncio.create_task(handling)
-        self._running.add(task)
-        task.add_done_callback(self._running.discard)
-        task.add_done_callback(self._cancelled.discard)
+        self._running[task] = tuple(request.match_info.apps)
+        task.add_done_callback(self._forget)
         # The client was seen gone before any cancel: from then on a cancel of the handler is not the disconnect's
         seen_gone = False
         try:
@@ -162,6 +209,19 @@ class StreamableHTTPSessionManager:
 
             served_version = decision.served_version
             disconnect_cancels = VERSION_RULES[served_version].disconnect_cancels
+            subscription = self.server.open_subscription(rpc_request, served_version)
+            if isinstance(subscription, JSONRPCError):
+                return json_response(subscription, response_status(subscription, served_version))
+            if subscription is not None:
+                # Always SSE, also in JSON mode: its acknowledgement opens the stream, which carries the completion
+                # result when the subscription ends
+                return await respond(
+                    request,
+                    lambda send, method_found: self._handle_until_disconnect(
+                        request, self._listen(request, subscription, send), disconnect_cancels=disconnect_cancels
+                    ),
+                    served_version,
+                )
             if self.json_response:
                 # A JSON response carries only the response: the request's notifications are dropped
                 response = await self._handle_until_disconnect(
