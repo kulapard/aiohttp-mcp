@@ -25,9 +25,10 @@ from pydantic import (
     field_serializer,
     model_validator,
 )
-from pydantic_core import CoreSchema
+from pydantic_core import CoreSchema, core_schema
 
 from aiohttp_mcp import AiohttpMCP, CallToolResult
+from aiohttp_mcp.protocol.func_metadata import InvalidSignature
 from aiohttp_mcp.protocol.models import Content, TextContent
 from aiohttp_mcp.protocol.registry import Registry, ToolError, _build_output_adapter, _build_structured_content
 
@@ -213,7 +214,7 @@ class TestErrorPaths:
 
         monkeypatch.setattr(inspect, "signature", uninspectable)
 
-        assert _build_output_adapter(len) == (None, None, None)
+        assert _build_output_adapter(len, "len") == (None, None, None)
 
     async def test_unsupported_annotation_returns_no_schema(self) -> None:
         """Annotations that TypeAdapter can't handle should return no schema and no adapters."""
@@ -222,7 +223,7 @@ class TestErrorPaths:
         def tool_fn() -> Callable:  # type: ignore[type-arg,empty-body]
             pass
 
-        assert _build_output_adapter(tool_fn) == (None, None, None)
+        assert _build_output_adapter(tool_fn, "tool_fn") == (None, None, None)
 
     async def test_dump_json_failure_raises_tool_error(self) -> None:
         """If dump_json fails at runtime, it should raise ToolError, not internal error."""
@@ -572,10 +573,9 @@ async def test_content_block_annotated_otherwise_goes_to_content_unchanged(annot
 
 
 @pytest.mark.skipif(sys.version_info < (3, 12), reason="type statement needs Python 3.12")
-@pytest.mark.parametrize("statement", ["type Alias = Alias", "type Alias = MissingName"], ids=["cyclic", "unresolved"])
-async def test_alias_pydantic_cannot_resolve_registers_without_output_schema(statement: str) -> None:
+async def test_alias_pydantic_cannot_resolve_registers_without_output_schema() -> None:
     namespace: dict[str, Any] = {}
-    exec(statement, namespace)
+    exec("type Alias = Alias", namespace)
 
     async def tool_fn() -> Any:
         return "hi"
@@ -587,6 +587,23 @@ async def test_alias_pydantic_cannot_resolve_registers_without_output_schema(sta
     tools = await registry.list_tools()
     assert tools[0].outputSchema is None
     assert await registry.call_tool_result("alias", {}, "2025-11-25") == {"content": [TextContent(text="hi")]}
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="type statement needs Python 3.12")
+async def test_alias_of_a_name_defined_nowhere_is_refused_at_registration() -> None:
+    # Registered without outputSchema until the #217 decision of 2026-12-21: an unresolved name is refused
+    namespace: dict[str, Any] = {}
+    exec("type Alias = MissingName", namespace)
+
+    async def tool_fn() -> Any:
+        return "hi"
+
+    tool_fn.__annotations__["return"] = namespace["Alias"]
+    registry = Registry()
+
+    with pytest.raises(InvalidSignature, match="'MissingName' in the return annotation of 'alias'"):
+        registry.register_tool(tool_fn, name="alias")
+    assert await registry.list_tools() == []
 
 
 async def test_own_class_named_like_a_content_block_is_not_one() -> None:
@@ -756,36 +773,18 @@ async def test_return_type_of_a_wrapper_comes_from_the_wrapped_function_module(v
     assert await registry.call_tool_result("tool", {}, version) == SCHEMA_ONLY_RESULT
 
 
-@pytest.mark.parametrize("version", ["2025-11-25", "2026-07-28"])
-async def test_forward_reference_to_a_name_defined_nowhere_registers_without_output_schema(version: str) -> None:
+async def test_forward_reference_to_a_name_defined_nowhere_is_refused_at_registration() -> None:
+    # Registered without outputSchema until the #217 decision of 2026-12-21: an unresolved name is refused
     namespace: dict[str, Any] = {"Annotated": Annotated}
     exec("async def nowhere() -> Annotated['Nowhere', 'note']:\n    return 'hi'\n", namespace)
     registry = Registry()
-    registry.register_tool(namespace["nowhere"])
 
-    tools = await registry.list_tools(version)
-    assert tools[0].outputSchema is None
-    assert await registry.call_tool_result("nowhere", {}, version) == {"content": [TextContent(text="hi")]}
+    with pytest.raises(InvalidSignature, match="'Nowhere' in the return annotation of 'nowhere'"):
+        registry.register_tool(namespace["nowhere"])
+    assert await registry.list_tools() == []
 
 
 # -- Tests: the module a partial or a callable instance resolves its return annotation in (issue #217) --
-
-
-@pytest.mark.parametrize("version", ["2025-11-25", "2026-07-28"])
-async def test_known_limit_forward_reference_the_tool_module_does_not_define_resolves_in_the_registry(
-    version: str,
-) -> None:
-    # Known limit of #217: where get_type_hints fails, pydantic resolves the raw annotation in registry.py,
-    # so a name the tool's module does not define but registry.py imports gets that class's schema.
-    # A fix for the fallback turns this test red: then the tool gets no outputSchema and a warning
-    namespace: dict[str, Any] = {"Annotated": Annotated}
-    exec("async def own() -> Annotated['Icon', 'note']:\n    return {'src': 'icon.png'}\n", namespace)
-    registry = Registry()
-    registry.register_tool(namespace["own"])
-
-    tools = await registry.list_tools(version)
-    assert tools[0].outputSchema is not None
-    assert tools[0].outputSchema["required"] == ["src"]  # the MCP Icon
 
 
 def own_icon_partial() -> Callable[..., Any]:
@@ -890,13 +889,36 @@ class Tagged:
         return handler(int)
 
 
-async def test_annotation_get_type_hints_cannot_read_but_pydantic_can_keeps_its_schema() -> None:
-    # get_type_hints raises SyntaxError for a parameter that is not an expression; TypeAdapter builds the schema
-    def tagged() -> Tagged["not a name!"]:  # type: ignore[type-arg,valid-type]  # noqa: F722
-        return 3  # type: ignore[return-value]
+class Dangling:
+    """A type whose core schema refers to a definition nothing provides, so its adapter never completes."""
 
+    @classmethod
+    def __get_pydantic_core_schema__(cls, source: Any, handler: GetCoreSchemaHandler) -> CoreSchema:
+        return core_schema.definition_reference_schema("nowhere")
+
+
+def tool_module(source: str) -> dict[str, Any]:
+    """The namespace of a tool module: ``source`` run next to the names the sources below use."""
+    namespace: dict[str, Any] = {
+        "Annotated": Annotated,
+        "BaseModel": BaseModel,
+        "ConfigDict": ConfigDict,
+        "Dangling": Dangling,
+        "Tagged": Tagged,
+        "TypedDict": typing_extensions.TypedDict,
+        "dataclass": dataclasses.dataclass,
+    }
+    exec(source, namespace)
+    return namespace
+
+
+@pytest.mark.parametrize("tag", ["blue", "not a name!", "1/0"], ids=["NameError", "SyntaxError", "ZeroDivisionError"])
+async def test_string_pydantic_never_reads_keeps_the_schema_whatever_get_type_hints_raises(
+    tag: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    # get_type_hints evaluates the tag and fails; the schema hook of Tagged ignores it
     registry = Registry()
-    registry.register_tool(tagged)
+    registry.register_tool(tool_module(f"def tagged() -> Tagged[{tag!r}]:\n    return 3\n")["tagged"])
 
     tools = await registry.list_tools("2026-07-28")
     assert tools[0].outputSchema == {"type": "integer"}
@@ -904,6 +926,218 @@ async def test_annotation_get_type_hints_cannot_read_but_pydantic_can_keeps_its_
         "content": [TextContent(text="3")],
         "structuredContent": 3,
     }
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+# -- Tests: where get_type_hints cannot read the annotation (issue #217, decision of 2026-12-21) --
+
+# Icon and TextContent are names registry.py imports
+OWN_ICON = "class Icon(TypedDict):\n    value: int\n\n"
+OWN_ICON_SCHEMA = {
+    "properties": {"value": {"title": "Value", "type": "integer"}},
+    "required": ["value"],
+    "title": "Icon",
+    "type": "object",
+}
+# Local variables of the functions that build the adapter, on master or here
+BUILDER_LOCALS = [
+    "adapter",
+    "annotation",
+    "argument",
+    "fn",
+    "frame",
+    "function",
+    "name",
+    "namespace",
+    "return_type",
+    "schema",
+    "sig",
+    "type_adapter",
+]
+
+
+def pair_schema(second: dict[str, Any]) -> dict[str, Any]:
+    """The schema of ``tuple[Tagged[...], second]``, ``second`` a class with a definition."""
+    return {
+        "$defs": {second["title"]: second},
+        "maxItems": 2,
+        "minItems": 2,
+        "prefixItems": [{"type": "integer"}, {"$ref": f"#/$defs/{second['title']}"}],
+        "type": "array",
+    }
+
+
+async def test_forward_reference_next_to_a_string_get_type_hints_cannot_read_resolves_in_the_tool_module() -> None:
+    # The tag fails get_type_hints for the whole annotation, and registry.py imports another Icon
+    source = OWN_ICON + "def own() -> tuple[Tagged['blue!'], 'Icon']:\n    return 3, {'value': 1}\n"
+    registry = Registry()
+    registry.register_tool(tool_module(source)["own"])
+
+    tools = await registry.list_tools("2026-07-28")
+    assert tools[0].outputSchema == pair_schema(OWN_ICON_SCHEMA)
+    assert await registry.call_tool_result("own", {}, "2026-07-28") == {
+        "content": [TextContent(text='[3,{"value":1}]')],
+        "structuredContent": [3, {"value": 1}],
+    }
+
+
+@pytest.mark.parametrize("name", BUILDER_LOCALS)
+async def test_module_name_spelled_like_a_local_of_the_adapter_builder_resolves_to_the_module_value(name: str) -> None:
+    source = (
+        OWN_ICON + f"{name} = Icon\n\ndef own() -> tuple[Tagged['blue!'], {name!r}]:\n    return 3, {{'value': 1}}\n"
+    )
+    registry = Registry()
+    registry.register_tool(tool_module(source)["own"])
+
+    tools = await registry.list_tools("2026-07-28")
+    assert tools[0].outputSchema == pair_schema(OWN_ICON_SCHEMA)
+
+
+@pytest.mark.parametrize("first", ["value", "text"])
+async def test_same_forward_reference_next_to_an_unreadable_string_resolves_in_each_module(first: str) -> None:
+    # Up to Python 3.13 equal Annotated[...] expressions share one ForwardRef across modules
+    tool = "def own() -> tuple[Tagged['blue!'], Annotated['Icon', 'note']]:\n    return 3, {}\n"
+    modules = {
+        "value": tool_module(OWN_ICON + tool),
+        "text": tool_module("class Icon(TypedDict):\n    text: str\n\n" + tool),
+    }
+    registry = Registry()
+    for name in sorted(modules, key=lambda name: name != first):
+        registry.register_tool(modules[name]["own"], name=name)
+
+    schemas = {tool.name: tool.outputSchema for tool in await registry.list_tools("2026-07-28")}
+    assert schemas == {"value": pair_schema(OWN_ICON_SCHEMA), "text": pair_schema(text_schema("Icon"))}
+
+
+UNRESOLVED_NAMES = [
+    # The pinned limit of #225: the tool got the schema of the MCP Icon
+    pytest.param("def own() -> Annotated['Icon', 'note']:\n    return {}\n", "Icon", id="name-the-registry-imports"),
+    pytest.param("def own() -> list['TextContent']:\n    return []\n", "TextContent", id="in-a-generic-alias"),
+    pytest.param(
+        "def own() -> tuple[Tagged['blue!'], 'Icon']:\n    return 3, {}\n", "Icon", id="next-to-an-unreadable-string"
+    ),
+    # The annotation is a local variable of the function that builds the adapter, on master and here
+    pytest.param(
+        "def own() -> tuple[int, 'annotation.__args__[0]']:\n    return 3, 4\n",
+        "annotation",
+        id="expression-on-a-local",
+    ),
+    pytest.param(
+        "class Lazy(BaseModel):\n"
+        "    model_config = ConfigDict(defer_build=True)\n"
+        "    value: int\n"
+        "\n"
+        "def own() -> tuple[Lazy, 'Icon']:\n"
+        "    return Lazy(value=1), {}\n",
+        "Icon",
+        id="next-to-a-deferred-model",
+    ),
+    pytest.param(
+        "class Inner(TypedDict):\n    icon: 'Icon'\n\ndef own() -> Inner:\n    return {}\n",
+        "Icon",
+        id="in-a-field-of-the-returned-class",
+    ),
+    # A deferred model is built by a rebuild, which resolves in the locals of the frame that asks for it
+    pytest.param(
+        "class Lazy(BaseModel):\n"
+        "    model_config = ConfigDict(defer_build=True)\n"
+        "    value: 'adapter'\n"
+        "\n"
+        "def own() -> Lazy:\n"
+        "    return Lazy(value=1)\n",
+        "adapter",
+        id="in-a-field-of-a-deferred-model",
+    ),
+    *(
+        pytest.param(f"def own() -> tuple[Tagged['blue!'], {name!r}]:\n    return 3, 4\n", name, id=f"local-{name}")
+        for name in BUILDER_LOCALS
+    ),
+]
+
+
+@pytest.mark.parametrize(("source", "unresolved"), UNRESOLVED_NAMES)
+async def test_forward_reference_the_tool_module_cannot_resolve_is_refused_at_registration(
+    source: str, unresolved: str
+) -> None:
+    registry = Registry()
+
+    with pytest.raises(InvalidSignature, match=f"'{unresolved}' in the return annotation of 'tool'"):
+        registry.register_tool(tool_module(source)["own"], name="tool")
+    assert await registry.list_tools() == []
+
+
+async def test_forward_reference_of_a_callable_without_a_module_is_refused_at_registration() -> None:
+    # A partial with its own signature is where inspect.signature stops, and it has no globals to resolve in
+    tool: functools.partial[Any] = functools.partial(dict)
+    signature = inspect.Signature(return_annotation=Annotated["Icon", "note"])  # noqa: F821
+    tool.__signature__ = signature  # type: ignore[attr-defined]
+    registry = Registry()
+
+    with pytest.raises(InvalidSignature, match="'Icon' in the return annotation of 'tool'"):
+        registry.register_tool(tool, name="tool")
+
+
+async def test_forward_reference_to_a_class_defined_inside_a_function_is_refused_at_registration() -> None:
+    # The tool's module does not define Local: only the function that defines the tool does
+    class Local(typing_extensions.TypedDict):
+        text: str
+
+    def tool() -> list["Local"]:
+        return [Local(text="hi")]
+
+    registry = Registry()
+
+    with pytest.raises(InvalidSignature, match="'Local' in the return annotation of 'tool'"):
+        registry.register_tool(tool)
+
+
+DEFERRED_BUILDS = {
+    "model": "class Lazy(BaseModel):\n    model_config = ConfigDict(defer_build=True)\n    text: str\n",
+    "dataclass": "@dataclass\nclass Lazy:\n    __pydantic_config__ = ConfigDict(defer_build=True)\n    text: str\n",
+    "typed-dict": "class Lazy(TypedDict):\n    __pydantic_config__ = ConfigDict(defer_build=True)\n    text: str\n",
+}
+
+
+@pytest.mark.parametrize("version", ["2025-11-25", "2026-07-28"])
+@pytest.mark.parametrize("annotation", ["Lazy", "Annotated[Lazy, 'note']"])
+@pytest.mark.parametrize("kind", list(DEFERRED_BUILDS))
+async def test_type_with_defer_build_keeps_its_schema(
+    kind: str, annotation: str, version: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    result = "{'text': 'hi'}" if kind == "typed-dict" else "Lazy(text='hi')"
+    source = DEFERRED_BUILDS[kind] + f"\ndef lazy() -> {annotation}:\n    return {result}\n"
+    registry = Registry()
+    registry.register_tool(tool_module(source)["lazy"])
+
+    tools = await registry.list_tools(version)
+    assert tools[0].outputSchema == text_schema("Lazy")
+    assert await registry.call_tool_result("lazy", {}, version) == SCHEMA_ONLY_RESULT
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+# The remaining degraded cases of #217: pydantic fails otherwise than on an undefined name
+UNBUILDABLE_ANNOTATIONS = [
+    pytest.param("import enum as a\n\ndef own() -> list['a.b']:\n    return [3]\n", id="AttributeError"),
+    pytest.param("def own() -> list['1/0']:\n    return [3]\n", id="ZeroDivisionError"),
+    pytest.param("def own() -> list['blue!']:\n    return [3]\n", id="SyntaxError"),
+    pytest.param("def own() -> list[Dangling]:\n    return [3]\n", id="adapter-still-incomplete"),
+]
+
+
+@pytest.mark.parametrize("source", UNBUILDABLE_ANNOTATIONS)
+async def test_annotation_pydantic_cannot_build_for_another_reason_registers_without_output_schema(
+    source: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    tool = tool_module(source)["own"]
+    registry = Registry()
+    registry.register_tool(tool)
+
+    tools = await registry.list_tools("2026-07-28")
+    assert tools[0].outputSchema is None
+    assert await registry.call_tool_result("own", {}, "2026-07-28") == {"content": [TextContent(text="3")]}
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == [
+        f"Could not generate outputSchema for 'own' with return annotation {tool.__annotations__['return']!r}"
+    ]
 
 
 # -- Tests: structured results for any return type at 2026-07-28 (issue #101) --

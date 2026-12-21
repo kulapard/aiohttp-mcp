@@ -15,14 +15,14 @@ import sys
 import types
 import typing
 import warnings
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Annotated, Any, Union, get_args, get_origin, get_type_hints
 
-from pydantic import AnyUrl, BaseModel, TypeAdapter
+from pydantic import AnyUrl, BaseModel, PydanticUndefinedAnnotation, TypeAdapter
 
 from .context import Context, find_context_kwarg, get_current_context
-from .func_metadata import FuncMetadata, func_metadata
+from .func_metadata import FuncMetadata, InvalidSignature, func_metadata
 from .models import (
     SUPPORTED_PROTOCOL_VERSIONS,
     VERSION_RULES,
@@ -230,7 +230,7 @@ class Registry:
         meta_obj = func_metadata(fn, skip_names=skip_names)
         is_async = inspect.iscoroutinefunction(fn)
 
-        output_schema, output_adapter, structured_adapter = _build_output_adapter(fn)
+        output_schema, output_adapter, structured_adapter = _build_output_adapter(fn, tool_name)
 
         self._tools[tool_name] = ToolDef(
             fn=fn,
@@ -518,9 +518,12 @@ class Registry:
 
 
 def _build_output_adapter(
-    fn: Callable[..., Any],
+    fn: Callable[..., Any], name: str
 ) -> tuple[dict[str, Any] | None, TypeAdapter[Any] | None, TypeAdapter[Any] | None]:
-    """Inspect a function's return annotation and build outputSchema + TypeAdapters.
+    """Inspect the return annotation of ``fn``, the tool ``name``, and build outputSchema + TypeAdapters.
+
+    Raises ``InvalidSignature`` for an annotation with a forward reference to a name that is not defined
+    where it resolves: the tool's module, or the module of a class or alias the annotation holds (issue #217).
 
     Returns (output_schema, output_adapter, structured_adapter) where:
     - output_schema is the JSON Schema of the serialized return value, whatever its root;
@@ -545,16 +548,20 @@ def _build_output_adapter(
     if sig.return_annotation is inspect.Parameter.empty:
         return None, None, None
 
-    # Before TypeAdapter, which would resolve a forward reference in this module instead of the tool's
-    annotation = _resolved_return_annotation(fn, sig.return_annotation)
+    # The module of the function the signature comes from: where the annotation's forward references resolve
+    namespace: dict[str, Any] = getattr(_signature_owner(fn), "__globals__", {})
+    annotation = _resolved_return_annotation(sig.return_annotation, namespace)
     return_type = get_args(annotation)[0] if get_origin(annotation) is Annotated else annotation
     # structuredContent would only repeat the text the tool returns
     if _read_through(return_type, set()) in _TEXT_LIKE_TYPES:
         return None, None, None
 
     try:
-        adapter = TypeAdapter(annotation)
+        adapter = _type_adapter(annotation, namespace)
         schema = adapter.json_schema(mode="serialization")
+    except PydanticUndefinedAnnotation as e:
+        # Decision of 2026-12-21 (issue #217): refused, where it once got the schema of a name registry.py imports
+        raise InvalidSignature(f"Unable to resolve the name {e.name!r} in the return annotation of {name!r}") from e
     except Exception:
         logger.warning(
             "Could not generate outputSchema for '%s' with return annotation %r",
@@ -601,21 +608,60 @@ def _output_schema_at(td: ToolDef, version: str | None) -> dict[str, Any] | None
     return None
 
 
-def _resolved_return_annotation(fn: Callable[..., Any], annotation: Any) -> Any:
+def _resolved_return_annotation(annotation: Any, namespace: dict[str, Any]) -> Any:
     """``annotation``, the return annotation of the tool's signature, with forward references resolved, metadata kept.
 
-    They resolve in the module of the function the signature comes from (``_signature_owner``).
-    ``annotation`` itself where ``get_type_hints`` cannot resolve it: pydantic then resolves its forward
-    references in this module (issue #217). Up to Python 3.13 equal
+    They resolve in ``namespace``, the globals of the function the signature comes from (``_signature_owner``).
+    ``annotation`` itself where ``get_type_hints`` cannot read it, whatever it raises: one string it cannot
+    evaluate fails the whole annotation, also a string pydantic never reads (``Tagged["1/0"]``), and
+    ``_type_adapter`` then resolves the others. Up to Python 3.13 equal
     ``Annotated[...]`` expressions in different modules share one ``ForwardRef``, which keeps the
     value it was first evaluated to. A ``localns`` that is not the module's globals makes
     ``get_type_hints`` evaluate it again, in that module.
     """
-    owner = _signature_owner(fn)
     return_only = types.SimpleNamespace(__annotations__={"return": annotation})
-    with contextlib.suppress(Exception):  # a name get_type_hints cannot resolve
-        annotation = get_type_hints(return_only, getattr(owner, "__globals__", {}), {}, include_extras=True)["return"]
+    with contextlib.suppress(Exception):
+        annotation = get_type_hints(return_only, namespace, {}, include_extras=True)["return"]
     return annotation
+
+
+def _type_adapter(annotation: Any, namespace: dict[str, Any]) -> TypeAdapter[Any]:
+    """A complete ``TypeAdapter`` of ``annotation``, with its forward references resolved in ``namespace`` alone.
+
+    Raises ``PydanticUndefinedAnnotation`` for a name pydantic reads and cannot resolve. A string it never
+    reads, such as the parameter of a generic whose schema hook ignores it, raises nothing.
+
+    A new adapter is incomplete in two cases that ``pydantic_complete`` does not tell apart: a name it could
+    not resolve, and a type with ``ConfigDict(defer_build=True)``. ``rebuild`` builds the second and raises
+    for the first. An incomplete adapter never leaves this function: it would build itself on first use,
+    in the namespace of the frame that uses it, which is this module's.
+    """
+    adapter: TypeAdapter[Any] = _call_in_namespace(namespace, TypeAdapter, annotation)
+    if not adapter.pydantic_complete and not _call_in_namespace(namespace, TypeAdapter.rebuild, adapter):
+        raise TypeError(f"pydantic could not build a schema for {annotation!r}")
+    return adapter
+
+
+def _call_in_namespace(namespace: dict[str, Any], function: Callable[[Any], Any], argument: Any) -> Any:
+    """``function(argument)``, called from a frame whose globals are ``namespace`` and which has no local variables.
+
+    A ``TypeAdapter`` resolves forward references in the globals and locals of the frame that creates or
+    rebuilds it. Created here in the usual way, it would find the names this module imports (``Icon``,
+    ``TextContent``) and the caller's local variables, whatever they are called.
+    """
+    frame = types.FunctionType(_frame_without_locals.__code__, namespace)()
+    next(frame)
+    frame.send(function)
+    return frame.send(argument)
+
+
+def _frame_without_locals() -> Generator[Any, Any, None]:
+    """Yield the result of calling the function it is sent with the argument it is sent next.
+
+    A generator, so that both stay on its stack: parameters, variables and closure cells would all be
+    locals of the frame that makes the call.
+    """
+    yield (yield)((yield))
 
 
 def _signature_owner(fn: Callable[..., Any]) -> Any:
