@@ -21,7 +21,14 @@ from aiohttp import HttpVersion, web
 
 from aiohttp_mcp import AiohttpMCP
 from aiohttp_mcp.admission import CONTENT_TYPE_JSON, CONTENT_TYPE_SSE
-from aiohttp_mcp.protocol.models import INTERNAL_ERROR, MCP_PROTOCOL_VERSION_HEADER
+from aiohttp_mcp.protocol.models import (
+    INTERNAL_ERROR,
+    MCP_PROTOCOL_VERSION_HEADER,
+    ErrorData,
+    JSONRPCError,
+    JSONRPCResponse,
+)
+from aiohttp_mcp.streamable_http import response_status
 from aiohttp_mcp.streamable_http_manager import StreamableHTTPSessionManager
 
 
@@ -79,3 +86,28 @@ class TestErrorResponseIds:
             HTTPStatus.INTERNAL_SERVER_ERROR,
             {"jsonrpc": "2.0", "error": {"code": INTERNAL_ERROR, "message": "Error handling POST request: reset"}},
         )
+
+
+@pytest.mark.parametrize(
+    ("code", "version", "status"),
+    [
+        (-32601, "2026-07-28", HTTPStatus.NOT_FOUND),
+        (-32021, "2026-07-28", HTTPStatus.BAD_REQUEST),
+        (-32602, "2026-07-28", HTTPStatus.OK),
+        (-32603, "2026-07-28", HTTPStatus.OK),
+        (-32601, "2025-11-25", HTTPStatus.OK),
+        (-32021, "2025-11-25", HTTPStatus.OK),
+        (-32601, "2025-03-26", HTTPStatus.OK),
+    ],
+)
+def test_error_status(code: int, version: str, status: HTTPStatus) -> None:
+    """2026-07-28 ties 404 to -32601 (Streamable HTTP, Protocol Version Header) and 400 to -32021 (Basic, `_meta`);
+    no other handler error, and no error at a legacy version, changes the status from 200 (ADR 0002)."""
+    error = JSONRPCError(id=1, error=ErrorData(code=code, message="m"))
+
+    assert response_status(error, version) == status
+
+
+@pytest.mark.parametrize("version", ["2026-07-28", "2025-11-25"])
+def test_result_status(version: str) -> None:
+    assert response_status(JSONRPCResponse(id=1, result={}), version) == HTTPStatus.OK

@@ -562,30 +562,31 @@ class TestResponseWaitsForHandler:
             ["notifications/message", "notifications/message", None],
         )
 
-    async def test_silent_request_opens_the_stream_after_the_interval(self, short_interval: float) -> None:
+    @pytest.mark.usefixtures("short_interval")
+    async def test_silent_request_opens_the_stream_after_the_interval(self) -> None:
         """A tool that sends nothing within the interval gets an SSE stream, then its result on it."""
+        release = asyncio.Event()
         mcp = AiohttpMCP()
 
         @mcp.tool()
         async def slow() -> str:
-            """Finish after the interval, without a notification"""
-            await asyncio.sleep(short_interval * 4)
+            """Finish once released, without a notification"""
+            await release.wait()
             return "done"
 
         app = build_mcp_app(mcp, path=TEST_PATH)
         async with TestClient(TestServer(app)) as http:
-            response = await http.post(TEST_PATH, json=tools_call("slow"), headers=rpc_headers(None))
-            headers_at = asyncio.get_running_loop().time()
+            async with asyncio.timeout(5.0):
+                # The headers arrive while the tool still waits
+                response = await http.post(TEST_PATH, json=tools_call("slow"), headers=rpc_headers(None))
+            release.set()
             messages = await response_messages(response)
-            body_at = asyncio.get_running_loop().time()
 
         assert (response.status, response.content_type, messages) == (
             HTTPStatus.OK,
             CONTENT_TYPE_SSE,
             [{"jsonrpc": "2.0", "id": 1, "result": DONE}],
         )
-        # The headers went out before the tool finished
-        assert body_at - headers_at >= short_interval
 
     async def test_cancelled_sender_does_not_cancel_the_stream(self) -> None:
         """A task that notifies and is cancelled while the stream opens leaves the stream to the other messages."""

@@ -27,6 +27,7 @@ RESOURCE_NOT_FOUND: int = -32002
 # 2026-07-28 error codes; UnsupportedProtocolVersion was renumbered from -32004
 # (see https://modelcontextprotocol.io/specification/2026-07-28/changelog)
 HEADER_MISMATCH: int = -32020
+MISSING_REQUIRED_CLIENT_CAPABILITY: int = -32021
 UNSUPPORTED_PROTOCOL_VERSION: int = -32022
 
 
@@ -86,8 +87,12 @@ VERSION_RULES: dict[str, VersionRules] = {
         structured_output=StructuredOutput.ANY,
         ping=False,
         # Streamable HTTP, Protocol Version Header: "If the server does not implement the requested RPC method, it
-        # **MUST** respond with `404 Not Found`". -32021 gets 400 (Basic, `_meta`) once something returns it (#190)
-        error_statuses={METHOD_NOT_FOUND: HTTPStatus.NOT_FOUND},
+        # **MUST** respond with `404 Not Found`". Basic, `_meta`: for a MissingRequiredClientCapabilityError "On
+        # HTTP, the response status **MUST** be `400 Bad Request`"; nothing returns it yet (#190)
+        error_statuses={
+            METHOD_NOT_FOUND: HTTPStatus.NOT_FOUND,
+            MISSING_REQUIRED_CLIENT_CAPABILITY: HTTPStatus.BAD_REQUEST,
+        },
     ),
     "2025-11-25": _LEGACY,
     "2025-06-18": _LEGACY,
