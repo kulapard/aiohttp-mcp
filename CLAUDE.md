@@ -19,7 +19,7 @@ This is a Python library (requires Python 3.11+) that provides Model Context Pro
 
 ### Runtime Dependencies
 
-Only 3 runtime dependencies: `aiohttp`, `aiohttp-sse` (>= 3.0), `pydantic`
+Only 3 runtime dependencies: `aiohttp` (>= 3.11.0), `aiohttp-sse` (>= 3.0), `pydantic` (>= 2.11.0)
 
 ### Key Components
 
@@ -291,6 +291,7 @@ See `examples/server_context.py` for a complete example showing shared state via
 - Test utilities are in `tests/utils.py`
 - Admission rules are tested in-process through `admit` in `tests/test_admission.py`, one table row per rule on a real `web.Request`; add a rule there as a row, not as a transport test. Batches are tested through `StreamableHTTPEndpoint` in `tests/test_batch.py`. Transport and HTTP tests keep one test per kind of decision (admitted, refused before parse, refused after parse) to check the wiring
 - Run individual test files: `uv run pytest tests/test_<module>.py`
+- The CI job `test-floors` runs the suite on Python 3.11 with the lowest `aiohttp`, `aiohttp-sse` and `pydantic` that `pyproject.toml` allows (`uv pip compile --resolution lowest-direct`), leaving out `mcp` and `tests/test_mcp_client_interop.py`, and fails if a resolved version is not the declared lower bound (a yanked release, say). A change that needs a newer release raises that lower bound. Reproduce it in a separate venv with `uv pip`, as the job does, compiling into a new file, since `uv pip compile -o` keeps the pins of an existing one: `uv sync` and a plain `uv run` resolve the dev group, and its `mcp` lifts pydantic above the floor
 - `mcp` package (>= 2.3) is a dev dependency used only as a client: `tests/test_mcp_client_interop.py` drives the server with `mcp.Client` over real HTTP, and `examples/client.py` uses it
 - Disconnect tests (`tests/test_disconnect.py`) run on `web.AppRunner` defaults and with `handler_cancellation=True`, and close a raw socket
 - Raw 2026-07-28 requests in tests get `Mcp-Method` and `Mcp-Name` from `rpc_headers(version, message)` in `tests/utils.py`
