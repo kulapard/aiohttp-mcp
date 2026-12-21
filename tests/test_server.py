@@ -1,104 +1,53 @@
 """Tests for MCPServer JSON-RPC dispatch engine.
 
-Tests the full dispatch loop using memory streams — the core of the
-native MCP protocol implementation.
+Tests MCPServer.handle_request, which handles one JSON-RPC request and returns its response.
 """
 
-import asyncio
-import logging
 from typing import Any
 
 import pytest
 
-from aiohttp_mcp.protocol.context import Context
-from aiohttp_mcp.protocol.messages import ServerMessageMetadata, SessionMessage
+from aiohttp_mcp.protocol.context import Context, get_current_context
 from aiohttp_mcp.protocol.models import (
+    DEFAULT_NEGOTIATED_VERSION,
     INTERNAL_ERROR,
     INVALID_PARAMS,
     LATEST_PROTOCOL_VERSION,
     METHOD_NOT_FOUND,
     RESOURCE_NOT_FOUND,
     JSONRPCError,
-    JSONRPCMessage,
     JSONRPCNotification,
     JSONRPCRequest,
     JSONRPCResponse,
 )
 from aiohttp_mcp.protocol.registry import Registry
 from aiohttp_mcp.protocol.server import MCPServer
-from aiohttp_mcp.protocol.streams import create_memory_stream
 
 
 async def _run_request_with_notifications(
-    server: MCPServer, request: JSONRPCRequest
+    server: MCPServer, request: JSONRPCRequest, version: str = DEFAULT_NEGOTIATED_VERSION
 ) -> tuple[dict[str, Any], list[JSONRPCNotification]]:
-    """Helper: send a request and return (response_result, notifications)."""
-    read_writer, read_reader = create_memory_stream(0)  # type: ignore[var-annotated]
-    write_writer, write_reader = create_memory_stream(0)  # type: ignore[var-annotated]
-
-    msg = SessionMessage(message=JSONRPCMessage(root=request))
-    await read_writer.send(msg)
-    await read_writer.aclose()
-
-    server_task = asyncio.create_task(server.run(read_reader, write_writer))
-
-    result: dict[str, Any] = {}
+    """Helper: handle a request and return (response_result, notifications)."""
     notifications: list[JSONRPCNotification] = []
-    try:
-        async with asyncio.timeout(5.0):
-            async for session_msg in write_reader:
-                root = session_msg.message.root
-                if isinstance(root, JSONRPCNotification):
-                    notifications.append(root)
-                elif isinstance(root, JSONRPCResponse):
-                    result = root.result
-                    break
-                elif isinstance(root, JSONRPCError):
-                    result = {"_error": root.error.model_dump()}
-                    break
-    finally:
-        server_task.cancel()
-        try:
-            await server_task
-        except asyncio.CancelledError:
-            pass
 
-    return result, notifications
+    async def send(notification: JSONRPCNotification) -> None:
+        notifications.append(notification)
+
+    response = await server.handle_request(request, version, send_notification=send)
+    return _result(response), notifications
 
 
 async def _run_request(
-    server: MCPServer, request: JSONRPCRequest, metadata: ServerMessageMetadata | None = None
+    server: MCPServer, request: JSONRPCRequest, version: str = DEFAULT_NEGOTIATED_VERSION
 ) -> dict[str, Any]:
-    """Helper: send a single request through the server and return the response result."""
-    read_writer, read_reader = create_memory_stream(0)  # type: ignore[var-annotated]
-    write_writer, write_reader = create_memory_stream(0)  # type: ignore[var-annotated]
+    """Helper: handle a single request and return the response result."""
+    return _result(await server.handle_request(request, version))
 
-    msg = SessionMessage(message=JSONRPCMessage(root=request), metadata=metadata)
-    await read_writer.send(msg)
-    await read_writer.aclose()
 
-    server_task = asyncio.create_task(server.run(read_reader, write_writer))
-
-    # Collect the first response/error (with timeout to avoid hangs)
-    result: dict[str, Any] = {}
-    try:
-        async with asyncio.timeout(5.0):
-            async for session_msg in write_reader:
-                root = session_msg.message.root
-                if isinstance(root, JSONRPCResponse):
-                    result = root.result
-                    break
-                if isinstance(root, JSONRPCError):
-                    result = {"_error": root.error.model_dump()}
-                    break
-    finally:
-        server_task.cancel()
-        try:
-            await server_task
-        except asyncio.CancelledError:
-            pass
-
-    return result
+def _result(response: JSONRPCResponse | JSONRPCError) -> dict[str, Any]:
+    if isinstance(response, JSONRPCError):
+        return {"_error": response.error.model_dump()}
+    return response.result
 
 
 @pytest.fixture
@@ -189,7 +138,7 @@ class TestPing:
         result = await _run_request(
             server,
             JSONRPCRequest(id=1, method="ping"),
-            ServerMessageMetadata(served_version="2026-07-28"),
+            "2026-07-28",
         )
         assert result == {
             "resultType": "complete",
@@ -242,6 +191,15 @@ class TestToolsCall:
         )
         assert result["isError"] is False
         assert "request_id=42" in result["content"][0]["text"]
+
+    async def test_context_is_unset_after_the_request(self, server: MCPServer) -> None:
+        """The request runs in the caller's task: its context must not outlive it there."""
+        await _run_request(
+            server, JSONRPCRequest(id=42, method="tools/call", params={"name": "context_tool", "arguments": {}})
+        )
+
+        with pytest.raises(ValueError, match="No MCP context is currently set"):
+            get_current_context()
 
 
 class TestResources:
@@ -373,7 +331,7 @@ class TestPrompts:
         result = await _run_request(
             server,
             JSONRPCRequest(id=1, method="prompts/get", params=params),
-            ServerMessageMetadata(served_version=version),
+            version,
         )
         assert result == {"_error": {"code": INVALID_PARAMS, "message": message, "data": None}}
 
@@ -389,7 +347,7 @@ class TestPrompts:
         result = await _run_request(
             server,
             JSONRPCRequest(id=1, method="prompts/get", params={"name": "broken", "arguments": {"x": "a"}}),
-            ServerMessageMetadata(served_version=version),
+            version,
         )
         assert result["_error"]["code"] == INTERNAL_ERROR
 
@@ -422,55 +380,9 @@ class TestMethodNotFound:
         assert result["_error"]["code"] == METHOD_NOT_FOUND
 
 
-class TestNotifications:
-    async def test_initialized_notification_accepted(self, server: MCPServer) -> None:
-        """Notifications should not produce a response."""
-        read_writer, read_reader = create_memory_stream(0)  # type: ignore[var-annotated]
-        write_writer, write_reader = create_memory_stream(0)  # type: ignore[var-annotated]
-
-        notif = JSONRPCNotification(method="notifications/initialized")
-        msg = SessionMessage(message=JSONRPCMessage(root=notif))
-        await read_writer.send(msg)
-        await read_writer.aclose()
-
-        server_task = asyncio.create_task(server.run(read_reader, write_writer))
-
-        # Give the server a moment to process, then cancel
-        await asyncio.sleep(0.05)
-        server_task.cancel()
-        try:
-            await server_task
-        except asyncio.CancelledError:
-            pass
-
-        # No response should be produced for notifications
-        assert write_reader._queue.empty()
-
-
-class TestExceptionFromStream:
-    async def test_exception_in_stream_is_handled(self, server: MCPServer) -> None:
-        """Exceptions received from the read stream should be logged, not crash."""
-        read_writer, read_reader = create_memory_stream(0)  # type: ignore[var-annotated]
-        write_writer, write_reader = create_memory_stream(0)  # type: ignore[var-annotated]
-
-        await read_writer.send(RuntimeError("stream error"))
-        await read_writer.aclose()
-
-        server_task = asyncio.create_task(server.run(read_reader, write_writer))
-
-        await asyncio.sleep(0.05)
-        server_task.cancel()
-        try:
-            await server_task
-        except asyncio.CancelledError:
-            pass
-
-        assert write_reader._queue.empty()
-
-
 class TestContextNotifications:
     async def test_tool_can_send_log_notification(self, server: MCPServer) -> None:
-        """Tools using ctx.info() should produce notifications on the write stream."""
+        """Tools using ctx.info() send their notifications before the request's response."""
         registry = server.registry
 
         async def logging_tool(ctx: Context) -> str:
@@ -479,45 +391,35 @@ class TestContextNotifications:
 
         registry.register_tool(logging_tool)
 
-        read_writer, read_reader = create_memory_stream(0)  # type: ignore[var-annotated]
-        write_writer, write_reader = create_memory_stream(0)  # type: ignore[var-annotated]
-
-        await read_writer.send(
-            SessionMessage(
-                message=JSONRPCMessage(
-                    root=JSONRPCRequest(id=1, method="tools/call", params={"name": "logging_tool", "arguments": {}})
-                )
-            )
+        result, notifications = await _run_request_with_notifications(
+            server, JSONRPCRequest(id=1, method="tools/call", params={"name": "logging_tool", "arguments": {}})
         )
-        await read_writer.aclose()
 
-        server_task = asyncio.create_task(server.run(read_reader, write_writer))
+        assert result["content"] == [{"type": "text", "text": "done"}]
+        assert [(n.method, n.params) for n in notifications] == [
+            ("notifications/message", {"level": "info", "data": "Processing request"})
+        ]
 
-        messages: list[SessionMessage] = []
-        got_response = False
-        async for session_msg in write_reader:
-            messages.append(session_msg)
-            if isinstance(session_msg.message.root, JSONRPCResponse):
-                got_response = True
-                break
+    async def test_without_a_sender_notifications_are_dropped(self, server: MCPServer) -> None:
+        """A JSON response carries no notifications: the tool's go nowhere and the tool still succeeds."""
 
-        server_task.cancel()
-        try:
-            await server_task
-        except asyncio.CancelledError:
-            pass
+        async def logging_tool(ctx: Context) -> str:
+            await ctx.info("Processing request")
+            await ctx.report_progress(1, 2)
+            return "done"
 
-        assert got_response
-        roots = [m.message.root for m in messages]
-        notifications = [r for r in roots if isinstance(r, JSONRPCNotification)]
-        responses = [r for r in roots if isinstance(r, JSONRPCResponse)]
+        server.registry.register_tool(logging_tool)
 
-        assert len(responses) == 1
-        assert len(notifications) >= 1
-        assert notifications[0].method == "notifications/message"
-        assert notifications[0].params is not None
-        assert notifications[0].params["level"] == "info"
-        assert notifications[0].params["data"] == "Processing request"
+        result = await _run_request(
+            server,
+            JSONRPCRequest(
+                id=1,
+                method="tools/call",
+                params={"name": "logging_tool", "arguments": {}, "_meta": {"progressToken": 1}},
+            ),
+        )
+
+        assert (result["content"], result["isError"]) == ([{"type": "text", "text": "done"}], False)
 
     @pytest.mark.parametrize("level", ["debug", "info", "warning", "error"])
     async def test_all_log_levels(self, server: MCPServer, level: str) -> None:
@@ -638,41 +540,3 @@ class TestContextNotifications:
         assert notifications[0].params["progress"] == 75
         assert "total" not in notifications[0].params
         assert "message" not in notifications[0].params
-
-    async def test_tool_runs_to_completion_after_its_write_stream_closes(
-        self, server: MCPServer, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """Terminating the transport after its request closes the write stream while the tool still runs."""
-        entered = asyncio.Event()
-        release = asyncio.Event()
-        finished: list[str] = []
-
-        async def notifying_tool(ctx: Context) -> str:
-            entered.set()
-            await release.wait()
-            await ctx.info("still working")
-            await ctx.report_progress(1, 2)
-            finished.append("notifying_tool")
-            return "done"
-
-        server.registry.register_tool(notifying_tool)
-
-        read_writer, read_reader = create_memory_stream(0)  # type: ignore[var-annotated]
-        write_writer, _write_reader = create_memory_stream(0)  # type: ignore[var-annotated]
-        server_task = asyncio.create_task(server.run(read_reader, write_writer))
-        await read_writer.send(
-            SessionMessage(
-                message=JSONRPCMessage(
-                    root=JSONRPCRequest(id=1, method="tools/call", params={"name": "notifying_tool", "arguments": {}})
-                )
-            )
-        )
-        await entered.wait()
-        await write_writer.aclose()
-        release.set()
-        await read_writer.aclose()
-        async with asyncio.timeout(5.0):
-            await server_task
-
-        warnings = [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING]
-        assert (finished, warnings) == (["notifying_tool"], [])

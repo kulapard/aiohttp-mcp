@@ -1,18 +1,15 @@
 """Native MCP JSON-RPC dispatch engine.
 
-Replaces mcp.server.lowlevel.Server - reads SessionMessage from a stream,
-dispatches to handlers, and writes responses back.
+Replaces mcp.server.lowlevel.Server: handles one JSON-RPC request and returns its response.
 """
 
-import asyncio
 import logging
-from typing import Any
+from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING, Any
 
-from .context import Context, RequestContext, set_current_context
-from .messages import ServerMessageMetadata, SessionMessage
+from .context import Context, RequestContext, reset_current_context, set_current_context
 from .models import (
     CACHEABLE_METHODS,
-    DEFAULT_NEGOTIATED_VERSION,
     HANDSHAKE_PROTOCOL_VERSIONS,
     INTERNAL_ERROR,
     INVALID_PARAMS,
@@ -27,7 +24,6 @@ from .models import (
     Implementation,
     InitializeResult,
     JSONRPCError,
-    JSONRPCMessage,
     JSONRPCNotification,
     JSONRPCRequest,
     JSONRPCResponse,
@@ -37,17 +33,22 @@ from .models import (
     ToolsCapability,
 )
 from .registry import PromptArgumentError, PromptNotFoundError, Registry, ResourceNotFoundError, ToolError
-from .streams import ClosedStreamError, StreamReader, StreamWriter
+from .typedefs import RequestId
 from .versions import dump_for_version
 
+if TYPE_CHECKING:
+    from aiohttp.web import Request
+
 logger = logging.getLogger(__name__)
+
+# Where a request's notifications go while it runs
+NotificationSink = Callable[[JSONRPCNotification], Awaitable[None]]
 
 
 class MCPServer:
     """Native MCP protocol server with JSON-RPC dispatch.
 
-    Reads SessionMessage objects from a read stream, dispatches JSON-RPC
-    methods to registered handlers, and writes responses to a write stream.
+    Handles one JSON-RPC request at a time per call: the HTTP handler calls ``handle_request`` for each POST.
     """
 
     def __init__(
@@ -62,183 +63,61 @@ class MCPServer:
         self.instructions = instructions
         self.registry = registry or Registry()
 
-    async def run(  # noqa: C901
+    async def handle_request(
         self,
-        read_stream: StreamReader[SessionMessage | Exception],
-        write_stream: StreamWriter[SessionMessage],
-        raise_exceptions: bool = False,
-    ) -> None:
-        """Main dispatch loop - reads messages and dispatches to handlers."""
+        request: JSONRPCRequest,
+        served_version: str,
+        *,
+        http_request: "Request | None" = None,
+        send_notification: NotificationSink | None = None,
+    ) -> JSONRPCResponse | JSONRPCError:
+        """Handle one JSON-RPC request at ``served_version`` and return its response.
 
-        async def send_response(
-            msg: JSONRPCResponse | JSONRPCError,
-            metadata: ServerMessageMetadata | None = None,
-        ) -> None:
-            session_msg = SessionMessage(
-                message=JSONRPCMessage(root=msg),
-                metadata=metadata,
-            )
-            try:
-                await write_stream.send(session_msg)
-            except ClosedStreamError:
-                logger.debug("Client disconnected before the response for id=%s was sent", msg.id)
+        The request's notifications, such as a tool's ``ctx.info()``, go to ``send_notification`` while it runs;
+        without one they are dropped. ``http_request`` is passed through to the tool's context.
+        """
+        request_id = request.id
+        method = request.method
+        params = request.params or {}
 
-        async def send_error(
-            request_id: str | int,
-            code: int,
-            message: str,
-            metadata: ServerMessageMetadata | None = None,
-            data: Any | None = None,
-        ) -> None:
-            await send_response(
-                JSONRPCError(
-                    id=request_id,
-                    error=ErrorData(code=code, message=message, data=data),
+        try:
+            if method == "initialize":
+                result, _ = self._handle_initialize(params)
+                return JSONRPCResponse(id=request_id, result=result)
+
+            if method == "ping":
+                return JSONRPCResponse(id=request_id, result=self._with_modern_fields({}, method, served_version))
+
+            async def _send_notification(method_name: str, notification_params: dict[str, Any] | None) -> None:
+                if send_notification is not None:
+                    await send_notification(JSONRPCNotification(method=method_name, params=notification_params))
+
+            ctx: Context = Context(
+                RequestContext(
+                    request_id=request_id,
+                    request=http_request,
+                    protocol_version=served_version,
+                    progress_token=_progress_token(params),
                 ),
-                metadata=metadata,
+                send_notification=_send_notification,
+                read_resource=self.registry.read_resource,
             )
-
-        async def handle_message(session_message: SessionMessage) -> None:  # noqa: C901
-            message = session_message.message
-            http_request = None
-            served_version = None
-            if session_message.metadata and isinstance(session_message.metadata, ServerMessageMetadata):
-                http_request = session_message.metadata.request
-                served_version = session_message.metadata.served_version
-
-            root = message.root
-
-            # Handle notifications (no response needed)
-            if isinstance(root, JSONRPCNotification):
-                if root.method == "notifications/initialized":
-                    logger.debug("Client sent initialized notification")
-                elif root.method == "notifications/cancelled":
-                    logger.debug("Received cancellation notification")
-                else:
-                    logger.debug("Received notification: %s", root.method)
-                return
-
-            # Handle responses from client (rare, for server-initiated requests)
-            if isinstance(root, JSONRPCResponse | JSONRPCError):
-                logger.debug("Received client response/error for id=%s", root.id)
-                return
-
-            # Handle requests
-            if not isinstance(root, JSONRPCRequest):
-                return
-
-            request_id = root.id
-            method = root.method
-            params = root.params or {}
-
-            # Build response metadata
-            response_metadata = ServerMessageMetadata(
-                related_request_id=request_id,
-                request=http_request,
-            )
-
+            token = set_current_context(ctx)
             try:
-                if method == "initialize":
-                    result, _ = self._handle_initialize(params)
-                    await send_response(
-                        JSONRPCResponse(id=request_id, result=result),
-                        metadata=response_metadata,
-                    )
-                    return
+                result = await self._dispatch(method, params, served_version)
+            finally:
+                reset_current_context(token)
+            return JSONRPCResponse(id=request_id, result=self._with_modern_fields(result, method, served_version))
 
-                # A message from outside a transport carries no served version
-                version = served_version or DEFAULT_NEGOTIATED_VERSION
-
-                if method == "ping":
-                    await send_response(
-                        JSONRPCResponse(
-                            id=request_id,
-                            result=self._with_modern_fields({}, method, version),
-                        ),
-                        metadata=response_metadata,
-                    )
-                    return
-
-                # Set context for tool/resource/prompt calls
-                async def _send_notification(method_name: str, params: dict[str, Any] | None) -> None:
-                    notif = JSONRPCNotification(method=method_name, params=params)
-                    msg = SessionMessage(
-                        message=JSONRPCMessage(root=notif),
-                        metadata=ServerMessageMetadata(related_request_id=request_id),
-                    )
-                    try:
-                        await write_stream.send(msg)
-                    except ClosedStreamError:
-                        # A terminated transport closes the stream while its tools run on: the tool must not fail for it
-                        logger.debug("Client disconnected before %s for id=%s was sent", method_name, request_id)
-
-                ctx: Context = Context(
-                    RequestContext(
-                        request_id=request_id,
-                        request=http_request,
-                        protocol_version=version,
-                        progress_token=_progress_token(params),
-                    ),
-                    send_notification=_send_notification,
-                    read_resource=self.registry.read_resource,
-                )
-                set_current_context(ctx)
-
-                try:
-                    result = await self._dispatch(method, params, version)
-                    await send_response(
-                        JSONRPCResponse(id=request_id, result=self._with_modern_fields(result, method, version)),
-                        metadata=response_metadata,
-                    )
-                finally:
-                    set_current_context(None)
-
-            except _MethodNotFoundError as e:
-                await send_error(
-                    request_id,
-                    METHOD_NOT_FOUND,
-                    str(e),
-                    metadata=response_metadata,
-                )
-
-            except _InvalidParamsError as e:
-                await send_error(
-                    request_id,
-                    INVALID_PARAMS,
-                    str(e),
-                    metadata=response_metadata,
-                )
-
-            except _ResourceNotFoundError as e:
-                await send_error(
-                    request_id,
-                    e.code,
-                    str(e),
-                    metadata=response_metadata,
-                    data={"uri": e.uri},
-                )
-
-            except Exception as e:
-                logger.exception("Error handling request %s: %s", method, e)
-                if raise_exceptions:
-                    raise
-                await send_error(
-                    request_id,
-                    INTERNAL_ERROR,
-                    str(e),
-                    metadata=response_metadata,
-                )
-
-        # Main message loop
-        async with asyncio.TaskGroup() as tg:
-            async for message in read_stream:
-                if isinstance(message, Exception):
-                    logger.error("Received exception from stream: %s", message)
-                    if raise_exceptions:
-                        raise message
-                    continue
-
-                tg.create_task(handle_message(message))
+        except _MethodNotFoundError as e:
+            return _error(request_id, METHOD_NOT_FOUND, str(e))
+        except _InvalidParamsError as e:
+            return _error(request_id, INVALID_PARAMS, str(e))
+        except _ResourceNotFoundError as e:
+            return _error(request_id, e.code, str(e), data={"uri": e.uri})
+        except Exception as e:
+            logger.exception("Error handling request %s: %s", method, e)
+            return _error(request_id, INTERNAL_ERROR, str(e))
 
     def _server_info_dict(self, version: str) -> dict[str, Any]:
         """Server identity, serialized for the given protocol version."""
@@ -398,6 +277,10 @@ class MCPServer:
                 "content": [{"type": "text", "text": str(e)}],
                 "isError": True,
             }
+
+
+def _error(request_id: RequestId, code: int, message: str, data: Any = None) -> JSONRPCError:
+    return JSONRPCError(id=request_id, error=ErrorData(code=code, message=message, data=data))
 
 
 class _MethodNotFoundError(Exception):

@@ -175,6 +175,11 @@ def set_current_context(ctx: Context | None) -> contextvars.Token[Context | None
     return _current_context.set(ctx)
 
 
+def reset_current_context(token: contextvars.Token[Context | None]) -> None:
+    """Restore the context that was current before ``set_current_context`` returned ``token``."""
+    _current_context.reset(token)
+
+
 def find_context_kwarg(fn: Callable[..., Any]) -> str | None:
     """Find the parameter name typed as Context in a function signature."""
     try:

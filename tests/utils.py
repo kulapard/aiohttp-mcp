@@ -1,10 +1,13 @@
+import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 from aiohttp import web
 from pydantic import AnyUrl, BaseModel
 
+import aiohttp_mcp
 from aiohttp_mcp import AiohttpMCP
 from aiohttp_mcp.protocol.models import (
     CLIENT_CAPABILITIES_META_KEY,
@@ -141,3 +144,14 @@ def register_mcp_resources(mcp: AiohttpMCP) -> None:
     def echo_prompt(message: str) -> str:
         """Create an echo prompt"""
         return f"Please process this message: {message}"
+
+
+def library_tasks() -> list[asyncio.Task[Any]]:
+    """The running tasks whose coroutine is library code: the library starts none of its own."""
+    package = Path(aiohttp_mcp.__file__).parent
+    return [
+        task
+        for task in asyncio.all_tasks()
+        if (code := getattr(task.get_coro(), "cr_code", None)) is not None
+        and Path(code.co_filename).is_relative_to(package)
+    ]

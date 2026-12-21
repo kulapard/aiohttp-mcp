@@ -1,7 +1,6 @@
 import logging
 from collections.abc import Callable
 from typing import Any
-from unittest.mock import MagicMock
 
 import pytest
 from aiohttp import web
@@ -83,17 +82,6 @@ async def test_app_builder_path_property() -> None:
     mcp = AiohttpMCP()
     app_builder = AppBuilder(mcp=mcp, path="/custom/path")
     assert app_builder.path == "/custom/path"
-
-
-async def test_streamable_handler_without_initialization() -> None:
-    """Test streamable HTTP handler when session manager is not running."""
-    mcp = AiohttpMCP()
-    app_builder = AppBuilder(mcp=mcp, path=TEST_PATH)
-
-    mock_request = MagicMock(spec=web.Request)
-
-    with pytest.raises(RuntimeError, match="Task group is not initialized"):
-        await app_builder.streamable_http_handler(mock_request)
 
 
 async def test_setup_routes_with_empty_path() -> None:
