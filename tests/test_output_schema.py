@@ -11,7 +11,7 @@ import math
 import sys
 import types
 from collections.abc import Callable, Iterable, Sequence
-from typing import Annotated, Any, Literal, TypedDict, cast
+from typing import Annotated, Any, Generic, Literal, TypedDict, TypeVar, cast
 
 import pytest
 import typing_extensions
@@ -35,7 +35,7 @@ from aiohttp_mcp.protocol.registry import Registry, ToolError, _build_output_ada
 from .utils import CONTENT_BLOCKS, MAYBE_COUNT_SCHEMA, NODE_SCHEMA, RESOURCE_LINK_AS_TEXT, Node, content_block_tool
 
 if sys.version_info >= (3, 12):
-    from typing import TypeAliasType, TypeVar
+    from typing import TypeAliasType
 
 # -- Test models --
 
@@ -601,7 +601,7 @@ async def test_alias_of_a_name_defined_nowhere_is_refused_at_registration() -> N
     tool_fn.__annotations__["return"] = namespace["Alias"]
     registry = Registry()
 
-    with pytest.raises(InvalidSignature, match="'MissingName' in the return annotation of 'alias'"):
+    with pytest.raises(InvalidSignature, match="return annotation of 'alias': name 'MissingName' is not defined"):
         registry.register_tool(tool_fn, name="alias")
     assert await registry.list_tools() == []
 
@@ -779,7 +779,7 @@ async def test_forward_reference_to_a_name_defined_nowhere_is_refused_at_registr
     exec("async def nowhere() -> Annotated['Nowhere', 'note']:\n    return 'hi'\n", namespace)
     registry = Registry()
 
-    with pytest.raises(InvalidSignature, match="'Nowhere' in the return annotation of 'nowhere'"):
+    with pytest.raises(InvalidSignature, match="return annotation of 'nowhere': name 'Nowhere' is not defined"):
         registry.register_tool(namespace["nowhere"])
     assert await registry.list_tools() == []
 
@@ -889,6 +889,26 @@ class Tagged:
         return handler(int)
 
 
+class Titled:
+    """A generic whose first parameter is data its schema shows."""
+
+    def __class_getitem__(cls, item: Any) -> types.GenericAlias:
+        return types.GenericAlias(cls, item)
+
+    @classmethod
+    def __get_pydantic_core_schema__(cls, source: Any, handler: GetCoreSchemaHandler) -> CoreSchema:
+        return handler(Literal[repr(source.__args__[0])])
+
+
+class OnlyTitles(Titled):
+    """A ``Titled`` that checks its parameters when it is subscripted: none may be a class."""
+
+    def __class_getitem__(cls, item: Any) -> types.GenericAlias:
+        if any(isinstance(title, type) for title in item):
+            raise TypeError(f"{item!r} are not titles")
+        return types.GenericAlias(cls, item)
+
+
 class Dangling:
     """A type whose core schema refers to a definition nothing provides, so its adapter never completes."""
 
@@ -904,7 +924,13 @@ def tool_module(source: str) -> dict[str, Any]:
         "BaseModel": BaseModel,
         "ConfigDict": ConfigDict,
         "Dangling": Dangling,
+        "Generic": Generic,
+        "OnlyTitles": OnlyTitles,
+        "Literal": Literal,
+        "T": TypeVar("T"),
         "Tagged": Tagged,
+        "Titled": Titled,
+        "TypeAliasType": typing_extensions.TypeAliasType,
         "TypedDict": typing_extensions.TypedDict,
         "dataclass": dataclasses.dataclass,
     }
@@ -1093,7 +1119,7 @@ async def test_forward_reference_the_tool_module_cannot_resolve_is_refused_at_re
 ) -> None:
     registry = Registry()
 
-    with pytest.raises(InvalidSignature, match=f"'{unresolved}' in the return annotation of 'tool'"):
+    with pytest.raises(InvalidSignature, match=f"return annotation of 'tool': name '{unresolved}' is not defined"):
         registry.register_tool(tool_module(source)["own"], name="tool")
     assert await registry.list_tools() == []
 
@@ -1105,7 +1131,7 @@ async def test_forward_reference_of_a_callable_without_a_module_is_refused_at_re
     tool.__signature__ = signature  # type: ignore[attr-defined]
     registry = Registry()
 
-    with pytest.raises(InvalidSignature, match="'Icon' in the return annotation of 'tool'"):
+    with pytest.raises(InvalidSignature, match="return annotation of 'tool': name 'Icon' is not defined"):
         registry.register_tool(tool, name="tool")
 
 
@@ -1119,7 +1145,7 @@ async def test_forward_reference_to_a_class_defined_inside_a_function_is_refused
 
     registry = Registry()
 
-    with pytest.raises(InvalidSignature, match="'Local' in the return annotation of 'tool'"):
+    with pytest.raises(InvalidSignature, match="return annotation of 'tool': name 'Local' is not defined"):
         registry.register_tool(tool)
 
 
@@ -1128,7 +1154,7 @@ async def test_forward_reference_to_a_class_defined_below_the_tool_resolves_only
     namespace = tool_module("def own() -> list['Later']:\n    return [{'text': 'hi'}]\n")
     registry = Registry()
 
-    with pytest.raises(InvalidSignature, match="'Later' in the return annotation of 'own'"):
+    with pytest.raises(InvalidSignature, match="return annotation of 'own': name 'Later' is not defined"):
         registry.register_tool(namespace["own"])
     exec("class Later(TypedDict):\n    text: str\n", namespace)
     registry.register_tool(namespace["own"])
@@ -1144,7 +1170,7 @@ async def test_forward_reference_to_a_class_defined_below_the_tool_resolves_only
 def models_module(monkeypatch: pytest.MonkeyPatch, source: str) -> types.ModuleType:
     """A module ``models_of_217`` that tool modules import, with ``source`` run in it."""
     module = types.ModuleType("models_of_217")
-    vars(module)["TypedDict"] = typing_extensions.TypedDict
+    vars(module).update(tool_module(""))
     exec(source, vars(module))
     monkeypatch.setitem(sys.modules, module.__name__, module)
     return module
@@ -1186,8 +1212,164 @@ async def test_forward_reference_in_a_field_does_not_resolve_in_the_tool_module(
     namespace = tool_module(OWN_ICON + HOLDER_TOOL)
     registry = Registry()
 
-    with pytest.raises(InvalidSignature, match="'Icon' in the return annotation of 'own'"):
+    with pytest.raises(InvalidSignature, match="return annotation of 'own': name 'Icon' is not defined"):
         registry.register_tool(namespace["own"])
+
+
+# A generic another module defines, which the tool's annotation gives a string as its type argument
+BOXES = {
+    "alias": "Box = TypeAliasType('Box', list[T], type_params=(T,))\n",
+    "dataclass": "@dataclass\nclass Box(Generic[T]):\n    item: T\n",
+    "model": "class Box(BaseModel, Generic[T]):\n    item: T\n",
+}
+THEIR_PAYLOAD = "class Payload(TypedDict):\n    theirs: str\n\n"
+BOX_TOOL = (
+    "from models_of_217 import Box\n"
+    "\n"
+    "class Payload(TypedDict):\n"
+    "    own: int\n"
+    "\n"
+    "def own() -> {annotation}:\n"
+    "    return None\n"
+)
+OWN_PAYLOAD_SCHEMA = {
+    "properties": {"own": {"title": "Own", "type": "integer"}},
+    "required": ["own"],
+    "title": "Payload",
+    "type": "object",
+}
+
+
+BOX_ANNOTATIONS = {
+    "alone": "Box['Payload']",
+    "next-to-a-tag": "tuple[Tagged['blue!'], Box['Payload']]",
+    "optional": "tuple[Tagged['blue!'], Box['Payload'] | None]",
+    "annotated": "tuple[Tagged['blue!'], Annotated[Box['Payload'], 'note']]",
+}
+
+
+@pytest.mark.parametrize("annotation", list(BOX_ANNOTATIONS.values()), ids=list(BOX_ANNOTATIONS))
+@pytest.mark.parametrize("theirs", ["", THEIR_PAYLOAD], ids=["only-the-tool-has-payload", "both-have-payload"])
+@pytest.mark.parametrize("kind", list(BOXES))
+async def test_string_argument_of_a_generic_from_another_module_resolves_in_the_tool_module(
+    kind: str, theirs: str, annotation: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # pydantic alone would resolve the string in the module of the generic, or in the tool's only without the tag
+    models_module(monkeypatch, theirs + BOXES[kind])
+    registry = Registry()
+    registry.register_tool(tool_module(BOX_TOOL.format(annotation=annotation))["own"])
+
+    tools = await registry.list_tools("2026-07-28")
+    assert tools[0].outputSchema is not None
+    assert tools[0].outputSchema["$defs"]["Payload"] == OWN_PAYLOAD_SCHEMA
+
+
+TITLES = [
+    # get_type_hints cannot read the title, and nothing else reads it as a type
+    pytest.param("Titled['not a name!']", "'not a name!'", id="unreadable-string"),
+    pytest.param("Titled[None]", "None", id="not-a-string"),
+    # Icon is a class of the module, which OnlyTitles refuses in place of the string
+    pytest.param("OnlyTitles['Icon', 'not a name!']", "'Icon'", id="generic-that-refuses-the-resolved-class"),
+]
+
+
+@pytest.mark.parametrize(("titled", "title"), TITLES)
+async def test_argument_that_is_data_reaches_the_schema_hook_as_it_was_written(titled: str, title: str) -> None:
+    tool = f"def own() -> tuple[Tagged['blue!'], {titled}, Literal['Icon']]:\n    return 3, {title!r}, 'Icon'\n"
+    registry = Registry()
+    registry.register_tool(tool_module(OWN_ICON + tool)["own"])
+
+    tools = await registry.list_tools("2026-07-28")
+    assert tools[0].outputSchema is not None
+    assert tools[0].outputSchema["prefixItems"] == [
+        {"type": "integer"},
+        {"const": title, "type": "string"},
+        {"const": "Icon", "type": "string"},
+    ]
+
+
+async def test_annotated_metadata_is_not_evaluated_as_a_forward_reference() -> None:
+    tool = "def own() -> tuple[Tagged['blue!'], Annotated['Icon', 'seen.append(1)']]:\n    return 3, {'value': 1}\n"
+    namespace = tool_module(OWN_ICON + "seen = []\n\n" + tool)
+    registry = Registry()
+    registry.register_tool(namespace["own"])
+
+    tools = await registry.list_tools("2026-07-28")
+    assert tools[0].outputSchema == pair_schema(OWN_ICON_SCHEMA)
+    assert namespace["seen"] == []
+
+
+async def test_same_string_argument_of_a_generic_model_resolves_in_each_tool_module(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # pydantic makes one class of Box['Payload'], whichever module writes it
+    models_module(monkeypatch, BOXES["model"])
+    first = tool_module(BOX_TOOL.format(annotation="Box['Payload']"))
+    second = tool_module(BOX_TOOL.format(annotation="Box['Payload']").replace("own: int", "second: bool"))
+    registry = Registry()
+    registry.register_tool(first["own"], name="first")
+    registry.register_tool(second["own"], name="second")
+
+    schemas = {tool.name: tool.outputSchema or {} for tool in await registry.list_tools("2026-07-28")}
+    assert list(schemas["first"]["$defs"]["Payload"]["properties"]) == ["own"]
+    assert list(schemas["second"]["$defs"]["Payload"]["properties"]) == ["second"]
+
+
+async def test_string_argument_only_the_module_of_the_generic_can_resolve_resolves_there(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A limit: pydantic reads the string the tool's module cannot resolve in the module of the alias
+    models_module(monkeypatch, THEIR_PAYLOAD + BOXES["alias"])
+    source = "from models_of_217 import Box\n\ndef own() -> Box['Payload']:\n    return []\n"
+    registry = Registry()
+    registry.register_tool(tool_module(source)["own"])
+
+    tools = await registry.list_tools("2026-07-28")
+    assert tools[0].outputSchema is not None
+    assert list(tools[0].outputSchema["$defs"]["Payload"]["properties"]) == ["theirs"]
+
+
+@pytest.mark.parametrize("version", ["2025-11-25", "2026-07-28"])
+async def test_forward_reference_of_a_partialmethod_call_resolves_in_the_module_of_its_function(version: str) -> None:
+    # The function partialmethod puts in place of the method is defined in functools
+    source = (
+        "import functools\n"
+        "\n"
+        "class Payload(TypedDict):\n"
+        "    text: str\n"
+        "\n"
+        "class Own:\n"
+        "    def result(self, n: int) -> Annotated['Payload', 'note']:\n"
+        "        return {'text': 'hi'}\n"
+        "\n"
+        "    __call__ = functools.partialmethod(result, 1)\n"
+    )
+    registry = Registry()
+    registry.register_tool(tool_module(source)["Own"](), name="own")
+
+    tools = await registry.list_tools(version)
+    assert tools[0].outputSchema == text_schema("Payload")
+    assert await registry.call_tool_result("own", {}, version) == SCHEMA_ONLY_RESULT
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="type parameter syntax needs Python 3.12")
+async def test_forward_reference_to_a_type_parameter_of_the_tool_gets_the_schema_of_the_parameter() -> None:
+    quoted = tool_module("def own[Item]() -> list['Item']:\n    return [3]\n")["own"]
+    plain = tool_module("def own[Item]() -> list[Item]:\n    return [3]\n")["own"]
+    registry = Registry()
+    registry.register_tool(quoted, name="quoted")
+    registry.register_tool(plain, name="plain")
+
+    tools = await registry.list_tools("2026-07-28")
+    assert tools[0].outputSchema == tools[1].outputSchema == {"items": {}, "type": "array"}
+
+
+async def test_refusal_carries_the_message_of_a_name_error_without_a_name() -> None:
+    source = "def boom():\n    raise NameError('boom')\n\ndef own() -> list['boom()']:\n    return []\n"
+    registry = Registry()
+
+    with pytest.raises(InvalidSignature, match=r"^Unable to resolve the return annotation of 'own': boom$"):
+        registry.register_tool(tool_module(source)["own"])
 
 
 DEFERRED_BUILDS = {

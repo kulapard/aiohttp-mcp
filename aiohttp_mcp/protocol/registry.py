@@ -17,7 +17,7 @@ import typing
 import warnings
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Annotated, Any, Union, get_args, get_origin, get_type_hints
+from typing import Annotated, Any, ForwardRef, Literal, Union, get_args, get_origin, get_type_hints
 
 from pydantic import AnyUrl, BaseModel, PydanticUndefinedAnnotation, TypeAdapter
 
@@ -548,9 +548,11 @@ def _build_output_adapter(
     if sig.return_annotation is inspect.Parameter.empty:
         return None, None, None
 
-    # The module of the function the signature comes from: where the annotation's forward references resolve
-    namespace: dict[str, Any] = getattr(_signature_owner(fn), "__globals__", {})
-    annotation = _resolved_return_annotation(sig.return_annotation, namespace)
+    # The function the signature comes from: its module is where the annotation's forward references resolve
+    owner = _signature_owner(fn)
+    namespace: dict[str, Any] = getattr(owner, "__globals__", {})
+    type_params = {param.__name__: param for param in getattr(owner, "__type_params__", ())}
+    annotation = _resolved_return_annotation(sig.return_annotation, namespace, type_params)
     return_type = get_args(annotation)[0] if get_origin(annotation) is Annotated else annotation
     # structuredContent would only repeat the text the tool returns
     if _read_through(return_type, set()) in _TEXT_LIKE_TYPES:
@@ -561,7 +563,7 @@ def _build_output_adapter(
         schema = adapter.json_schema(mode="serialization")
     except PydanticUndefinedAnnotation as e:
         # Decision of 2026-12-21 (issue #217): refused, where it once got the schema of a name registry.py imports
-        raise InvalidSignature(f"Unable to resolve the name {e.name!r} in the return annotation of {name!r}") from e
+        raise InvalidSignature(f"Unable to resolve the return annotation of {name!r}: {e.message}") from e
     except Exception:
         logger.warning(
             "Could not generate outputSchema for '%s' with return annotation %r",
@@ -608,21 +610,56 @@ def _output_schema_at(td: ToolDef, version: str | None) -> dict[str, Any] | None
     return None
 
 
-def _resolved_return_annotation(annotation: Any, namespace: dict[str, Any]) -> Any:
+def _resolved_return_annotation(annotation: Any, namespace: dict[str, Any], type_params: dict[str, Any]) -> Any:
     """``annotation``, the return annotation of the tool's signature, with forward references resolved, metadata kept.
 
-    They resolve in ``namespace``, the globals of the function the signature comes from (``_signature_owner``).
-    ``annotation`` itself where ``get_type_hints`` cannot read it, whatever it raises: one string it cannot
-    evaluate fails the whole annotation, also a string pydantic never reads (``Tagged["1/0"]``), and
-    ``_type_adapter`` then resolves the others. Up to Python 3.13 equal
-    ``Annotated[...]`` expressions in different modules share one ``ForwardRef``, which keeps the
-    value it was first evaluated to. A ``localns`` that is not the module's globals makes
+    They resolve in ``namespace``, the globals of the function the signature comes from (``_signature_owner``),
+    and in its ``type_params``. ``get_type_hints`` fails for the whole annotation on one string it cannot
+    evaluate, whatever it raises, also on a string pydantic never reads (``Tagged["1/0"]``). The type
+    arguments are then resolved one by one, so that a string stays only where this namespace cannot
+    resolve it: pydantic would read ``Box["Payload"]`` in the module that defines ``Box``.
+
+    Up to Python 3.13 equal ``Annotated[...]`` expressions in different modules share one ``ForwardRef``,
+    which keeps the value it was first evaluated to. A ``localns`` that is not the module's globals makes
     ``get_type_hints`` evaluate it again, in that module.
     """
     return_only = types.SimpleNamespace(__annotations__={"return": annotation})
     with contextlib.suppress(Exception):
-        annotation = get_type_hints(return_only, namespace, {}, include_extras=True)["return"]
+        annotation = get_type_hints(return_only, namespace, type_params, include_extras=True)["return"]
+    subscription = _subscription(annotation)
+    if subscription is None:
+        return annotation
+    generic, arguments, metadata = subscription
+    resolved = tuple(
+        _resolved_return_annotation(argument, namespace, type_params)
+        if isinstance(argument, str | ForwardRef) or _subscription(argument)
+        else argument
+        for argument in arguments
+    )
+    if any(new is not old for new, old in zip(resolved, arguments, strict=True)):
+        key = (*resolved, *metadata)
+        with contextlib.suppress(Exception):  # a generic that does not take these arguments keeps its strings
+            annotation = generic[key if len(key) > 1 else key[0]]
     return annotation
+
+
+def _subscription(annotation: Any) -> tuple[Any, tuple[Any, ...], tuple[Any, ...]] | None:
+    """What ``annotation`` is a subscription of: the generic, its type arguments, and what follows them.
+
+    None for an annotation that has no type arguments: a class, a string, and ``Literal``, whose arguments
+    are values. The metadata of ``Annotated`` follows its one type argument. A generic pydantic model with
+    arguments is a class of its own, which keeps a string argument as it was written.
+    """
+    origin, arguments = get_origin(annotation), get_args(annotation)
+    model = getattr(annotation, "__pydantic_generic_metadata__", None) if isinstance(annotation, type) else None
+    if model and model["origin"]:
+        return model["origin"], model["args"], ()
+    if origin is None or origin is Literal:
+        return None
+    if origin is Annotated:
+        return Annotated, arguments[:1], arguments[1:]
+    # X | Y cannot be subscripted before Python 3.14, Union can
+    return Union if origin is types.UnionType else origin, arguments, ()
 
 
 def _type_adapter(annotation: Any, namespace: dict[str, Any]) -> TypeAdapter[Any]:
@@ -669,10 +706,11 @@ def _signature_owner(fn: Callable[..., Any]) -> Any:
     """The callable whose signature ``inspect.signature(fn)`` gives, so its module is where the annotations resolve.
 
     It follows what ``inspect.signature`` follows, in any order: ``__wrapped__``, the ``func`` of a
-    ``functools.partial``, and the ``__call__`` of a callable instance's class, a classmethod's function
-    included. Like ``inspect.signature`` it stops at an explicit ``__signature__``, and an object with a
-    ``__signature__`` of ``None`` ends only its ``__wrapped__`` chain. It also stops at an object it has
-    already passed, since ``__wrapped__`` may lead back to a partial it came from.
+    ``functools.partial`` or of the ``functools.partialmethod`` behind a function, and the ``__call__`` of a
+    callable instance's class, a classmethod's function included. Like ``inspect.signature`` it stops at an
+    explicit ``__signature__``, and an object with a ``__signature__`` of ``None`` ends only its
+    ``__wrapped__`` chain. It also stops at an object it has already passed, since ``__wrapped__`` may lead
+    back to a partial it came from.
     """
     owner: Any = fn
     seen: set[int] = set()  # ids of objects fn holds, so none is freed and reused during the walk
@@ -682,6 +720,8 @@ def _signature_owner(fn: Callable[..., Any]) -> Any:
             owner = owner.__wrapped__
         elif isinstance(owner, functools.partial):
             owner = owner.func
+        elif isinstance(method := _partialmethod(owner), functools.partialmethod):
+            owner = method.func
         elif inspect.isfunction(call := type(owner).__call__):
             owner = call
         elif inspect.ismethod(call):  # a classmethod __call__, bound to the class
@@ -689,6 +729,14 @@ def _signature_owner(fn: Callable[..., Any]) -> Any:
         else:
             break
     return owner
+
+
+def _partialmethod(function: Any) -> Any:
+    """The ``functools.partialmethod`` that put ``function`` in place of a method, or None.
+
+    ``functools`` names the attribute ``__partialmethod__`` from Python 3.13 and ``_partialmethod`` before.
+    """
+    return getattr(function, "__partialmethod__", getattr(function, "_partialmethod", None))
 
 
 def _returns_content_blocks(return_type: Any, core_schema: Mapping[str, Any]) -> bool:
