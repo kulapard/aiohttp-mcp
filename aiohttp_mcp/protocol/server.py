@@ -124,7 +124,7 @@ class MCPServer:
         """
         request_id = request.id
         try:
-            return await self._respond(request, served_version, http_request, send_notification, method_found)
+            return await self._answer(request, served_version, http_request, send_notification, method_found)
         except _MethodNotFoundError as e:
             return _error(request_id, METHOD_NOT_FOUND, str(e))
         except _InvalidParamsError as e:
@@ -135,7 +135,7 @@ class MCPServer:
             logger.exception("Error handling request %s: %s", request.method, e)
             return _error(request_id, INTERNAL_ERROR, str(e))
 
-    async def _respond(
+    async def _answer(
         self,
         request: JSONRPCRequest,
         served_version: str,
