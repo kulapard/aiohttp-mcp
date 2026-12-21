@@ -43,7 +43,7 @@ def tools_call(name: str, request_id: int = 1, **params: Any) -> dict[str, Any]:
     }
 
 
-def build_notifying_mcp() -> AiohttpMCP:
+def build_notifying_mcp(finished: asyncio.Event | None = None) -> AiohttpMCP:
     mcp = AiohttpMCP()
 
     @mcp.tool()
@@ -51,6 +51,8 @@ def build_notifying_mcp() -> AiohttpMCP:
         """Log twice and finish"""
         await ctx.info("one")
         await ctx.info("two")
+        if finished is not None:
+            finished.set()
         return "done"
 
     return mcp
@@ -104,11 +106,7 @@ class TestOneHandlerPerRequest:
             [
                 log_message("one"),
                 log_message("two"),
-                {
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "result": {"content": [{"type": "text", "text": "done"}], "isError": False},
-                },
+                {"jsonrpc": "2.0", "id": 1, "result": DONE},
             ],
         )
 
@@ -167,11 +165,7 @@ class TestOneHandlerPerRequest:
             response = await asyncio.wait_for(calling, 5)
             body = await response.json()
 
-        assert (cancel.status, response.status, body["result"]["content"]) == (
-            HTTPStatus.ACCEPTED,
-            HTTPStatus.OK,
-            [{"type": "text", "text": "done"}],
-        )
+        assert (cancel.status, response.status, body["result"]) == (HTTPStatus.ACCEPTED, HTTPStatus.OK, DONE)
 
     @pytest.mark.parametrize("json_response", [False, True])
     async def test_concurrent_requests_each_get_their_own_response(self, json_response: bool) -> None:
@@ -327,15 +321,7 @@ async def test_tool_runs_to_completion_after_client_closes_its_sse_stream(
 async def test_tool_runs_to_completion_when_the_client_stalls(caplog: pytest.LogCaptureFixture) -> None:
     """aiohttp-sse raises TimeoutError and aborts the connection when a write outlasts its send timeout."""
     finished = asyncio.Event()
-    mcp = AiohttpMCP()
-
-    @mcp.tool()
-    async def notifying(ctx: Context) -> str:
-        """Log twice and finish"""
-        await ctx.info("one")
-        await ctx.info("two")
-        finished.set()
-        return "done"
+    mcp = build_notifying_mcp(finished)
 
     async def stalled(self: EventSourceResponse, *args: Any, **kwargs: Any) -> None:
         raise TimeoutError

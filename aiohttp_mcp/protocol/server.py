@@ -61,9 +61,12 @@ class MCPServer:
         self.version = version
         self.instructions = instructions
         self.registry = registry or Registry()
-        # The versions the server serves: admission checks each request against this list, and server/discover
-        # returns it, so the two never differ
-        self.supported_versions: list[str] = list(SUPPORTED_PROTOCOL_VERSIONS)
+
+    @property
+    def supported_versions(self) -> list[str]:
+        """The versions the server serves: admission checks each request against them, and server/discover lists
+        them, so the two never differ."""
+        return SUPPORTED_PROTOCOL_VERSIONS
 
     async def handle_request(
         self,

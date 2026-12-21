@@ -10,6 +10,7 @@ carries ``resultType`` (issue #95) and the server's ``serverInfo`` in its
 import json
 from http import HTTPStatus
 from typing import Any
+from unittest.mock import PropertyMock, patch
 
 import pytest
 from aiohttp import web
@@ -17,6 +18,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from aiohttp_mcp import AiohttpMCP, build_mcp_app, get_current_context
 from aiohttp_mcp.protocol.models import GetPromptResult, PromptMessage, TextContent
+from aiohttp_mcp.protocol.server import MCPServer
 
 from .utils import PATH, request_meta, rpc_headers, rpc_params
 
@@ -270,10 +272,11 @@ async def test_discover_lists_the_versions_admission_serves() -> None:
     """2026-07-28, server/discover: supportedVersions are the versions the server supports, the same list a
     -32022 error gives in data.supported (Streamable HTTP, Protocol Version Header)."""
     mcp = AiohttpMCP(name="test-server")
-    mcp.server.supported_versions = ["2026-07-28", "2025-11-25"]
-    async with TestClient(TestServer(build_mcp_app(mcp, path=PATH, json_response=True))) as http:
-        _, discovered = await post(http, "server/discover", request_meta(MODERN), MODERN)
-        status, refused = await post(http, "tools/list", {}, "2025-06-18")
+    narrowed = PropertyMock(return_value=["2026-07-28", "2025-11-25"])
+    with patch.object(MCPServer, "supported_versions", narrowed):
+        async with TestClient(TestServer(build_mcp_app(mcp, path=PATH, json_response=True))) as http:
+            _, discovered = await post(http, "server/discover", request_meta(MODERN), MODERN)
+            status, refused = await post(http, "tools/list", {}, "2025-06-18")
 
     assert (status, refused["error"]["data"]["supported"]) == (HTTPStatus.BAD_REQUEST, ["2026-07-28", "2025-11-25"])
     assert discovered["result"]["supportedVersions"] == ["2026-07-28", "2025-11-25"]
