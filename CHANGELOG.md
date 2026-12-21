@@ -55,10 +55,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `resources/read` for a URI that matches no resource answers `-32002` (resource not found) with the URI in `data`, as MCP 2025-03-26 to 2025-11-25 define, instead of `-32603` (internal error). A request served at 2026-07-28 gets `-32602` (invalid params) with the same `data` (issue #126)
 - `resources/read` without a string `uri` answers `-32602` (invalid params) instead of looking up `""` or `"None"`
 - SSE responses to POST requests failed with `500 Internal Server Error` under `aiohttp-sse` 3.0
-- The `MCP-Protocol-Version` header selects the response shape of each request, and a request without it is served at `2025-03-26`. In 0.7.x stateless mode ignored the header and always answered in the 2025-11-25 shape
+- The `MCP-Protocol-Version` header selects the response shape of each request, and a request without it is served at `2025-03-26`. Stateless mode, which 1.0 removes, ignored the header and always answered in the 2025-11-25 shape
 - `resources/read` on a templated resource returned the template URI instead of the requested URI
 - An unsupported `MCP-Protocol-Version` header is now rejected on `initialize` too, and the 400 error echoes the request id
-- Header validation fell through on `aiohttp` < 3.10, where an error response is falsy: unsupported protocol versions reached the handler
+- The `MCP-Protocol-Version` check fell through on `aiohttp` < 3.10, where an error response is falsy: unsupported protocol versions reached the handler
 - Tools returning Pydantic models or dataclasses no longer produce ugly `str()` repr — they are serialized as proper JSON
 - A request whose `id` is `null`, a float, a boolean, a list or an object was dropped: the server answered `202 Accepted` with an empty body and never ran it, so the client got no response. The same held for such an `id` next to an `error` member (a `true` id became `1`), and a `method` that is not a string with a `null` id got `-32602`. It now gets `400 Bad Request` with `-32600` (Invalid Request) and no `id` in the error, at every version, since the spec requires a request's id to be a string or an integer and not null (issue #185)
 
