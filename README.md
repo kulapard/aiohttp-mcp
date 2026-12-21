@@ -20,7 +20,7 @@ Implements the MCP protocol natively — no heavy SDK dependencies. Only 3 runti
 - Native MCP protocol implementation: 2026-07-28 and the legacy versions 2025-11-25, 2025-06-18 and 2025-03-26 (see [Protocol 2026-07-28](#protocol-2026-07-28))
 - Streamable HTTP transport, with SSE streaming or JSON responses (see [Response Modes](#response-modes))
 - Easy integration with aiohttp web applications
-- Tool, Resource, and Prompt support with decorator-based registration
+- Tool, Resource, and Prompt support with decorator-based registration (see [Tools, Resources and Prompts](#tools-resources-and-prompts))
 - Shared state via `ctx.app` and per-request data via `ctx.request` (see [Context Access](#context-access))
 - No sessions: any instance of a multi-instance deployment can serve any request (see [No Sessions](#no-sessions))
 - `Origin` check against DNS rebinding, configured with `allowed_origins` (see [Allowed Origins](#allowed-origins))
@@ -131,6 +131,43 @@ if __name__ == "__main__":
 
 ## Usage
 
+Examples from here on that do not create their own `mcp` register on the `AiohttpMCP` of the [Quick Start](#quick-start) and use its imports.
+
+### Tools, Resources and Prompts
+
+A decorator on `AiohttpMCP` registers a function as a tool, a resource or a prompt, and its docstring becomes the description clients see unless the decorator gets a `description`:
+
+```python
+from aiohttp import web
+
+from aiohttp_mcp import AiohttpMCP, build_mcp_app
+
+mcp = AiohttpMCP()
+
+
+@mcp.tool()
+def add(a: int, b: int) -> int:
+    """Add two numbers."""
+    return a + b
+
+
+@mcp.resource("greeting://{name}")
+def greeting(name: str) -> str:
+    """A greeting for a name."""
+    return f"Hello, {name}!"
+
+
+@mcp.prompt()
+def review_code(code: str, language: str = "Python") -> str:
+    """Ask for a review of a piece of code."""
+    return f"Review this {language} code and list its bugs:\n\n{code}"
+
+
+web.run_app(build_mcp_app(mcp, path="/mcp"))
+```
+
+A tool's parameters, from their type hints, become its input schema. A resource URI with `{name}` in it is a template, whose parts fill the parameters of the same name. A prompt's parameters become its arguments, required when they have no default; a prompt that returns a string answers `prompts/get` with it as one user message, and one that returns a list of `PromptMessage` (`aiohttp_mcp.protocol.models`) with those messages.
+
 ### Server Name and Version
 
 `name` and `version`, the version of your server rather than of the MCP protocol, identify your server to clients:
@@ -206,15 +243,15 @@ mcp = AiohttpMCP()
 @mcp.resource("config://{service}")
 async def get_config(service: str) -> str:
     """Service configuration exposed as a resource."""
-    return load_config(service)
+    return load_config(service)  # load_config stands for your own code
 
 
 @mcp.tool()
-async def deploy(service: str) -> str:
-    """Deploy a service using its registered config."""
+async def deploy_config(service: str) -> str:
+    """Return the config a deployment of the service would use, read from its resource."""
     ctx = get_current_context()
-    config = await ctx.read_resource(f"config://{service}")
-    return f"Deployed {service} with {config}"
+    [config] = await ctx.read_resource(f"config://{service}")  # the resource's contents: one text item here
+    return f"{service} deploys with {config.text}"
 ```
 
 This calls back into the resource registry using the same URI that MCP clients use — tools only need the URI, not a direct reference to the resource function.
@@ -267,34 +304,123 @@ At every version, `str`, `bytes`, `None` and `Any` get no schema, since `structu
 
 In SSE mode (the default) a response waits for the request's first message. A result or an error goes out as one JSON object; a notification opens the SSE stream, which then carries the request's notifications and its result; a tool that sends nothing for 15 s gets the stream opened then, so that pings keep the connection alive. MCP clients accept either content type.
 
+With `json_response=True` the server answers a request with JSON alone, once the request has finished, and drops its notifications, so a tool's `ctx.info()` and `ctx.report_progress()` reach no client (for subscriptions and batches, see [Subscriptions](#subscriptions) and [Batches](#batches)). `setup_mcp_subapp()` and `AppBuilder` take the same argument:
+
+```python
+app = build_mcp_app(mcp, path="/mcp", json_response=True)
+```
+
+### Authentication
+
+The server checks no credentials. To require them, route the MCP path to a handler of your own that checks each request before it passes the request on:
+
+```python
+import hmac
+import os
+
+from aiohttp import web
+
+from aiohttp_mcp import AiohttpMCP, AppBuilder
+
+mcp = AiohttpMCP()
+app_builder = AppBuilder(mcp=mcp, path="/mcp")
+EXPECTED = f"Bearer {os.environ['MCP_TOKEN']}".encode()
+
+
+async def authenticated_handler(request: web.Request) -> web.StreamResponse:
+    """Pass the request to MCP only if it carries the bearer token in MCP_TOKEN."""
+    given = request.headers.get("Authorization", "").encode(errors="surrogateescape")
+    if not hmac.compare_digest(given, EXPECTED):
+        raise web.HTTPUnauthorized(headers={"WWW-Authenticate": "Bearer"})
+    return await app_builder.streamable_http_handler(request)
+
+
+app = web.Application()
+app.router.add_route("*", "/mcp", authenticated_handler)
+app_builder.end_requests_on_shutdown(app)  # see Shutdown
+web.run_app(app)
+```
+
+Tools read who called from `ctx.request` (see [Context Access](#context-access)). [`examples/server_auth.py`](https://github.com/kulapard/aiohttp-mcp/blob/master/examples/server_auth.py) checks a bearer token or an API key inside a tool instead, and reads the request's headers, cookies and client IP.
+
 ### Tools with Shared Resources
+
+A tool that uses a database, an HTTP client or another resource gets it from the application: create it once in `app.cleanup_ctx`, store it under a `web.AppKey`, and read it as `ctx.app[...]`. For the order in which a shutdown cancels tools and closes resources, see [Shutdown](#shutdown). [`examples/server_context.py`](https://github.com/kulapard/aiohttp-mcp/blob/master/examples/server_context.py) sets up a stand-in database pool, API client and configuration in `cleanup_ctx` and reads them in tools.
+
+State that must outlive a call goes into that store, keyed by what the request carries, such as a user ID in its headers: the server keeps nothing between requests (see [No Sessions](#no-sessions)). A client can send any header, so take the key from one that your authentication checks or sets (see [Authentication](#authentication)). A write that must finish even when the client cancels the request goes under `asyncio.shield()` (see [Cancellation](#cancellation)).
+
+A database tool that writes and reads a user's notes, with a pool from your database driver (`create_db_pool()` and the pool's `execute()`, `fetch()` and `close()` stand for its API):
+
+```python
+from collections.abc import AsyncIterator
+from typing import Any
+
+from aiohttp import web
+
+from aiohttp_mcp import AiohttpMCP, Context, build_mcp_app
+
+mcp = AiohttpMCP()
+db_pool: web.AppKey[Any] = web.AppKey("db_pool")
+
+
+async def database(app: web.Application) -> AsyncIterator[None]:
+    app[db_pool] = await create_db_pool()
+    yield
+    await app[db_pool].close()
+
+
+@mcp.tool()
+async def add_note(text: str, ctx: Context) -> str:
+    """Save a note for the user in the X-User-ID header."""
+    user_id = ctx.request.headers["X-User-ID"]
+    await ctx.app[db_pool].execute("INSERT INTO notes (user_id, text) VALUES ($1, $2)", user_id, text)
+    return "Note saved"
+
+
+@mcp.tool()
+async def list_notes(ctx: Context) -> list[str]:
+    """List the notes of the user in the X-User-ID header."""
+    user_id = ctx.request.headers["X-User-ID"]
+    rows = await ctx.app[db_pool].fetch("SELECT text FROM notes WHERE user_id = $1", user_id)
+    return [row["text"] for row in rows]
+
+
+app = build_mcp_app(mcp, path="/mcp")
+app.cleanup_ctx.append(database)
+```
+
+A tool that calls a third-party HTTP API, here PyPI's, through one `aiohttp.ClientSession` for the whole application:
 
 ```python
 from collections.abc import AsyncIterator
 
+import aiohttp
 from aiohttp import web
 
-from aiohttp_mcp import AiohttpMCP, build_mcp_app, get_current_context
+from aiohttp_mcp import AiohttpMCP, Context, build_mcp_app
 
 mcp = AiohttpMCP()
+http_session = web.AppKey("http_session", aiohttp.ClientSession)
+
+
+async def http_client(app: web.Application) -> AsyncIterator[None]:
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+        app[http_session] = session
+        yield
 
 
 @mcp.tool()
-async def secure_query(sql: str) -> str:
-    """Run a database query with auth validation."""
-    ctx = get_current_context()
-    db_pool = ctx.app["db_pool"]
-    return await db_pool.query(sql)
-
-
-async def startup(app: web.Application) -> AsyncIterator[None]:
-    app["db_pool"] = await create_db_pool()
-    yield
-    await app["db_pool"].close()
+async def latest_version(package: str, ctx: Context) -> str:
+    """Return the latest version of a package on PyPI."""
+    async with ctx.app[http_session].get(f"https://pypi.org/pypi/{package}/json") as response:
+        response.raise_for_status()
+        data = await response.json()
+    return str(data["info"]["version"])
 
 
 app = build_mcp_app(mcp, path="/mcp")
-app.cleanup_ctx.append(startup)
+app.cleanup_ctx.append(http_client)
+web.run_app(app)
 ```
 
 ### More Examples
@@ -355,6 +481,7 @@ background_tasks: set[asyncio.Task[str]] = set()
 
 @mcp.tool()
 async def place_order(item: str) -> str:
+    # save_order stands for your own coroutine that stores the order and returns its id
     save = asyncio.create_task(save_order(item))
     # asyncio keeps only a weak reference to a task: keep it until it ends
     background_tasks.add(save)
@@ -380,7 +507,7 @@ A 2026-07-28 client can open a subscription with `subscriptions/listen`. The ser
 
 A shutdown cancels every request still running, at every version: aiohttp cancels the handlers whose clients are still connected, and the application's clean-up then cancels the requests routed through it that ran on after their client had gone, before the application's own `on_cleanup` and `cleanup_ctx` run, so a tool never uses a resource they have closed. Clean-up waits until every cancelled tool has stopped, without a time limit: a tool whose clean-up awaits holds back the application's clean-up until it ends.
 
-`AppBuilder.end_requests_on_shutdown(app)` sets this up together with the end of the subscriptions (see [Subscriptions](#subscriptions)), and ends only the subscriptions and requests routed through `app`; `build_mcp_app()`, `setup_mcp_subapp()`, `AppBuilder.build()` and `AppBuilder.setup_routes()` call it. An application that routes to `AppBuilder.streamable_http_handler` from its own handler calls it itself, before the application starts ([`examples/server_custom.py`](https://github.com/kulapard/aiohttp-mcp/blob/master/examples/server_custom.py)):
+`AppBuilder.end_requests_on_shutdown(app)` sets this up together with the end of the subscriptions (see [Subscriptions](#subscriptions)), and ends only the subscriptions and requests routed through `app`; `build_mcp_app()`, `setup_mcp_subapp()`, `AppBuilder.build()` and `AppBuilder.setup_routes()` call it. An application that routes to `AppBuilder.streamable_http_handler` from its own handler calls it itself, before the application starts ([`examples/server_custom.py`](https://github.com/kulapard/aiohttp-mcp/blob/master/examples/server_custom.py), and [Authentication](#authentication) for the whole application around this snippet):
 
 ```python
 app_builder = AppBuilder(mcp=mcp, path="/mcp")
@@ -447,10 +574,18 @@ uv sync --all-extras
 uv run pytest
 ```
 
-## License
+### Linting
 
-This project is licensed under the MIT License - see the [LICENSE](https://github.com/kulapard/aiohttp-mcp/blob/master/LICENSE) file for details.
+```bash
+make lint
+```
+
+It runs the pre-commit hooks (ruff, codespell and the file checks), mypy and ty. Every commit must pass it.
 
 ## Contributing
 
-Contributions are welcome! Please feel free to submit a Pull Request.
+Contributions are welcome! Please feel free to submit a Pull Request. Set up the environment as [Development](#development) describes, and run the tests and `make lint` before you commit.
+
+## License
+
+This project is licensed under the MIT License - see the [LICENSE](https://github.com/kulapard/aiohttp-mcp/blob/master/LICENSE) file for details.
