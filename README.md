@@ -69,6 +69,16 @@ app = build_mcp_app(mcp, path="/mcp")
 web.run_app(app)
 ```
 
+### Server Name and Version
+
+`name` and `version`, the version of your server rather than of the MCP protocol, identify your server to clients:
+
+```python
+mcp = AiohttpMCP(name="weather", version="2.1.0")
+```
+
+Clients get them as `serverInfo`: in the `initialize` result, in the `server/discover` result, and in the `_meta` of every result served at protocol 2026-07-28 (`io.modelcontextprotocol/serverInfo`). Without them the server reports `aiohttp-mcp` and `1.0.0`. The value is self-reported, meant for display, logging and debugging: clients should not change their behavior or base security decisions on it (2026-07-28, Schema, `ResultMetaObject`).
+
 ### Using as a Sub-Application
 
 You can also use aiohttp-mcp as a sub-application in your existing aiohttp server:

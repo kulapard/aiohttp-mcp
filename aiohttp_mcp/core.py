@@ -37,6 +37,7 @@ class AiohttpMCP:
         warn_on_duplicate_resources: bool = True,
         warn_on_duplicate_tools: bool = True,
         warn_on_duplicate_prompts: bool = True,
+        version: str = "1.0.0",  # last, so that positional calls written before it keep their meaning
     ) -> None:
         self._registry = Registry(
             warn_on_duplicate_tools=warn_on_duplicate_tools,
@@ -45,6 +46,7 @@ class AiohttpMCP:
         )
         self._server = MCPServer(
             name=name,
+            version=version,
             instructions=instructions,
             registry=self._registry,
         )

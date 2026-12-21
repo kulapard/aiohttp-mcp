@@ -1,8 +1,11 @@
+from collections.abc import Callable
+from typing import Any
+
 import pytest
 from aiohttp import web
 
 from aiohttp_mcp import AiohttpMCP, Annotations, Icon, Tool, ToolError
-from aiohttp_mcp.protocol.models import TextContent
+from aiohttp_mcp.protocol.models import JSONRPCRequest, JSONRPCResponse, TextContent
 
 from .utils import register_mcp_resources
 
@@ -313,3 +316,36 @@ async def test_add_prompt_directly() -> None:
     content = result.messages[0].content
     assert isinstance(content, TextContent)
     assert content.text == "prompt-text"
+
+
+@pytest.mark.parametrize(
+    ("method", "served_version", "server_info_of"),
+    [
+        ("initialize", "2025-03-26", lambda result: result["serverInfo"]),
+        ("server/discover", "2026-07-28", lambda result: result["_meta"]["io.modelcontextprotocol/serverInfo"]),
+        ("tools/list", "2026-07-28", lambda result: result["_meta"]["io.modelcontextprotocol/serverInfo"]),
+    ],
+)
+async def test_server_info_carries_the_version(
+    method: str, served_version: str, server_info_of: Callable[[dict[str, Any]], Any]
+) -> None:
+    """The version given to AiohttpMCP reaches every serverInfo: initialize, server/discover and 2026-07-28 _meta."""
+    mcp = AiohttpMCP(name="versioned-server", version="2.3.4")
+    params = {"protocolVersion": served_version} if method == "initialize" else None
+
+    response = await mcp.server.handle_request(JSONRPCRequest(id=1, method=method, params=params), served_version)
+
+    assert isinstance(response, JSONRPCResponse)
+    assert server_info_of(response.result) == {"name": "versioned-server", "version": "2.3.4"}
+
+
+async def test_server_info_version_defaults_to_1_0_0() -> None:
+    mcp = AiohttpMCP(name="unversioned-server")
+
+    response = await mcp.server.handle_request(JSONRPCRequest(id=1, method="server/discover"), "2026-07-28")
+
+    assert isinstance(response, JSONRPCResponse)
+    assert response.result["_meta"]["io.modelcontextprotocol/serverInfo"] == {
+        "name": "unversioned-server",
+        "version": "1.0.0",
+    }
