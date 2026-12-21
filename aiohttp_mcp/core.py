@@ -7,7 +7,6 @@ from pydantic import AnyUrl
 
 from .protocol.context import Context
 from .protocol.context import get_current_context as _get_current_context
-from .protocol.messages import EventStore
 from .protocol.models import (
     Annotations,
     CallToolResult,
@@ -38,7 +37,6 @@ class AiohttpMCP:
         warn_on_duplicate_resources: bool = True,
         warn_on_duplicate_tools: bool = True,
         warn_on_duplicate_prompts: bool = True,
-        event_store: EventStore | None = None,
     ) -> None:
         self._registry = Registry(
             warn_on_duplicate_tools=warn_on_duplicate_tools,
@@ -51,7 +49,6 @@ class AiohttpMCP:
             registry=self._registry,
         )
         self._app: web.Application | None = None
-        self._event_store = event_store
 
         if debug:
             logging.getLogger("aiohttp_mcp").setLevel(logging.DEBUG)
@@ -59,10 +56,6 @@ class AiohttpMCP:
     @property
     def server(self) -> MCPServer:
         return self._server
-
-    @property
-    def event_store(self) -> EventStore | None:
-        return self._event_store
 
     @property
     def app(self) -> web.Application:

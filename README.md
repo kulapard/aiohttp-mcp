@@ -15,15 +15,14 @@ Implements the MCP protocol natively — no heavy SDK dependencies. Only 3 runti
 
 ## Features
 
-- Native MCP protocol implementation (supports specs 2025-11-25, 2025-06-18, 2025-03-26, and 2026-07-28 in stateless mode: `server/discover` and requests without `initialize`; the rest of 2026-07-28 is tracked in [#104](https://github.com/kulapard/aiohttp-mcp/issues/104))
-- Streamable HTTP transport with SSE streaming
+- Native MCP protocol implementation: 2026-07-28 and the legacy versions 2025-11-25, 2025-06-18 and 2025-03-26, each request served at the version its `MCP-Protocol-Version` header names, or at 2025-03-26 without one (see [Protocol 2026-07-28](#protocol-2026-07-28))
+- Streamable HTTP transport, with SSE streaming or JSON responses
 - Easy integration with aiohttp web applications
 - Tool, Resource, and Prompt support with decorator-based registration
 - Shared state via `ctx.app` and per-request data via `ctx.request`
-- Stateless by default, with optional stateful mode for server push and resumability
-- Event store support for resumability
+- No sessions: any instance of a multi-instance deployment can serve any request
+- `Origin` check against DNS rebinding, configured with `allowed_origins`
 - Async-first design with full type hints
-- JSON response mode for non-streaming deployments
 
 ## Installation
 
@@ -102,40 +101,88 @@ setup_mcp_subapp(app, mcp, prefix="/mcp")
 web.run_app(app)
 ```
 
-### Stateful Mode & Resumability
+### No Sessions
 
-By default, the server runs in **stateless mode** — each request creates a fresh transport, making it safe for load-balanced and multi-instance deployments (upgrade all instances at once: see [Protocol 2026-07-28](#protocol-2026-07-28)). Tool notifications (`ctx.info()`) work inline via SSE POST responses.
+The server keeps no state between requests, at every protocol version: it serves each `POST` on its own, never sends an `Mcp-Session-Id` header and ignores one a client sends. Any instance of a load-balanced or multi-instance deployment can serve any request (but upgrade all instances at once: see [Protocol 2026-07-28](#protocol-2026-07-28)). Notifications a tool sends while it runs, such as `ctx.info()` and `ctx.report_progress()`, reach the client on the SSE stream of that tool's request.
 
-For single-instance deployments that need server-initiated push (via GET SSE stream) or SSE resumability, enable **stateful mode**. Session state and events are stored in-process memory — this is not suitable for multi-instance deployments without sticky sessions.
+In SSE mode (the default) a response waits for the request's first message. A result or an error goes out as one JSON object; a notification opens the SSE stream, which then carries the request's notifications and its result; a tool that sends nothing for 15 s gets the stream opened then, so that pings keep the connection alive. MCP clients accept either content type. At protocol 2026-07-28 a method the server does not implement gets `404 Not Found` with a JSON-RPC `-32601` error, in both modes.
+
+A client of protocol 2025-03-26, one that sends no `MCP-Protocol-Version` header or `2025-03-26`, may post a JSON-RPC batch: a JSON array of requests and notifications. A batch carries at most 100 elements (`MAXIMUM_BATCH_SIZE` in `aiohttp_mcp.admission`); a larger one gets `400 Bad Request` and runs nothing. The requests run concurrently. In SSE mode each response, and each request's notifications, goes out as its own event on one stream, which ends after the last response; with `json_response=True` the client gets one JSON array of the responses, in request order, once the last request has finished. Each request is cancelled as a single 2025-03-26 request is (see [Cancellation](#cancellation)): a client that disconnects does not cancel it, shutdown does. Later protocol versions allow only a single message, so a batch at any of them gets `400 Bad Request`.
+
+`GET` and `DELETE` from an allowed origin (see [Allowed Origins](#allowed-origins)) get `405 Method Not Allowed` with `Allow: POST`: there is no standalone `GET` stream for messages outside a request, no session for `DELETE` to end, and no stream to resume with `Last-Event-ID`. MCP 2026-07-28 removes all three, and 2025-11-25 lets a server leave them out. Applications upgrading from 0.7.x: see [Upgrading from 0.7.x](#upgrading-from-07x).
+
+### Allowed Origins
+
+The server checks the `Origin` header of every request before anything else, as MCP's Streamable HTTP transport requires against DNS rebinding: a web page that rebinds its own domain to `127.0.0.1` could otherwise call a server on your machine. A request whose `Origin` is not allowed gets `403 Forbidden` with a JSON-RPC error without an `id`. A request without `Origin`, as non-browser clients such as the official `mcp` client send it, always passes.
+
+`allowed_origins`, on `build_mcp_app()`, `setup_mcp_subapp()` and `AppBuilder`, decides which origins pass:
+
+| Value | Allowed origins |
+|---|---|
+| `None` (default) | `http` or `https` on `localhost`, `127.0.0.1` and `[::1]`, any port |
+| a list | exactly those origins, such as `["https://app.example.com"]` |
+| a list with `"*"` | any origin, for a server whose proxy already checks it |
+
+A browser app on another domain, or served by the same application, must be listed: its pages send `Origin` on a `POST`, and the server does not accept an origin because it equals the `Host` header, since under DNS rebinding both name the attacker's domain. Write each origin as the browser sends it, `scheme://host` with a port only when it is not the default, in lowercase and with no trailing slash: the list is matched exactly. Pass a list or tuple, not a single string, which raises `TypeError`. `Origin: null`, which sandboxed pages and `file://` documents send, passes only with `"*"`: any web page can send it from a sandboxed frame, so listing `"null"` does not allow it. A request with more than one `Origin` header gets 403, since an origin is one value (RFC 6454, section 7.3).
 
 ```python
-from aiohttp_mcp import AiohttpMCP, InMemoryEventStore, build_mcp_app
-
-# Stateful with resumability (single instance only)
-# If client disconnects, it can reconnect with Last-Event-ID to replay missed events
-mcp = AiohttpMCP(event_store=InMemoryEventStore())
-app = build_mcp_app(mcp, path="/mcp", stateless=False)
+app = build_mcp_app(mcp, path="/mcp", allowed_origins=["https://app.example.com"])
 ```
 
-> **Note:** `InMemoryEventStore` is in-process only. For multi-instance stateful deployments, implement a custom `EventStore` backed by shared storage (e.g., Redis) and use sticky sessions.
-
-`InMemoryEventStore` keeps at most `max_events` events (default `10_000`) across all sessions and evicts the oldest first; a resume from an evicted event gets `400 Bad Request`. Size it to cover the events a client may miss while disconnected: `InMemoryEventStore(max_events=50_000)`.
-
-A stateful session ends when the client sends `DELETE`, when the server stops, or after `session_idle_timeout` seconds (default `1800`) with no request in flight, so clients that vanish without `DELETE` do not keep their sessions in memory. Pass another value to `build_mcp_app()`, `setup_mcp_subapp()` or `AppBuilder`, or `None` to keep sessions until `DELETE`: `build_mcp_app(mcp, stateless=False, session_idle_timeout=600)`. A request being served or an open `GET` stream keeps the session alive, so a connected official `mcp` client, which holds a `GET` stream, never times out; a tool still running after its client dropped the response stream does not. An expired session's ID gets `404 Not Found`: the official client then raises `MCPError: Session terminated`, and a new client starts a new session; a tool that was still running finishes, but its result can no longer be resumed. Set the timeout longer than the time a client may take to reconnect. Stateless mode ignores it.
-
-A resume with an unknown `Last-Event-ID` gets `400 Bad Request`, and an event store error gets `500 Internal Server Error`. A custom `EventStore.replay_events_after` must return the stream ID for any known event ID, even when nothing follows it, and `None` only for an unknown one. Stream IDs passed to the store are scoped by session: a session cannot replay another session's events, and a `Last-Event-ID` from another session gets `400`.
-
-> **Note:** MCP spec [2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/changelog) removes sessions, SSE resumability and the `Last-Event-ID` header, so stateful mode serves only earlier protocol versions: see [Protocol 2026-07-28](#protocol-2026-07-28). `event_store` and `InMemoryEventStore` will go away once those versions are no longer supported.
+The check does not add CORS headers. A browser app on another origin needs the application to set `Access-Control-Allow-Origin` and to answer the CORS preflight `OPTIONS` itself, for example in a middleware: the MCP handler answers `OPTIONS` from an allowed origin with `405 Method Not Allowed`.
 
 ### Protocol 2026-07-28
 
-Only stateless mode serves 2026-07-28. A stateful server refuses it with `400 Bad Request` and a `-32022` error that lists the versions it does serve: 2025-11-25, 2025-06-18 and 2025-03-26. The official `mcp` client in its default `auto` mode then falls back to `initialize` and gets a session. A client that speaks only 2026-07-28, or is pinned to it, needs a stateless server.
+The server serves MCP 2026-07-28 next to the legacy versions 2025-11-25, 2025-06-18 and 2025-03-26, and answers each request at the version it names in its `MCP-Protocol-Version` header, or at 2025-03-26 if it names none; `initialize` answers at the legacy version it agrees on. A 2026-07-28 client sends no `initialize`: each request carries its protocol version and client capabilities in `params._meta`. The server answers `server/discover` with the versions it supports, and `subscriptions/listen` (see [Subscriptions](#subscriptions)). Some features are not served yet, each tracked in an open issue: notifications on subscriptions ([#189](https://github.com/kulapard/aiohttp-mcp/issues/189)), elicitation through `input_required` ([#190](https://github.com/kulapard/aiohttp-mcp/issues/190)), `x-mcp-header` tool parameters ([#191](https://github.com/kulapard/aiohttp-mcp/issues/191)), setting `ttlMs` and `cacheScope` ([#192](https://github.com/kulapard/aiohttp-mcp/issues/192)), argument completion ([#193](https://github.com/kulapard/aiohttp-mcp/issues/193)) and pagination of list results ([#194](https://github.com/kulapard/aiohttp-mcp/issues/194)).
 
-The official `mcp` client in its default `auto` mode asks a stateless server for `server/discover` and, when it answers, uses 2026-07-28 for the whole connection. This affects deployments in three ways:
+The official `mcp` client in its default `auto` mode asks the server for `server/discover` and, when it answers, uses 2026-07-28 for the whole connection. This affects deployments in five ways:
 
 - **Upgrades:** replace every instance of a multi-instance deployment at once. During a rolling upgrade, a client that reached an upgraded instance first fails on the instances still running an earlier release, which reject 2026-07-28. After a rollback, connected clients fail until they reconnect. Clients created with `mode="legacy"` are not affected.
-- **Cancellation:** a 2026-07-28 client cancels a request by closing its SSE stream, for example when its read timeout expires. The server then sends nothing more for that request, but the tool still runs to completion: the server cannot cancel a running tool yet.
+- **Cancellation:** a 2026-07-28 client cancels a request by closing its response stream, for example when its read timeout expires, and the server cancels the tool (see [Cancellation](#cancellation)).
+- **Request headers:** a 2026-07-28 request names its method in `Mcp-Method`, and `tools/call`, `prompts/get` and `resources/read` also name the tool, prompt or resource URI in `Mcp-Name`, so that a gateway can route on them. The server refuses a request whose headers are missing, repeated, not plain ASCII or different from the body with `400 Bad Request` and `-32020` (`HeaderMismatch`), after decoding a Base64-encoded `Mcp-Name`. The official client sends both; a hand-written client must too. A proxy that routes on these headers should do so only for 2026-07-28 requests, which the server checks; a request with more than one `MCP-Protocol-Version` header gets 400 with `-32022` at every version. A tool parameter marked with `x-mcp-header` (for example `Field(json_schema_extra={"x-mcp-header": "Region"})`) raises `InvalidSignature` (`aiohttp_mcp.protocol.func_metadata`) at registration: the server cannot check the `Mcp-Param-{Name}` header yet ([#191](https://github.com/kulapard/aiohttp-mcp/issues/191)).
 - **Long resource URIs:** the client copies the URI of `resources/read` into the `Mcp-Name` header, and aiohttp rejects a header longer than 8190 bytes with `400 Bad Request`. A non-ASCII URI is Base64-encoded and reaches the limit at about 6 KB. To raise it, pass `max_field_size` to `web.AppRunner(app, max_field_size=32768)`, or to `web.run_app` on aiohttp 3.13.1 and later. Under the Gunicorn worker, which takes neither, create the application yourself as `web.Application(handler_args={"max_field_size": 32768})` and add MCP with `setup_mcp_subapp()`. A reverse proxy in front may have its own header limit.
+- **Log messages:** a 2026-07-28 request gets the messages of `ctx.log()`, `ctx.info()` and the other log methods only if it names a level in `params._meta` (`io.modelcontextprotocol/logLevel`), and then only those at that level or above, on the SSE stream of that request: with `json_response=True` the server sends no log messages. The official client sends none by default, so `ctx.info()` reaches it only when it is created with `Client(url, log_level="info")` (or another level). A level that is not one of `debug`, `info`, `notice`, `warning`, `error`, `critical`, `alert`, `emergency` gets `400 Bad Request` with `-32602`. Legacy versions apply no level filter, and `logging/setLevel` answers an empty result but changes nothing, since no state outlives a request. At every version a notification sent while the response is being prepared, such as a log message from an `on_response_prepare` hook or from a task it starts, is dropped. 2026-07-28 deprecates Logging; the library keeps it while the spec does.
+
+### Cancellation
+
+At 2026-07-28 a client cancels a request by closing its response stream, and the server must treat that as cancellation (MCP 2026-07-28, Streamable HTTP, Cancellation). The server checks once a second whether the client of a 2026-07-28 request is still connected, in SSE and JSON modes, and cancels the request once it is gone: the tool gets `asyncio.CancelledError` at its next `await`, and the client gets nothing more for that request. Work that must finish anyway goes into `asyncio.shield()`:
+
+```python
+import asyncio
+
+background_tasks: set[asyncio.Task[str]] = set()
+
+
+@mcp.tool()
+async def place_order(item: str) -> str:
+    save = asyncio.create_task(save_order(item))
+    # asyncio keeps only a weak reference to a task: keep it until it ends
+    background_tasks.add(save)
+    save.add_done_callback(background_tasks.discard)
+    # Saved even if the client cancels: only the tool's wait for it is cancelled
+    order_id = await asyncio.shield(save)
+    return f"Order {order_id} placed"
+```
+
+A sync tool (`def` instead of `async def`) cannot be interrupted: it runs in the event loop until it returns, and its result is dropped.
+
+A request at a legacy version (2025-11-25, 2025-06-18, 2025-03-26) runs to completion after its client disconnects, since those revisions say a disconnect is not a cancellation; what it sends after the disconnect is dropped. Both hold under aiohttp's `handler_cancellation=True`, which cancels the handler when the client disconnects: a 2026-07-28 request is cancelled with it, a legacy one runs on. Any other cancel of the handler, such as a timeout in the application's middleware, cancels the request at every version; one that comes less than a second after the client has gone is taken for the disconnect.
+
+A shutdown cancels every request still running, at every version: aiohttp cancels the handlers whose clients are still connected, and the application's clean-up then cancels the requests routed through it that ran on after their client had gone, before the application's own `on_cleanup` and `cleanup_ctx` run, so a tool never uses a resource they have closed. Clean-up waits until every cancelled tool has stopped, without a time limit: a tool whose clean-up awaits holds back the application's clean-up until it ends. `build_mcp_app()`, `setup_mcp_subapp()` and `AppBuilder.build()` set this up; an application that routes to `AppBuilder.streamable_http_handler` from its own handler calls `app_builder.end_requests_on_shutdown(app)` itself, before the application starts (`examples/server_custom.py`); it also ends the application's subscriptions (see [Subscriptions](#subscriptions)). A sub-application cleans up after its parent's `cleanup_ctx`, so one added by hand with `app.add_subapp(prefix, build_mcp_app(mcp, is_subapp=True))` cancels its requests only after the parent's resources have closed: use `setup_mcp_subapp()`, or build it with an `AppBuilder` and call `app_builder.end_requests_on_shutdown(parent)`.
+
+A client is gone once its connection is closed, by either side's FIN or RST: a client that half-closes its side and keeps reading counts as gone too. One that vanishes without closing it, such as when its network drops, is noticed only when the operating system reports the connection lost: once an SSE stream is open its pings make that happen sooner; before that, and in JSON mode, nothing is written until the response, and only TCP keepalive ends the connection.
+
+### Subscriptions
+
+A 2026-07-28 client can open a subscription with `subscriptions/listen`. The server supports no notification type yet ([#189](https://github.com/kulapard/aiohttp-mcp/issues/189)), so it acknowledges every subscription with an empty `notifications` filter and sends nothing more on it. The stream is always SSE, also with `json_response=True`, and stays open until the client closes it, which cancels it as any 2026-07-28 request: the server notices the close within about a second. When the application shuts down, each subscription gets its completion result and its stream closes, so shutdown does not wait for them; the server sends no `notifications/cancelled` for it, which the 2026-07-28 schema confines to stdio. `AppBuilder.end_requests_on_shutdown(app)` sets this up together with the cancel of the requests still running at clean-up (see [Cancellation](#cancellation)), and ends only the subscriptions and requests routed through `app`; `build_mcp_app()`, `setup_mcp_subapp()` and `AppBuilder.setup_routes()` call it. An application that routes to `AppBuilder.streamable_http_handler` from its own handler calls it itself:
+
+```python
+app_builder = AppBuilder(mcp=mcp, path="/mcp")
+app.router.add_route("*", "/mcp", authenticated_handler)  # calls app_builder.streamable_http_handler
+app_builder.end_requests_on_shutdown(app)
+```
+
+Without it, its subscriptions get no completion result and hold shutdown for twice aiohttp's shutdown timeout (120 seconds at the default 60), until aiohttp cancels them. A subscription whose handler is still awaiting something before the subscription starts when shutdown starts, such as an async middleware, misses the hook the same way.
 
 ### Context Access
 
@@ -185,7 +232,7 @@ async def my_tool(query: str, ctx: Context) -> str:
 - `ctx.app` — aiohttp `Application` for shared state (`ctx.app["db_pool"]`)
 - `ctx.request_id` — JSON-RPC request ID
 - `ctx.protocol_version` — MCP protocol version the request is served at
-- `await ctx.info(msg)` / `debug()` / `warning()` / `error()` — send log to client
+- `await ctx.log(level, msg)` / `info(msg)` / `debug()` / `warning()` / `error()` — send log to client; `log()` takes any of the eight log levels (`debug` to `emergency`) and raises `ValueError` for another; at 2026-07-28 only at or above the level the request names in `params._meta`, and nothing if it names none (see [Protocol 2026-07-28](#protocol-2026-07-28))
 - `await ctx.report_progress(progress, total)` — report progress; a no-op unless the request gave a `progressToken` in `params._meta`
 - `await ctx.read_resource(uri)` — read a registered resource
 
@@ -298,7 +345,7 @@ from mcp import Client
 
 
 async def main():
-    # Connect to the MCP server (requires mcp >= 2.0)
+    # Connect to the MCP server (mcp >= 2.3)
     async with Client("http://localhost:8080/mcp") as client:
         # List available tools
         tools = await client.list_tools()
@@ -316,6 +363,20 @@ if __name__ == "__main__":
 ### More Examples
 
 For more examples, check the [examples](examples) directory.
+
+## Upgrading from 0.7.x
+
+1.0 implements MCP itself instead of delegating to FastMCP, and serves without sessions. An application that needs sessions stays on 0.7.x, which gets security fixes only, for six months after 1.0.0. What an application changes, in short; [CHANGELOG.md](CHANGELOG.md) has every change:
+
+- **Sessions:** stateful mode is removed, with no deprecation period. Drop `stateless` from `build_mcp_app()`, `setup_mcp_subapp()` and `AppBuilder`, and `event_store` from `AiohttpMCP`, and stop importing `EventStore`; the 1.0 release candidates' `session_idle_timeout` and `InMemoryEventStore` are gone too. Passing them raises `TypeError`, importing them `ImportError`. In 0.7.x the Streamable HTTP transport was stateful unless given `stateless=True`, so an application that chose it without that argument loses its sessions as well: no `Mcp-Session-Id`, no `GET` stream, no `DELETE` and no `Last-Event-ID` (see [No Sessions](#no-sessions)).
+- **Transport:** Streamable HTTP is the only transport: `transport_mode`, `TransportMode`, `AppBuilder.sse_handler` and `AppBuilder.message_handler` are gone. 0.7.x served the HTTP+SSE transport by default (`TransportMode.SSE`), so an application that took the default now serves Streamable HTTP at the same path, and its clients must use Streamable HTTP.
+- **Context:** `ctx.request_context` is gone. Read the aiohttp request as `ctx.request` instead of `ctx.request_context.request`, and shared state as `ctx.app["x"]`, set up in `app.cleanup_ctx`, instead of `ctx.request_context.lifespan_context.x` from the removed `lifespan` (see [Context Access](#context-access)). A tool that still reads `ctx.request_context` fails when it is called, not when the application starts. `Context` takes no type parameters.
+- **API:** `build_mcp_app()` and `setup_mcp_subapp()` take the `AiohttpMCP` as `mcp=` instead of `mcp_registry=`. `AiohttpMCP` no longer takes `log_level`, and `mcp.tool()` and `mcp.add_tool()` no longer take `meta` or `structured_output`: a tool's `outputSchema` follows its return annotation (see [Structured Return Types](#structured-return-types)). The `aiohttp_mcp.types` module is gone: import `Context` and the models from `aiohttp_mcp`, or from `aiohttp_mcp.protocol.models`. `AiohttpMCP.completion()` and `AiohttpMCP.custom_route()` are gone, and `add_resource(fn, uri, **kwargs)` and `add_prompt(fn, **kwargs)` take the function instead of a FastMCP object.
+- **Browser clients:** a request whose `Origin` is not `http` or `https` on `localhost`, `127.0.0.1` or `[::1]` gets `403 Forbidden` unless `allowed_origins` lists it; a request without `Origin` passes (see [Allowed Origins](#allowed-origins)).
+- **Custom handlers:** an application that routes to `AppBuilder.streamable_http_handler` from its own handler calls `app_builder.end_requests_on_shutdown(app)` (see [Cancellation](#cancellation)).
+- **2026-07-28 clients:** the official `mcp` client uses 2026-07-28 by default. Replace every instance of a multi-instance deployment at once, and create the client with a `log_level` to get `ctx.info()` and the other log messages. Such a client cancels a request by closing its stream, for example on its read timeout, and the tool then gets `asyncio.CancelledError`: work that must finish goes into `asyncio.shield()` (see [Cancellation](#cancellation) and [Protocol 2026-07-28](#protocol-2026-07-28)).
+- **Responses:** in SSE mode a request that sends no notification and answers within 15 s, such as `tools/list`, gets `Content-Type: application/json` instead of an SSE stream with one event; MCP clients accept both. At legacy versions a tool that returns a scalar or a list no longer sends `structuredContent` wrapped as `{"result": ...}`, as FastMCP did: a client that read it parses the text instead.
+- **Requirements:** Python 3.11 or later and `aiohttp-sse` 3.x. `mcp` and `anyio` are no longer installed with aiohttp-mcp: install them yourself if your code imports them.
 
 ## Development
 

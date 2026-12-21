@@ -10,11 +10,12 @@ import contextvars
 import inspect
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, get_args, get_origin
+from typing import TYPE_CHECKING, Any, get_args, get_origin
 
 if TYPE_CHECKING:
     from aiohttp.web import Request
 
+from .models import LOG_LEVELS, LoggingLevel
 from .typedefs import NotificationSender, ResourceReader
 
 
@@ -24,11 +25,13 @@ class RequestContext:
 
     request_id: str | int | None = None
     request: Request | None = None
-    # The version this request is served at: per request for 2026-07-28,
-    # else the session's negotiated version or the MCP-Protocol-Version header.
+    # The version this request is served at: the one its MCP-Protocol-Version
+    # header names, or 2025-03-26 if it names none.
     protocol_version: str | None = None
     # params._meta.progressToken; None when the request asks for no progress.
     progress_token: str | int | None = None
+    # The least severe log level the request gets messages at; None when it asks for no log messages
+    log_level: LoggingLevel | None = None
 
 
 class Context:
@@ -90,14 +93,21 @@ class Context:
 
     async def log(
         self,
-        level: Literal["debug", "info", "warning", "error"],
+        level: LoggingLevel,
         message: str,
         *,
         logger_name: str | None = None,
     ) -> None:
-        """Send a log message to the MCP client."""
+        """Send a log message to the MCP client.
+
+        A no-op below the level the request asks for, and for a 2026-07-28 request that asks for no log messages.
+        Raises ``ValueError`` for a ``level`` that is not a log level, whatever the request asks for.
+        """
+        if level not in LOG_LEVELS:
+            raise ValueError(f"Unknown log level: {level!r}; expected one of {', '.join(LOG_LEVELS)}")
         sender = self._send_notification
-        if sender is None:
+        min_level = self._request_context.log_level
+        if sender is None or min_level is None or LOG_LEVELS.index(level) < LOG_LEVELS.index(min_level):
             return
         params: dict[str, Any] = {"level": level, "data": message}
         if logger_name is not None:
@@ -173,6 +183,11 @@ def get_current_context() -> Context:
 def set_current_context(ctx: Context | None) -> contextvars.Token[Context | None]:
     """Set the current MCP context."""
     return _current_context.set(ctx)
+
+
+def reset_current_context(token: contextvars.Token[Context | None]) -> None:
+    """Restore the context that was current before ``set_current_context`` returned ``token``."""
+    _current_context.reset(token)
 
 
 def find_context_kwarg(fn: Callable[..., Any]) -> str | None:
