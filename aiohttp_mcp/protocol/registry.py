@@ -546,26 +546,25 @@ def _build_output_adapter(
     if sig.return_annotation is inspect.Parameter.empty:
         return None, None, None
 
-    # Before TypeAdapter, which would resolve a forward reference in this module instead of the tool's
-    try:
-        annotation = _resolved_return_annotation(fn, sig.return_annotation)
-    except Exception as exc:
-        logger.warning(
-            "Tool '%s' gets no outputSchema: a forward reference in its return annotation %r does not resolve"
-            " where the tool is defined (%s: %s)",
-            name,
-            sig.return_annotation,
-            type(exc).__name__,
-            exc,
-        )
-        return None, None, None
+    owner = _signature_owner(fn)
+    # Forward references resolve in the owner's module, never in this one
+    namespace = getattr(owner, "__globals__", {})
+    annotation = _resolved_return_annotation(namespace, sig.return_annotation)
     return_type = get_args(annotation)[0] if get_origin(annotation) is Annotated else annotation
     # structuredContent would only repeat the text the tool returns
     if _read_through(return_type, set()) in _TEXT_LIKE_TYPES:
         return None, None, None
 
     try:
-        adapter = TypeAdapter(annotation)
+        adapter = _type_adapter_in(namespace, annotation)
+        if not adapter.pydantic_complete:
+            # A rebuild on first use would resolve the missing name in the namespace of the frame that uses it
+            logger.warning(
+                "Tool '%s' gets no outputSchema: its return annotation %r is not fully defined in the tool's module",
+                name,
+                annotation,
+            )
+            return None, None, None
         schema = adapter.json_schema(mode="serialization")
     except Exception:
         logger.warning(
@@ -613,23 +612,38 @@ def _output_schema_at(td: ToolDef, version: str | None) -> dict[str, Any] | None
     return None
 
 
-def _resolved_return_annotation(fn: Callable[..., Any], annotation: Any) -> Any:
+def _resolved_return_annotation(namespace: dict[str, Any], annotation: Any) -> Any:
     """``annotation``, the return annotation of the tool's signature, with forward references resolved, metadata kept.
 
-    They resolve in the module of the function the signature comes from (``_signature_owner``), and
-    a forward reference that does not resolve there raises what ``get_type_hints`` raised, never to
-    resolve in this module instead. A string parameter that is not an expression, such as a tag,
-    is no forward reference: there ``annotation`` itself, which pydantic may still build. Up to
-    Python 3.13 equal ``Annotated[...]`` expressions in different modules share one ``ForwardRef``,
-    which keeps the value it was first evaluated to. A ``localns`` that is not the module's globals
-    makes ``get_type_hints`` evaluate it again, in that module.
+    They resolve in ``namespace``, the globals of the module the signature comes from (``_signature_owner``).
+    ``annotation`` itself where ``get_type_hints`` cannot evaluate a forward reference in it, such as a name
+    the module does not define or a generic's parameter that is not a type: pydantic, which builds some of
+    those, then decides (``_type_adapter_in``). Up to Python 3.13 equal ``Annotated[...]`` expressions in
+    different modules share one ``ForwardRef``, which keeps the value it was first evaluated to. A
+    ``localns`` that is not the module's globals makes ``get_type_hints`` evaluate it again, in that module.
     """
-    owner = _signature_owner(fn)
     return_only = types.SimpleNamespace(__annotations__={"return": annotation})
     try:
-        return get_type_hints(return_only, getattr(owner, "__globals__", {}), {}, include_extras=True)["return"]
-    except SyntaxError:
+        return get_type_hints(return_only, namespace, {}, include_extras=True)["return"]
+    except (NameError, AttributeError, SyntaxError, TypeError):  # what evaluating a forward reference raises
         return annotation
+
+
+def _type_adapter_in(namespace: dict[str, Any], annotation: Any) -> TypeAdapter[Any]:
+    """``TypeAdapter(annotation)``, resolving forward references in ``namespace`` instead of this module.
+
+    pydantic (2.11 to 2.14) resolves them in the globals and locals of the frame that calls ``TypeAdapter``
+    (its ``_parent_depth``); its ``module`` argument only names the schema for plugins. That frame is
+    ``_new_type_adapter`` run with ``namespace`` as its globals.
+    """
+    new_type_adapter = types.FunctionType(_new_type_adapter.__code__, namespace)
+    adapter: TypeAdapter[Any] = new_type_adapter(TypeAdapter, annotation)
+    return adapter
+
+
+def _new_type_adapter(type_adapter: type[TypeAdapter[Any]], annotation: Any) -> TypeAdapter[Any]:
+    # Its two locals are the only names a forward reference reaches besides the globals it runs with
+    return type_adapter(annotation)
 
 
 def _signature_owner(fn: Callable[..., Any]) -> Any:

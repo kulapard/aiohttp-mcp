@@ -891,20 +891,72 @@ class Tagged:
         return handler(int)
 
 
-async def test_annotation_get_type_hints_cannot_read_but_pydantic_can_keeps_its_schema() -> None:
-    # get_type_hints raises SyntaxError for a parameter that is not an expression; TypeAdapter builds the schema
-    def tagged() -> Tagged["not a name!"]:  # type: ignore[type-arg,valid-type]  # noqa: F722
-        return 3  # type: ignore[return-value]
+def tagged_tool(annotation: str, module_names: dict[str, Any], result: str) -> Callable[..., Any]:
+    namespace: dict[str, Any] = {"Tagged": Tagged, **module_names}
+    exec(f"def tagged() -> {annotation}:\n    return {result}\n", namespace)
+    return cast("Callable[..., Any]", namespace["tagged"])
 
+
+@pytest.mark.parametrize("version", ["2025-11-25", "2026-07-28"])
+@pytest.mark.parametrize("tag", ["blue", "not a name!"], ids=["name", "not-an-expression"])
+async def test_annotation_get_type_hints_cannot_read_but_pydantic_can_keeps_its_schema(tag: str, version: str) -> None:
+    # get_type_hints raises NameError or SyntaxError for the tag; pydantic builds the schema without reading it
     registry = Registry()
-    registry.register_tool(tagged)
+    registry.register_tool(tagged_tool(f"Tagged[{tag!r}]", {}, "3"))
 
-    tools = await registry.list_tools("2026-07-28")
-    assert tools[0].outputSchema == {"type": "integer"}
-    assert await registry.call_tool_result("tagged", {}, "2026-07-28") == {
-        "content": [TextContent(text="3")],
-        "structuredContent": 3,
+    tools = await registry.list_tools(version)
+    result = await registry.call_tool_result("tagged", {}, version)
+    if version == "2026-07-28":
+        assert tools[0].outputSchema == {"type": "integer"}
+        assert result == {"content": [TextContent(text="3")], "structuredContent": 3}
+    else:  # 2025-11-25 takes only object-root schemas
+        assert tools[0].outputSchema is None
+        assert result == {"content": [TextContent(text="3")]}
+
+
+TAG_AND_ICON = "tuple[Tagged['blue!'], 'Icon']"
+
+
+@pytest.mark.parametrize("version", ["2025-11-25", "2026-07-28"])
+async def test_forward_reference_beside_a_tag_resolves_in_the_tool_module(version: str) -> None:
+    # get_type_hints fails on the tag, so pydantic resolves Icon: in the tool's module, never in registry.py
+    namespace: dict[str, Any] = {"TypedDict": typing_extensions.TypedDict}
+    exec("class Icon(TypedDict):\n    text: str\n", namespace)
+    registry = Registry()
+    registry.register_tool(tagged_tool(TAG_AND_ICON, namespace, "(3, {'text': 'hi'})"))
+
+    tools = await registry.list_tools(version)
+    result = await registry.call_tool_result("tagged", {}, version)
+    if version == "2026-07-28":
+        assert tools[0].outputSchema == {
+            "$defs": {"Icon": text_schema("Icon")},
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [{"type": "integer"}, {"$ref": "#/$defs/Icon"}],
+            "type": "array",
+        }
+        assert result == {"content": [TextContent(text='[3,{"text":"hi"}]')], "structuredContent": [3, {"text": "hi"}]}
+    else:  # 2025-11-25 takes only object-root schemas
+        assert tools[0].outputSchema is None
+        assert result == {"content": [TextContent(text="(3, {'text': 'hi'})")]}
+
+
+@pytest.mark.parametrize("version", ["2025-11-25", "2026-07-28"])
+async def test_forward_reference_beside_a_tag_the_tool_module_does_not_define_has_no_output_schema(
+    version: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    # registry.py imports the MCP Icon; the tool's module defines no Icon
+    registry = Registry()
+    registry.register_tool(tagged_tool(TAG_AND_ICON, {}, "(3, {'text': 'hi'})"), name="tag_and_icon")
+
+    tools = await registry.list_tools(version)
+    assert tools[0].outputSchema is None
+    assert await registry.call_tool_result("tag_and_icon", {}, version) == {
+        "content": [TextContent(text="(3, {'text': 'hi'})")]
     }
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warnings) == 1
+    assert "'tag_and_icon'" in warnings[0]
 
 
 # -- Tests: structured results for any return type at 2026-07-28 (issue #101) --
