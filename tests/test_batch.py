@@ -686,7 +686,7 @@ async def test_shutdown_cancels_every_request_of_a_batch_before_the_application_
         assert await no_task_left(before)
 
     assert (cancelled_before_cleanup, tools.finished) == ([[0, 1]], [])
-    # The manager's own cancel is not a request cancelled on its own
+    # The endpoint's own cancel is not a request cancelled on its own
     assert [record.getMessage() for record in caplog.records if "cancelled on its own" in record.getMessage()] == []
 
 

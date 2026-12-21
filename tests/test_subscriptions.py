@@ -140,14 +140,14 @@ async def test_stream_stays_open_with_pings_until_the_client_closes_it(monkeypat
             await handled.wait()
         assert await no_task_left(before)
         assert open_subscriptions(builder) == 0
-        # The manager cancelled the request: it keeps no record of that either
-        manager = builder._session_manager
-        assert (manager._running, manager._cancelled) == ({}, set())
+        # The endpoint cancelled the request: it keeps no record of that either
+        endpoint = builder._endpoint
+        assert (endpoint._running, endpoint._cancelled) == ({}, set())
 
 
 def open_subscriptions(builder: AppBuilder) -> int:
     """How many subscriptions ``builder`` remembers: none once they have ended (ADR 0003)."""
-    return len(builder._session_manager._subscriptions)
+    return len(builder._endpoint._subscriptions)
 
 
 async def start(app: web.Application, shutdown_timeout: float = 10.0) -> tuple[web.AppRunner, str]:

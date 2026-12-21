@@ -34,7 +34,7 @@ from aiohttp_mcp.protocol.models import (
     JSONRPCResponse,
 )
 from aiohttp_mcp.streamable_http import respond, response_status
-from aiohttp_mcp.streamable_http_manager import StreamableHTTPSessionManager
+from aiohttp_mcp.streamable_http_manager import StreamableHTTPEndpoint
 
 
 def create_mock_request(headers: dict[str, str], body_text: str = "") -> MagicMock:
@@ -61,14 +61,14 @@ def error_body(response: web.StreamResponse) -> Any:
 
 
 @pytest.fixture
-def handler() -> StreamableHTTPSessionManager:
-    return StreamableHTTPSessionManager(AiohttpMCP().server, json_response=True)
+def handler() -> StreamableHTTPEndpoint:
+    return StreamableHTTPEndpoint(AiohttpMCP().server, json_response=True)
 
 
 class TestErrorResponseIds:
     """An error carries the id of the request it answers, and no id when it answers none (issue #155)."""
 
-    async def test_failure_after_parse_carries_the_request_id(self, handler: StreamableHTTPSessionManager) -> None:
+    async def test_failure_after_parse_carries_the_request_id(self, handler: StreamableHTTPEndpoint) -> None:
         request = create_mock_request(POST_HEADERS, '{"jsonrpc": "2.0", "id": 7, "method": "tools/list"}')
         with patch.object(handler.server, "handle_request", side_effect=RuntimeError("boom")):
             response = await handler.handle_request(request)
@@ -82,7 +82,7 @@ class TestErrorResponseIds:
             },
         )
 
-    async def test_failure_before_parse_has_no_id(self, handler: StreamableHTTPSessionManager) -> None:
+    async def test_failure_before_parse_has_no_id(self, handler: StreamableHTTPEndpoint) -> None:
         request = create_mock_request(POST_HEADERS)
         request.text = AsyncMock(side_effect=ConnectionResetError("reset"))
         response = await handler.handle_request(request)

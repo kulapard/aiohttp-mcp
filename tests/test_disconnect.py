@@ -512,8 +512,8 @@ async def test_modern_request_cancelled_while_a_prepare_hook_runs_logs_nothing(
 
 @pytest.mark.parametrize("json_response", [False, True])
 @pytest.mark.parametrize("batch", [False, True])
-async def test_manager_keeps_no_request_cancelled_as_it_finished(batch: bool, json_response: bool) -> None:
-    """The handler's cancel lands as the tool returns, once the request's task has finished: the manager keeps no
+async def test_endpoint_keeps_no_request_cancelled_as_it_finished(batch: bool, json_response: bool) -> None:
+    """The handler's cancel lands as the tool returns, once the request's task has finished: the endpoint keeps no
     reference to that task, nor so to its result, after the request."""
     handlers: list[asyncio.Task[Any]] = []
     returned: list[str] = []
@@ -546,5 +546,5 @@ async def test_manager_keeps_no_request_cancelled_as_it_finished(batch: bool, js
                 response = await http.post(TEST_PATH, json=[call] if batch else call, headers=rpc_headers(None))
                 await response.read()
 
-    manager = builder._session_manager
-    assert (len(handlers), returned, manager._running, manager._cancelled) == (3, ["done"] * 3, {}, set())
+    endpoint = builder._endpoint
+    assert (len(handlers), returned, endpoint._running, endpoint._cancelled) == (3, ["done"] * 3, {}, set())
