@@ -149,8 +149,9 @@ _SUPPORTED = (
     "alias or a NewType"
 )
 _FIXES = (
-    "pass the class itself to a generic pydantic model, as in Box[Payload], and define a recursive alias as "
-    'type JSON = ... (Python 3.12+) or JSON = TypeAliasType("JSON", "dict[str, JSON] | list[JSON] | str")'
+    'pass the class itself, as in Box[Payload] for a generic pydantic model and NewType("UserId", UUID), and '
+    "define a recursive alias as type JSON = ... (Python 3.12+) or "
+    'JSON = TypeAliasType("JSON", "dict[str, JSON] | list[JSON] | str")'
 )
 
 
@@ -207,8 +208,8 @@ def _unsupported(annotation: Any) -> Any:
 
     Anything outside the list of ``_supported`` is refused without looking into it: a ``TypeVar`` is refused, not
     checked through its bound. ``get_type_hints`` leaves a string in a recursive alias such as
-    ``JSON = dict[str, "JSON"] | str``, and in the parameters of a generic pydantic model, a class it does not look
-    into; neither is supported.
+    ``JSON = dict[str, "JSON"] | str``, in the parameters of a generic pydantic model, a class it does not look into,
+    and in the supertype of a ``NewType``; none is supported.
     """
     if not _supported(annotation):
         return annotation
@@ -241,10 +242,13 @@ def _is_class(form: Any) -> bool:
 
 def _type_arguments(annotation: Any) -> tuple[Any, ...]:
     """The arguments of ``annotation`` in type positions: not ``Literal`` values, ``Annotated`` metadata or the
-    ``...`` of ``tuple[X, ...]``.
+    ``...`` of ``tuple[X, ...]``, but the supertype of a ``NewType``.
 
-    A generic pydantic model, such as ``Box["Payload"]``, keeps the parameters it was given as written.
+    A generic pydantic model, such as ``Box["Payload"]``, keeps the parameters it was given as written, and a
+    ``NewType`` its supertype, as in ``NewType("UserId", "UUID")``.
     """
+    if isinstance(annotation, typing.NewType):
+        return (annotation.__supertype__,)
     model = getattr(annotation, "__pydantic_generic_metadata__", None) if isinstance(annotation, type) else None
     if model and model["origin"] is not None:
         return tuple(model["args"])

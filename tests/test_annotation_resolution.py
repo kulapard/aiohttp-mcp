@@ -77,8 +77,9 @@ def refused_at(place: str, annotation: str, error: str) -> str:
 
 
 FIXES = re.escape(
-    "pass the class itself to a generic pydantic model, as in Box[Payload], and define a recursive alias as "
-    'type JSON = ... (Python 3.12+) or JSON = TypeAliasType("JSON", "dict[str, JSON] | list[JSON] | str")'
+    'pass the class itself, as in Box[Payload] for a generic pydantic model and NewType("UserId", UUID), and '
+    "define a recursive alias as type JSON = ... (Python 3.12+) or "
+    'JSON = TypeAliasType("JSON", "dict[str, JSON] | list[JSON] | str")'
 )
 
 
@@ -673,6 +674,54 @@ async def test_tuple_of_any_length_and_new_type_get_a_schema(monkeypatch: pytest
     assert tool.inputSchema["properties"]["user"] == {"title": "User", "type": "integer"}
     assert tool.outputSchema == {"items": {"type": "integer"}, "type": "array"}
     assert result.get("structuredContent") == [1, 2, 3]
+
+
+NEW_TYPES_OF_STRINGS = [
+    # Row: Local = NewType("Local", "BaseModel") with a BaseModel class of the tool module (Codex re-review of #242)
+    pytest.param(
+        "from pydantic import BaseModel as PydanticModel\n\nN = NewType('N', 'BaseModel')\n\n"
+        "class BaseModel(PydanticModel):\n    value: int\n\n",
+        "BaseModel",
+        id="module-class-below",
+    ),
+    # Row: NewType("UserId", "UUID")
+    pytest.param("from uuid import UUID\n\nN = NewType('N', 'UUID')\n\n", "UUID", id="imported-class"),
+    pytest.param("from typing import ForwardRef\n\nN = NewType('N', ForwardRef('Icon'))\n\n", "Icon", id="ForwardRef"),
+]
+SIDES = {
+    "parameter x annotation": "def own(x: N) -> int:\n    return 1\n",
+    "return annotation": "def own() -> N:\n    return N(None)\n",
+}
+
+
+@pytest.mark.parametrize("side", list(SIDES))
+@pytest.mark.parametrize(("new_type", "name"), NEW_TYPES_OF_STRINGS)
+async def test_new_type_whose_supertype_is_a_string_is_refused_with_the_fix(
+    new_type: str, name: str, side: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = "from typing import NewType\n\n" + new_type + SIDES[side]
+    await assert_refused(monkeypatch, source, re.escape(f"Tool 'own' {side} keeps {name!r} as a string: ") + FIXES)
+
+
+@pytest.mark.parametrize("side", list(SIDES))
+async def test_new_type_whose_supertype_is_a_type_variable_is_refused(
+    side: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = PRELUDE + "from typing import NewType\n\nN = NewType('N', T)\n\n" + SIDES[side]
+    await assert_refused(monkeypatch, source, unsupported(side, "~T"))
+
+
+async def test_new_type_of_a_generic_gets_its_schema(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Rule 3: the supertype of a NewType is a type position, and list[int] is supported there
+    source = "from typing import NewType\n\nIds = NewType('Ids', list[int])\n\ndef own(x: Ids) -> Ids:\n    return x\n"
+    registry = Registry()
+    registry.register_tool(module(monkeypatch, source)["own"], name="own")
+
+    [tool] = await registry.list_tools("2026-07-28")
+    result = await registry.call_tool_result("own", {"x": [1, 2]}, "2026-07-28")
+    assert tool.inputSchema["properties"]["x"] == {"items": {"type": "integer"}, "title": "X", "type": "array"}
+    assert tool.outputSchema == {"items": {"type": "integer"}, "type": "array"}
+    assert result.get("structuredContent") == [1, 2]
 
 
 async def test_none_inside_a_generic_gets_a_schema(monkeypatch: pytest.MonkeyPatch) -> None:
