@@ -22,7 +22,7 @@ INVALID_REQUEST: int = -32600
 METHOD_NOT_FOUND: int = -32601
 INVALID_PARAMS: int = -32602
 INTERNAL_ERROR: int = -32603
-# 2025-xx only: 2026-07-28 answers an unknown resource with INVALID_PARAMS
+# Legacy versions only: 2026-07-28 answers an unknown resource with INVALID_PARAMS
 RESOURCE_NOT_FOUND: int = -32002
 # 2026-07-28 error codes; UnsupportedProtocolVersion was renumbered from -32004
 # (see https://modelcontextprotocol.io/specification/2026-07-28/changelog)
@@ -150,7 +150,7 @@ SUBSCRIPTION_ID_META_KEY: str = "io.modelcontextprotocol/subscriptionId"
 CACHEABLE_METHODS: frozenset[str] = frozenset(
     {"server/discover", "tools/list", "prompts/list", "resources/list", "resources/templates/list", "resources/read"}
 )
-# Assumed when a request carries no MCP-Protocol-Version header and no handshake preceded it
+# The served version of a request without an MCP-Protocol-Version header (GLOSSARY.md, Served version)
 DEFAULT_NEGOTIATED_VERSION: str = "2025-03-26"
 MCP_PROTOCOL_VERSION_HEADER: str = "mcp-protocol-version"
 MCP_METHOD_HEADER: str = "Mcp-Method"

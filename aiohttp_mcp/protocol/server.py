@@ -190,7 +190,7 @@ class MCPServer:
 
         ``resultType`` is required on every result, ``ttlMs`` and
         ``cacheScope`` on the results of ``CACHEABLE_METHODS``; ``serverInfo``
-        in ``_meta`` is a SHOULD. 2025-xx results are left untouched so their
+        in ``_meta`` is a SHOULD. Legacy results are left untouched so their
         exact shape is preserved for existing clients and tests.
         """
         if not VERSION_RULES[version].result_fields:
@@ -203,7 +203,7 @@ class MCPServer:
         result.setdefault("resultType", "complete")
         if method in CACHEABLE_METHODS:
             # Immediately stale and never shared across callers: no client serves an outdated or
-            # another user's result. Letting applications set them is issue #96
+            # another user's result. Letting applications set them is #192
             result.setdefault("ttlMs", 0)
             result.setdefault("cacheScope", "private")
         return result
@@ -212,7 +212,7 @@ class MCPServer:
         """Handle the initialize request. Returns (result_dict, negotiated_version)."""
         client_version = params.get("protocolVersion", LATEST_PROTOCOL_VERSION)
 
-        # initialize selects only handshake-era versions: 2026-07-28 has no handshake
+        # initialize agrees only on a legacy version: 2026-07-28 has no handshake
         if client_version in HANDSHAKE_PROTOCOL_VERSIONS:
             negotiated_version = client_version
         else:
@@ -281,7 +281,7 @@ class MCPServer:
         """The handler of ``method`` at ``version``, or None if the server does not implement it there."""
         rules = VERSION_RULES[version]
         match method:
-            # server/discover exists only in 2026-07-28: a 2025-xx request gets method not found
+            # server/discover exists only in 2026-07-28: a legacy request gets method not found
             case "server/discover" if rules.discover:
                 return self._handle_discover
             case "ping" if rules.ping:
