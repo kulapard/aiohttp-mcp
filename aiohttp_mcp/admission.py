@@ -172,7 +172,7 @@ def _check_request_meta(request: web.Request, rpc_request: JSONRPCRequest, serve
     # Absent asks for no log messages; null is not a level
     if VERSION_RULES[served_version].request_log_level and LOG_LEVEL_META_KEY in meta:
         level = meta[LOG_LEVEL_META_KEY]
-        if not (isinstance(level, str) and level in LOG_LEVELS):
+        if level not in LOG_LEVELS:
             return _refused(
                 HTTPStatus.BAD_REQUEST,
                 f"Invalid params: params._meta {LOG_LEVEL_META_KEY} must be one of {', '.join(LOG_LEVELS)}",

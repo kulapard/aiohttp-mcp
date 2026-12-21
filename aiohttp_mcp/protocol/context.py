@@ -10,7 +10,7 @@ import contextvars
 import inspect
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, get_args, get_origin
+from typing import TYPE_CHECKING, Any, get_args, get_origin
 
 if TYPE_CHECKING:
     from aiohttp.web import Request
@@ -93,7 +93,7 @@ class Context:
 
     async def log(
         self,
-        level: Literal["debug", "info", "warning", "error"],
+        level: LoggingLevel,
         message: str,
         *,
         logger_name: str | None = None,
@@ -101,7 +101,10 @@ class Context:
         """Send a log message to the MCP client.
 
         A no-op below the level the request asks for, and for a 2026-07-28 request that asks for no log messages.
+        Raises ``ValueError`` for a ``level`` that is not a log level, whatever the request asks for.
         """
+        if level not in LOG_LEVELS:
+            raise ValueError(f"Unknown log level: {level!r}; expected one of {', '.join(LOG_LEVELS)}")
         sender = self._send_notification
         min_level = self._request_context.log_level
         if sender is None or min_level is None or LOG_LEVELS.index(level) < LOG_LEVELS.index(min_level):

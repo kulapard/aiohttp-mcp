@@ -5,7 +5,7 @@ Replaces mcp.server.lowlevel.Server: handles one JSON-RPC request and returns it
 
 import logging
 from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from .context import Context, RequestContext, reset_current_context, set_current_context
 from .models import (
@@ -352,5 +352,4 @@ def _log_level(params: dict[str, Any], version: str) -> LoggingLevel | None:
 
 def _known_level(value: Any) -> LoggingLevel | None:
     """``value`` if it is a log level, else None."""
-    # Compared, not looked up: a value that is a list or an object is unhashable
-    return next((level for level in LOG_LEVELS if level == value), None)
+    return cast(LoggingLevel, value) if value in LOG_LEVELS else None
