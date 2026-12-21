@@ -291,8 +291,7 @@ class Registry:
             return {"content": _content_at(_build_content(td, result), version)}
 
         object_only = VERSION_RULES[version].structured_output is StructuredOutput.OBJECT
-        structured = _build_structured_content(td.structured_adapter, result, object_only=object_only)
-        text = _json_module.dumps(structured, ensure_ascii=False, separators=(",", ":"))
+        structured, text = _build_structured_content(td.structured_adapter, result, object_only=object_only)
         return {"content": [TextContent(text=text)], "structuredContent": structured}
 
     async def _call_tool(self, name: str, arguments: dict[str, Any]) -> tuple[ToolDef, Any]:
@@ -744,21 +743,34 @@ def _build_content(td: ToolDef, result: Any) -> list[Content]:
     return _convert_to_content(result)
 
 
-def _build_structured_content(adapter: TypeAdapter[Any], result: Any, *, object_only: bool) -> Any:
-    """The return value as ``structuredContent``: any JSON value, or only an object when ``object_only``."""
+def _build_structured_content(adapter: TypeAdapter[Any], result: Any, *, object_only: bool) -> tuple[Any, str]:
+    """The return value as ``structuredContent`` and its JSON text.
+
+    ``structuredContent`` is any JSON value, or only an object when ``object_only``. It is checked against the
+    return type when the value is converted, and an instance of a model or dataclass is sent as it is: a model
+    changed after construction, or a stdlib dataclass built with a value that breaks a field constraint, goes out
+    with that value (#160). ``ConfigDict(validate_assignment=True)`` makes an assignment to a model's own fields
+    raise inside the tool, which becomes a tool error; it does not cover ``model_construct()``,
+    ``model_copy(update=...)``, a change inside a container field or a nested model without the setting.
+
+    A NaN or infinity becomes a tool error here only if pydantic leaves it a float: under a serializer without a
+    return type pydantic writes it as ``None`` (#158).
+    """
     try:
         validated = adapter.validate_python(result)
         # Pydantic only warns when a model was mutated into a value its schema forbids
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             structured = adapter.dump_python(validated, mode="json", by_alias=True)
+        # JSON has no NaN or Infinity: the transport would send null against the schema, json.dumps invalid JSON (#158)
+        text = _json_module.dumps(structured, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     except Exception as e:
         raise ToolError(f"Tool output does not match its output schema: {e}") from e
 
     if object_only and not isinstance(structured, dict):
         raise ToolError("Tool output does not match its output schema: not an object")
 
-    return structured
+    return structured, text
 
 
 _CONTENT_TYPES = (TextContent, ImageContent, AudioContent, EmbeddedResource, ResourceLink)
