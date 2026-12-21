@@ -250,7 +250,8 @@ async def test_discover_returns_versions_capabilities_and_identity(
 
     expected = {
         "supportedVersions": ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"],
-        "capabilities": {"prompts": {}, "resources": {}, "tools": {}},
+        # Logging, Capabilities: "Servers that emit log message notifications MUST declare the logging capability"
+        "capabilities": {"logging": {}, "prompts": {}, "resources": {}, "tools": {}},
         **expected_instructions,
         **CACHE_HINTS,
     }

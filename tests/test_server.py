@@ -598,6 +598,36 @@ class TestRequestLogLevel:
         assert [n.params["level"] for n in notifications if n.params] == ["debug", "info", "warning", "error"]
 
 
+class TestSetLevel:
+    """2025-11-25, Logging, Setting Log Level: "clients MAY send a logging/setLevel request", and Error Handling:
+    "Invalid log level: -32602". Without sessions no later request keeps the level, so it changes nothing.
+    2026-07-28 removes the method (Key Changes, Major changes, item 5)."""
+
+    @pytest.mark.parametrize("version", ["2025-03-26", "2025-06-18", "2025-11-25"])
+    async def test_known_level_gets_an_empty_result(self, server: MCPServer, version: str) -> None:
+        request = JSONRPCRequest(id=1, method="logging/setLevel", params={"level": "notice"})
+
+        assert await _run_request(server, request, version) == {}
+
+    @pytest.mark.parametrize(
+        "params",
+        [{}, {"level": "verbose"}, {"level": "INFO"}, {"level": None}, {"level": ["info"]}, {"level": {"a": 1}}],
+    )
+    async def test_unknown_level_gets_invalid_params(self, server: MCPServer, params: dict[str, Any]) -> None:
+        request = JSONRPCRequest(id=1, method="logging/setLevel", params=params)
+
+        result = await _run_request(server, request, "2025-11-25")
+
+        assert result["_error"]["code"] == INVALID_PARAMS
+
+    async def test_method_is_unknown_at_2026_07_28(self, server: MCPServer) -> None:
+        request = JSONRPCRequest(id=1, method="logging/setLevel", params={"level": "info"})
+
+        result = await _run_request(server, request, "2026-07-28")
+
+        assert result["_error"]["code"] == METHOD_NOT_FOUND
+
+
 class TestListCursor:
     """Pagination, Error Handling (2025-11-25 and 2026-07-28): "Invalid cursors SHOULD result in an error with
     code -32602 (Invalid params)." Lists are not paginated, so the server has issued no cursor it could accept."""

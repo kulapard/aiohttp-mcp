@@ -28,6 +28,7 @@ from .models import (
     JSONRPCNotification,
     JSONRPCRequest,
     JSONRPCResponse,
+    LoggingCapability,
     LoggingLevel,
     PromptsCapability,
     ResourcesCapability,
@@ -168,6 +169,8 @@ class MCPServer:
             negotiated_version = LATEST_PROTOCOL_VERSION
 
         capabilities = ServerCapabilities(
+            # Logging, Capabilities: "Servers that emit log message notifications MUST declare the logging capability"
+            logging=LoggingCapability(),
             prompts=PromptsCapability(listChanged=True),
             resources=ResourcesCapability(subscribe=False, listChanged=True),
             tools=ToolsCapability(listChanged=True),
@@ -195,6 +198,7 @@ class MCPServer:
         """Handle a 2026-07-28 ``server/discover`` request."""
         # No listChanged/subscribe: 2026-07-28 delivers those notifications only via subscriptions/listen (#98)
         capabilities = ServerCapabilities(
+            logging=LoggingCapability(),
             prompts=PromptsCapability(),
             resources=ResourcesCapability(),
             tools=ToolsCapability(),
@@ -206,7 +210,8 @@ class MCPServer:
         )
         return result.model_dump(mode="json", exclude_none=True)
 
-    async def _dispatch(self, method: str, params: dict[str, Any], version: str) -> dict[str, Any]:
+    # One branch per method: the complexity is the number of methods
+    async def _dispatch(self, method: str, params: dict[str, Any], version: str) -> dict[str, Any]:  # noqa: C901
         """Dispatch a JSON-RPC method to the appropriate handler."""
         # server/discover exists only in 2026-07-28: a 2025-xx request gets method not found
         if method == "server/discover" and VERSION_RULES[version].discover:
@@ -240,6 +245,13 @@ class MCPServer:
 
         elif method == "prompts/get":
             return await self._get_prompt(params, version)
+
+        # 2026-07-28 removes logging/setLevel: a request asks for its own log level in _meta
+        elif method == "logging/setLevel" and not VERSION_RULES[version].request_log_level:
+            # Without sessions no later request keeps the level: every legacy request gets every log message
+            if _known_level(params.get("level")) is None:
+                raise _InvalidParamsError("Invalid params: unknown log level")
+            return {}
 
         else:
             raise _MethodNotFoundError(f"Method not found: {method}")
@@ -335,6 +347,10 @@ def _log_level(params: dict[str, Any], version: str) -> LoggingLevel | None:
     if not VERSION_RULES[version].request_log_level:
         return "debug"
     meta = params.get("_meta")
-    level = meta.get(LOG_LEVEL_META_KEY) if isinstance(meta, dict) else None
-    # Compared, not looked up: a level that is a list or an object is unhashable
-    return next((known for known in LOG_LEVELS if known == level), None)
+    return _known_level(meta.get(LOG_LEVEL_META_KEY) if isinstance(meta, dict) else None)
+
+
+def _known_level(value: Any) -> LoggingLevel | None:
+    """``value`` if it is a log level, else None."""
+    # Compared, not looked up: a value that is a list or an object is unhashable
+    return next((level for level in LOG_LEVELS if level == value), None)

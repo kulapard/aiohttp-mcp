@@ -16,6 +16,7 @@ from mcp import Client, MCPError
 from mcp.types import (
     ContentBlock,
     DiscoverResult,
+    LoggingCapability,
     LoggingLevel,
     LoggingMessageNotificationParams,
     PromptsCapability,
@@ -184,7 +185,10 @@ async def test_official_client_adopts_the_discover_result() -> None:
     assert discover_result == DiscoverResult(
         supported_versions=["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"],
         capabilities=ServerCapabilities(
-            prompts=PromptsCapability(), resources=ResourcesCapability(), tools=ToolsCapability()
+            logging=LoggingCapability(),
+            prompts=PromptsCapability(),
+            resources=ResourcesCapability(),
+            tools=ToolsCapability(),
         ),
         instructions="Use the tools",
         ttl_ms=0,
@@ -210,6 +214,23 @@ async def test_official_client_receives_tool_notifications_over_sse(mode: str) -
             await client.call_tool("add", {"a": 1, "b": 2}, progress_callback=on_progress)
 
     assert (logs, seen_progress) == (["adding"], [(1.0, 2.0)])
+
+
+# The client warns that 2026-07-28 deprecates Logging; the library keeps it (#175)
+@pytest.mark.filterwarnings("ignore:The logging capability is deprecated")
+async def test_official_legacy_client_sets_a_log_level_that_no_later_request_keeps() -> None:
+    logs: list[Any] = []
+
+    async def on_log(params: LoggingMessageNotificationParams) -> None:
+        logs.append(params.data)
+
+    async with run_server(build_app_builder(json_response=False)) as url:
+        async with Client(url, mode="legacy", logging_callback=on_log) as client:
+            await client.set_logging_level("error")
+            # Without sessions the level changes nothing: the next request still gets its info message
+            await client.call_tool("add", {"a": 1, "b": 2})
+
+    assert logs == ["adding"]
 
 
 @pytest.mark.parametrize(
