@@ -54,8 +54,8 @@ async def _handle_until_disconnect(
 
     A cancelled request sends nothing more: this raises ``asyncio.CancelledError`` into the handler, as aiohttp
     does when it cancels the handler on a disconnect (``handler_cancellation=True``). Without
-    ``disconnect_cancels`` the request runs on after that, in its own task; a handler cancelled for any other
-    reason, such as shutdown, cancels the request at every version.
+    ``disconnect_cancels`` the request runs on after that, in its own task, once its client is gone; a handler
+    cancelled while the client is still connected, as on shutdown, cancels the request at every version.
     """
     task = asyncio.create_task(handling)
     try:

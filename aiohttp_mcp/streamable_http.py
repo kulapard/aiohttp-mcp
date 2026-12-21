@@ -60,10 +60,10 @@ async def sse_stream(
     """Open an SSE stream, then send the notifications ``handle`` produces and its response, each as an event.
 
     The response ends the stream: a message sent after it, such as one from a task the tool left running, is
-    dropped. A client that closes the stream gets nothing more for the request, but the request runs to
-    completion: a write that fails drops that message and every later one. Neither case raises into the tool;
-    a notification that cannot be serialized does, such as a log message with a lone surrogate, so the tool
-    fails with it instead of leaving the client without a response.
+    dropped. A client that closes the stream gets nothing more for the request: a write that fails drops that
+    message and every later one. Whether the request runs on is the handler's decision (#180). Neither case
+    raises into the tool; a notification that cannot be serialized does, such as a log message with a lone
+    surrogate, so the tool fails with it instead of leaving the client without a response.
     """
     async with sse_response(request, headers=SSE_HEADERS, allow_all_methods=True) as sse:
         open_ = True
