@@ -34,13 +34,13 @@ class AiohttpMCP:
         name: str | None = None,
         instructions: str | None = None,
         debug: bool = False,
+        # Keyword-only after debug: 0.7.x had log_level fourth, so a 0.7.x call with four or more positionals raises
+        # TypeError instead of binding them one place left (#213; #177: old code fails loudly)
+        *,
         warn_on_duplicate_resources: bool = True,
         warn_on_duplicate_tools: bool = True,
         warn_on_duplicate_prompts: bool = True,
-        *,
-        # The server's own version for serverInfo, not a protocol version. Keyword-only: a positional call written for
-        # an earlier release's signature raises TypeError instead of binding its seventh argument here (#177: old code
-        # fails loudly)
+        # The server's own version for serverInfo, not a protocol version
         version: str = "1.0.0",
     ) -> None:
         self._registry = Registry(
