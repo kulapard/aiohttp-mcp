@@ -88,7 +88,6 @@ async def test_pre_parse_json_list_string() -> None:
     meta = func_metadata(f)
     result = await meta.call_fn_with_arg_validation(
         fn=f,
-        fn_is_async=False,
         arguments_to_validate={"items": '["a", "b"]'},
         arguments_to_pass_directly=None,
     )
@@ -104,7 +103,6 @@ async def test_pre_parse_json_ignores_plain_string() -> None:
     meta = func_metadata(f)
     result = await meta.call_fn_with_arg_validation(
         fn=f,
-        fn_is_async=False,
         arguments_to_validate={"name": "hello"},
         arguments_to_pass_directly=None,
     )
@@ -120,7 +118,6 @@ async def test_pre_parse_json_ignores_scalar() -> None:
     meta = func_metadata(f)
     result = await meta.call_fn_with_arg_validation(
         fn=f,
-        fn_is_async=False,
         arguments_to_validate={"count": "42"},
         arguments_to_pass_directly=None,
     )
@@ -144,7 +141,6 @@ async def test_call_async_function() -> None:
     meta = func_metadata(f)
     result = await meta.call_fn_with_arg_validation(
         fn=f,
-        fn_is_async=True,
         arguments_to_validate={"x": 5},
         arguments_to_pass_directly=None,
     )
@@ -158,7 +154,6 @@ async def test_call_with_extra_args() -> None:
     meta = func_metadata(f, skip_names=("extra",))
     result = await meta.call_fn_with_arg_validation(
         fn=f,
-        fn_is_async=False,
         arguments_to_validate={"x": 1},
         arguments_to_pass_directly={"extra": "injected"},
     )
@@ -174,7 +169,6 @@ async def test_pre_parse_json_dict_string() -> None:
     meta = func_metadata(f)
     result = await meta.call_fn_with_arg_validation(
         fn=f,
-        fn_is_async=False,
         arguments_to_validate={"data": '{"a": 1}'},
         arguments_to_pass_directly=None,
     )
@@ -312,7 +306,6 @@ async def test_pre_parse_json_aliased_parameter() -> None:
     meta = func_metadata(f)
     result = await meta.call_fn_with_arg_validation(
         fn=f,
-        fn_is_async=False,
         arguments_to_validate={"json": '["a", "b"]'},
         arguments_to_pass_directly=None,
     )
@@ -328,7 +321,6 @@ async def test_pre_parse_json_ignores_text_that_is_not_json() -> None:
     meta = func_metadata(f)
     result = await meta.call_fn_with_arg_validation(
         fn=f,
-        fn_is_async=False,
         arguments_to_validate={"name": "hello"},
         arguments_to_pass_directly=None,
     )

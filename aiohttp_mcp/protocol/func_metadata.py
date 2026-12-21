@@ -17,7 +17,7 @@ from .typedefs import get_fn_name
 
 
 class InvalidSignature(Exception):
-    """Raised when a function has an invalid signature for MCP tool use."""
+    """Raised when a callable cannot be registered as a tool, resource or prompt."""
 
 
 class _CleanSchemaGenerator(GenerateJsonSchema):
@@ -63,7 +63,6 @@ class FuncMetadata(BaseModel):
     async def call_fn_with_arg_validation(
         self,
         fn: Callable[..., Any],
-        fn_is_async: bool,
         arguments_to_validate: dict[str, Any],
         arguments_to_pass_directly: dict[str, Any] | None,
     ) -> Any:
@@ -72,11 +71,7 @@ class FuncMetadata(BaseModel):
         arguments_parsed_model = self.arg_model.model_validate(arguments_pre_parsed)
         arguments_parsed_dict = arguments_parsed_model.model_dump_one_level()
         arguments_parsed_dict |= arguments_to_pass_directly or {}
-
-        if fn_is_async:
-            return await fn(**arguments_parsed_dict)
-        else:
-            return fn(**arguments_parsed_dict)
+        return await call_awaiting(fn, arguments_parsed_dict)
 
     def _pre_parse_json(self, data: dict[str, Any]) -> dict[str, Any]:
         """Pre-parse string values that should be JSON.
@@ -117,6 +112,28 @@ def _pre_parsed(value: str) -> Any:
     if isinstance(pre_parsed, str | int | float):
         return value
     return pre_parsed
+
+
+async def call_awaiting(fn: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
+    """Call ``fn`` with ``kwargs``, await what it returns for as long as that is awaitable, and list a generator.
+
+    The result decides, not ``fn``: a callable instance with ``async def __call__``, or a sync wrapper that
+    returns a coroutine, is not a coroutine function but returns one, and an ``async def`` may return another
+    coroutine. A generator or async generator, from a generator function or returned, becomes the list of what
+    it yields, as if ``fn`` had returned that list (#226).
+    """
+    result = fn(**kwargs)
+    while inspect.isawaitable(result):
+        awaited = await result
+        # A Tortoise ORM model awaits to itself: awaiting it again would never end, nor yield to the event loop
+        if awaited is result:
+            break
+        result = awaited
+    if inspect.isasyncgen(result):
+        return [item async for item in result]
+    if inspect.isgenerator(result):
+        return list(result)
+    return result
 
 
 def func_metadata(
