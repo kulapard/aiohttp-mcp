@@ -138,7 +138,7 @@ class _HeldResponse:
         if self._timer is not None:
             self._timer.cancel()
         if self._opening is not None:
-            # Never cancelled inside prepare(), which ends at once: only a prepared stream has pings to stop
+            # Wait for an opening still under way: only a prepared stream has pings to stop
             await asyncio.wait({self._opening})
             if not self._opening.cancelled() and self._opening.exception() is None:
                 self._sse.stop_streaming()
@@ -152,7 +152,8 @@ class _HeldResponse:
         self._open_stream()
         assert self._opening is not None
         try:
-            await self._opening
+            # Shielded: the opening is shared, and a sender cancelled meanwhile must not cancel it for the others
+            await asyncio.shield(self._opening)
             await self._sse.send(data=data, event="message")
         except (ConnectionResetError, TimeoutError):
             # ConnectionResetError: the client closed the stream. TimeoutError: aiohttp-sse found the client

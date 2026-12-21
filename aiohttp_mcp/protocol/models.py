@@ -58,7 +58,7 @@ class VersionRules:
     # The error code of resources/read for a URI no resource matches
     unknown_resource_code: int
     structured_output: StructuredOutput
-    # ping exists. 2026-07-28 removes it, and logging/setLevel with it (Key Changes, Major changes, item 5)
+    # ping exists. 2026-07-28 removes it (Key Changes, Major changes, item 5)
     ping: bool
     # The HTTP status of a handler error whose code the revision ties to one; every other response gets 200
     error_statuses: Mapping[int, HTTPStatus]

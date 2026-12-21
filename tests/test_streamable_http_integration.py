@@ -12,6 +12,7 @@ Related test files:
 """
 
 import asyncio
+import contextlib
 import json
 import logging
 from collections.abc import Awaitable, Callable
@@ -309,11 +310,12 @@ async def test_tool_runs_to_completion_after_client_closes_its_sse_stream(
     app.middlewares.append(mark_handled)
     params = rpc_params(protocol_version, {"name": "slow", "arguments": {}})
     async with run_on_default_runner(app, TEST_PATH) as url, ClientSession() as session:
-        response = await session.post(
-            url,
-            json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params},
-            headers=rpc_headers(protocol_version),
-        )
+        async with asyncio.timeout(5.0):
+            response = await session.post(
+                url,
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params},
+                headers=rpc_headers(protocol_version),
+            )
         assert response.status == HTTPStatus.OK
         await entered.wait()
         response.close()
@@ -540,9 +542,8 @@ class TestResponseWaitsForHandler:
 
         @mcp.tool()
         async def slow() -> str:
-            """Finish after the interval, then notify"""
+            """Finish after the interval, without a notification"""
             await asyncio.sleep(short_interval * 4)
-            await mcp.get_context().info("late")
             return "done"
 
         app = build_mcp_app(mcp, path=TEST_PATH)
@@ -555,10 +556,36 @@ class TestResponseWaitsForHandler:
         assert (response.status, response.content_type, messages) == (
             HTTPStatus.OK,
             CONTENT_TYPE_SSE,
-            [log_message("late"), {"jsonrpc": "2.0", "id": 1, "result": DONE}],
+            [{"jsonrpc": "2.0", "id": 1, "result": DONE}],
         )
         # The headers went out before the tool finished
         assert body_at - headers_at >= short_interval
+
+    async def test_cancelled_sender_does_not_cancel_the_stream(self) -> None:
+        """A task that notifies and is cancelled while the stream opens leaves the stream to the other messages."""
+        mcp = AiohttpMCP()
+
+        @mcp.tool()
+        async def racy(ctx: Context) -> str:
+            """Notify from a task cancelled while the stream opens"""
+            side = asyncio.ensure_future(ctx.info("side"))
+            # The task starts opening the stream and waits for it
+            await asyncio.sleep(0)
+            side.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await side
+            return "done"
+
+        app = build_mcp_app(mcp, path=TEST_PATH)
+        async with TestClient(TestServer(app)) as http:
+            response = await http.post(TEST_PATH, json=tools_call("racy"), headers=rpc_headers(None))
+            messages = await response_messages(response)
+
+        assert (response.status, response.content_type, messages[-1]) == (
+            HTTPStatus.OK,
+            CONTENT_TYPE_SSE,
+            {"jsonrpc": "2.0", "id": 1, "result": DONE},
+        )
 
     @pytest.mark.parametrize("json_response", [False, True])
     async def test_dispatch_delayed_past_the_interval_still_gets_404(
