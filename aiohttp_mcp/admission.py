@@ -7,6 +7,7 @@ Admission reads HTTP; nothing in ``protocol/`` does. Only a POST reaches it:
 the server answers every other HTTP method with 405 (ADR 0003).
 """
 
+import json
 from dataclasses import dataclass
 from http import HTTPStatus
 
@@ -26,7 +27,6 @@ from .protocol.models import (
     UNSUPPORTED_PROTOCOL_VERSION,
     ErrorData,
     JSONRPCMessage,
-    JSONRPCNotification,
     JSONRPCRequest,
 )
 from .protocol.typedefs import RequestId
@@ -79,17 +79,17 @@ async def admit(request: web.Request, supported_versions: list[str]) -> Admitted
     if len(body) > MAXIMUM_MESSAGE_SIZE:
         return _refused(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Payload Too Large: Message exceeds maximum size")
 
+    # Basic, Requests: "Requests MUST include a string or integer ID. Unlike base JSON-RPC, the ID MUST NOT be null."
+    # Read the id before the message models do: they coerce a bool to 1 and match an invalid request to another model
+    if _has_invalid_request_id(body):
+        return _refused(HTTPStatus.BAD_REQUEST, "Invalid Request: id must be a string or an integer")
+
     try:
         message = JSONRPCMessage.model_validate_json(body)
     except ValidationError as e:
         if any(err["type"] == "json_invalid" for err in e.errors()):
             return _refused(HTTPStatus.BAD_REQUEST, f"Parse error: {e!s}", PARSE_ERROR)
         return _refused(HTTPStatus.BAD_REQUEST, f"Validation error: {e!s}", INVALID_PARAMS)
-
-    # Basic, Requests: "Requests MUST include a string or integer ID. Unlike base JSON-RPC, the ID MUST NOT be null."
-    # A message with an id that is not a valid request matches JSONRPCNotification, which keeps the id as an extra
-    if isinstance(message.root, JSONRPCNotification) and "id" in (message.root.model_extra or {}):
-        return _refused(HTTPStatus.BAD_REQUEST, "Invalid Request: id must be a string or an integer")
 
     # A refused notification or response answers no request of the client: its error has no id
     request_id = message.root.id if isinstance(message.root, JSONRPCRequest) else None
@@ -101,6 +101,21 @@ async def admit(request: web.Request, supported_versions: list[str]) -> Admitted
         if refused is not None:
             return refused
     return Admitted(served_version=served_version, message=message)
+
+
+def _has_invalid_request_id(body: str) -> bool:
+    """True if the body is a JSON object with a ``method`` and an ``id`` that is not a string or an integer.
+
+    A body that is not JSON is left to the parse step, and an object without a ``method`` is not a request.
+    """
+    try:
+        raw = json.loads(body)
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(raw, dict) or "method" not in raw or "id" not in raw:
+        return False
+    request_id = raw["id"]
+    return not (isinstance(request_id, str) or (isinstance(request_id, int) and not isinstance(request_id, bool)))
 
 
 def _served_version(request: web.Request, supported_versions: list[str], request_id: RequestId | None) -> str | Refused:

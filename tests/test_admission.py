@@ -208,6 +208,16 @@ class StartsWith:
             ]
         ],
         pytest.param(
+            Case(body={**TOOLS_LIST, "id": True, "error": {"code": INVALID_REQUEST, "message": "oops"}}),
+            refused(HTTPStatus.BAD_REQUEST, INVALID_REQUEST, INVALID_REQUEST_ID_MESSAGE),
+            id="post-request-id-bool-with-error-member",
+        ),
+        pytest.param(
+            Case(body={"jsonrpc": "2.0", "method": 1, "id": None}),
+            refused(HTTPStatus.BAD_REQUEST, INVALID_REQUEST, INVALID_REQUEST_ID_MESSAGE),
+            id="post-request-id-null-with-method-not-a-string",
+        ),
+        pytest.param(
             Case(headers=rpc_headers("2099-01-01"), body={**TOOLS_LIST, "id": None}),
             refused(HTTPStatus.BAD_REQUEST, INVALID_REQUEST, INVALID_REQUEST_ID_MESSAGE),
             id="post-request-id-checked-before-version",
