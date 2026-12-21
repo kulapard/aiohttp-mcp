@@ -84,6 +84,7 @@ NAME_INVALID = "Header mismatch: Mcp-Name header contains invalid characters"
 NAME_NOT_BASE64 = "Header mismatch: Mcp-Name header is not Base64-encoded UTF-8"
 BATCH_NOT_SERVED = "Invalid Request: a batch is served only at 2025-03-26"
 BATCH_EMPTY = "Invalid Request: the batch is empty"
+BATCH_TOO_LARGE = "Invalid Request: a batch has more than 100 elements"
 BATCH_MIXED = "Invalid Request: a batch cannot mix responses with requests or notifications"
 NOT_A_MESSAGE = "Invalid Request: not a JSON-RPC request or notification"
 INITIALIZE_IN_BATCH = "Invalid Request: initialize must not be part of a batch"
@@ -775,6 +776,45 @@ class StartsWith:
             Case(headers=rpc_headers(None), body=[1, CLIENT_RESPONSE]),
             admitted_batch("2025-03-26", element_error(INVALID_REQUEST, NOT_A_MESSAGE)),
             id="post-batch-invalid-element-is-answered-beside-a-response",
+        ),
+        # JSON-RPC 2.0, Request object: jsonrpc "MUST be exactly "2.0"", and params, if present, "MUST be" a structured
+        # value. 2025-03-26, Basic, Responses: "a response MUST NOT set both" result and error. Checked on the element
+        # as sent, before the message models fill in a default
+        *[
+            pytest.param(
+                Case(headers=rpc_headers(None), body=[element, {**TOOLS_LIST, "id": "b"}]),
+                admitted_batch("2025-03-26", element_error(INVALID_REQUEST, NOT_A_MESSAGE), {**TOOLS_LIST, "id": "b"}),
+                id=f"post-batch-element-{name}-gets-its-own-error",
+            )
+            for name, element in [
+                ("without-jsonrpc", {key: value for key, value in TOOLS_LIST.items() if key != "jsonrpc"}),
+                ("with-jsonrpc-1-0", {**TOOLS_LIST, "jsonrpc": "1.0"}),
+                ("with-jsonrpc-a-number", {**TOOLS_LIST, "jsonrpc": 2.0}),
+                ("with-params-null", {**TOOLS_LIST, "params": None}),
+                ("notification-without-jsonrpc", {"method": "notifications/initialized"}),
+                ("with-result-and-error", {**CLIENT_RESPONSE, "error": {"code": PARSE_ERROR, "message": "oops"}}),
+                ("response-without-jsonrpc", {"id": 3, "result": {}}),
+            ]
+        ],
+        pytest.param(
+            Case(headers=rpc_headers(None), body=[{"id": 3, "result": {}}, CLIENT_RESPONSE]),
+            admitted_batch("2025-03-26", element_error(INVALID_REQUEST, NOT_A_MESSAGE)),
+            id="post-batch-response-without-jsonrpc-is-not-a-response",
+        ),
+        pytest.param(
+            Case(headers=rpc_headers(None), body=[{**TOOLS_LIST, "id": n} for n in range(100)]),
+            admitted_batch("2025-03-26", *[{**TOOLS_LIST, "id": n} for n in range(100)]),
+            id="post-batch-of-100-elements",
+        ),
+        pytest.param(
+            Case(headers=rpc_headers(None), body=[INITIALIZED] * 101),
+            refused(HTTPStatus.BAD_REQUEST, INVALID_REQUEST, BATCH_TOO_LARGE),
+            id="post-batch-over-100-elements",
+        ),
+        pytest.param(
+            Case(headers=rpc_headers(MODERN), body=[INITIALIZED] * 101),
+            refused(HTTPStatus.BAD_REQUEST, INVALID_REQUEST, BATCH_NOT_SERVED),
+            id="post-batch-served-checked-before-size",
         ),
         # 2025-03-26, Lifecycle, Initialization: "The initialize request MUST NOT be part of a JSON-RPC batch"
         pytest.param(

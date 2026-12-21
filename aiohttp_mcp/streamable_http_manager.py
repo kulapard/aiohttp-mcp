@@ -3,6 +3,7 @@
 Serves each POST request in one handler and keeps no state between requests (ADR 0003).
 """
 
+import asyncio
 import functools
 import logging
 from collections.abc import Callable
@@ -11,7 +12,7 @@ from http import HTTPStatus
 from aiohttp import web
 
 from .admission import AdmittedBatch, Refused, admit
-from .protocol.models import INTERNAL_ERROR, JSONRPCError, JSONRPCRequest, JSONRPCResponse
+from .protocol.models import INTERNAL_ERROR, ErrorData, JSONRPCError, JSONRPCRequest, JSONRPCResponse
 from .protocol.server import MCPServer, NotificationSink
 from .protocol.typedefs import RequestId
 from .streamable_http import (
@@ -126,13 +127,25 @@ class StreamableHTTPSessionManager:
         send_notification: NotificationSink | None = None,
         method_found: Callable[[], None] | None = None,
     ) -> JSONRPCResponse | JSONRPCError:
-        """The response to one element of a batch: its request's, or the error admission answered it with."""
+        """The response to one element of a batch: its request's, or the error admission answered it with.
+
+        A request that ends with ``CancelledError`` though nothing cancelled its task, as a tool awaiting a future
+        someone else cancelled does, gets ``-32603``: the batch's other responses still go out. A cancelled handler
+        cancels this task, and that cancellation propagates.
+        """
         if isinstance(element, JSONRPCError):
             return element
-        return await self.server.handle_request(
-            element,
-            served_version,
-            http_request=request,
-            send_notification=send_notification,
-            method_found=method_found,
-        )
+        try:
+            return await self.server.handle_request(
+                element,
+                served_version,
+                http_request=request,
+                send_notification=send_notification,
+                method_found=method_found,
+            )
+        except asyncio.CancelledError:
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                raise
+            logger.warning("Request %r of a batch was cancelled on its own", element.id)
+            return JSONRPCError(id=element.id, error=ErrorData(code=INTERNAL_ERROR, message="Request cancelled"))

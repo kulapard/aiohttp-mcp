@@ -28,6 +28,7 @@ from .utils import no_task_left, response_messages, rpc_headers, run_on_default_
 TEST_PATH = "/mcp"
 INITIALIZED = {"jsonrpc": "2.0", "method": "notifications/initialized"}
 CLIENT_RESPONSE = {"jsonrpc": "2.0", "id": 3, "result": {}}
+NOT_A_MESSAGE = "Invalid Request: not a JSON-RPC request or notification"
 INVALID_ID = {
     "jsonrpc": "2.0",
     "error": {"code": -32600, "message": "Invalid Request: id must be a string or an integer"},
@@ -263,13 +264,14 @@ async def test_requests_run_to_completion_after_the_client_closes_the_stream() -
         {**tools_call("slow", number), "params": {"name": "slow", "arguments": {"number": number}}} for number in (0, 1)
     ]
     async with run_on_default_runner(app, TEST_PATH) as url, ClientSession() as session, asyncio.timeout(5.0):
+        # Taken before the POST, and compared while the server still runs: every task the batch started has ended
+        before = asyncio.all_tasks()
         response = await session.post(url, json=batch, headers=rpc_headers(None))
         assert response.status == HTTPStatus.OK
         await asyncio.gather(*(event.wait() for event in entered))
         response.close()
         while requests[0].transport is not None:
             await asyncio.sleep(0.01)
-        before = asyncio.all_tasks()
         release.set()
         await handled.wait()
         idle = await no_task_left(before)
@@ -382,12 +384,148 @@ async def test_cancelled_handler_ends_after_every_request_of_the_batch(json_resp
     app = build_mcp_app(mcp, path=TEST_PATH, json_response=json_response)
     app.middlewares.append(deadline)
     async with TestClient(TestServer(app)) as http, asyncio.timeout(5.0):
+        # Taken before the POST, and compared while the server still runs; the connection closes after the
+        # response, so that its keep-alive task is not counted
+        before = asyncio.all_tasks()
         response = await http.post(
             TEST_PATH,
             json=[tools_call("quick_to_stop", 1), tools_call("slow_to_stop", 2)],
+            headers={**rpc_headers(None), "Connection": "close"},
+        )
+        await response.read()
+        idle = await no_task_left(before)
+
+    assert (response.status, seen_at_deadline, idle) == (HTTPStatus.GATEWAY_TIMEOUT, [["slow_to_stop"]], True)
+
+
+def build_recording_mcp(recorded: list[Any]) -> AiohttpMCP:
+    mcp = AiohttpMCP()
+
+    @mcp.tool()
+    async def record() -> str:
+        """Record the id of the request that called it"""
+        ctx = mcp.get_context()
+        recorded.append(ctx.request_id)
+        return "recorded"
+
+    return mcp
+
+
+@pytest.mark.parametrize("json_response", [False, True])
+async def test_element_admission_refuses_has_no_side_effect(json_response: bool) -> None:
+    """An element that is not a valid request does not run, even where a message model would fill in what it lacks,
+    and does not stop a valid sibling."""
+    recorded: list[Any] = []
+    without_jsonrpc = {key: value for key, value in tools_call("record", 1).items() if key != "jsonrpc"}
+    batch = [
+        without_jsonrpc,
+        {**tools_call("record", 2), "params": None},
+        tools_call("record", 3),
+        {**CLIENT_RESPONSE, "error": {"code": -32700, "message": "oops"}},
+    ]
+    app = build_mcp_app(build_recording_mcp(recorded), path=TEST_PATH, json_response=json_response)
+    async with TestClient(TestServer(app)) as http:
+        response = await http.post(TEST_PATH, json=batch, headers=rpc_headers(None))
+        messages = await response.json() if json_response else await response_messages(response)
+
+    not_a_message = {"jsonrpc": "2.0", "error": {"code": -32600, "message": NOT_A_MESSAGE}}
+    assert (response.status, recorded) == (HTTPStatus.OK, [3])
+    assert sorted(messages, key=json.dumps) == sorted(
+        [not_a_message, not_a_message, text_result(3, "recorded"), not_a_message], key=json.dumps
+    )
+
+
+@pytest.mark.parametrize("json_response", [False, True])
+async def test_batch_over_100_elements_runs_nothing(json_response: bool) -> None:
+    recorded: list[Any] = []
+    app = build_mcp_app(build_recording_mcp(recorded), path=TEST_PATH, json_response=json_response)
+    async with TestClient(TestServer(app)) as http:
+        response = await http.post(
+            TEST_PATH, json=[tools_call("record", n) for n in range(101)], headers=rpc_headers(None)
+        )
+        body = await response.json()
+
+    assert (response.status, body, recorded) == (
+        HTTPStatus.BAD_REQUEST,
+        {"jsonrpc": "2.0", "error": {"code": -32600, "message": "Invalid Request: a batch has more than 100 elements"}},
+        [],
+    )
+
+
+@pytest.mark.parametrize("json_response", [False, True])
+async def test_request_cancelled_on_its_own_gets_an_error_in_its_place(json_response: bool) -> None:
+    """A tool that ends with CancelledError though nothing cancelled the handler, as one awaiting a future someone
+    else cancelled does, gets -32603 with its id: the other responses still reach the client, and the response
+    ends cleanly. 2025-03-26, Streamable HTTP, Sending Messages to the Server, item 6: "one JSON-RPC response per
+    each JSON-RPC request"."""
+    mcp = AiohttpMCP()
+
+    @mcp.tool()
+    async def cancelled() -> str:
+        """Await a future that was cancelled"""
+        future: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+        future.cancel()
+        return await future
+
+    @mcp.tool()
+    async def ok() -> str:
+        """Finish a little later"""
+        await asyncio.sleep(0.01)
+        return "ok"
+
+    app = build_mcp_app(mcp, path=TEST_PATH, json_response=json_response)
+    async with TestClient(TestServer(app)) as http, asyncio.timeout(5.0):
+        response = await http.post(
+            TEST_PATH, json=[tools_call("cancelled", 1), tools_call("ok", 2)], headers=rpc_headers(None)
+        )
+        # Reads to the end: an incomplete body raises here
+        messages = await response.json() if json_response else await response_messages(response)
+
+    assert response.status == HTTPStatus.OK
+    assert sorted(messages, key=json.dumps) == [
+        {"jsonrpc": "2.0", "id": 1, "error": {"code": -32603, "message": "Request cancelled"}},
+        text_result(2, "ok"),
+    ]
+
+
+async def test_timer_does_not_open_the_stream_while_a_cancelled_batch_stops(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A middleware's deadline cancels the handler, and the requests take longer to stop than is left of the ping
+    interval: the stream must not open meanwhile, so that only the middleware's response goes out."""
+    monkeypatch.setattr(EventSourceResponse, "DEFAULT_PING_INTERVAL", 0.08)
+    prepared: list[int] = []
+    mcp = AiohttpMCP()
+
+    @mcp.tool()
+    async def slow_to_stop(ctx: Context) -> str:
+        """Outlast the deadline, then clean up past the ping interval, notifying on the way"""
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.2)
+            await ctx.info("cleaned up")
+            raise
+        return "done"
+
+    @web.middleware
+    async def deadline(request: web.Request, handler: Any) -> web.StreamResponse:
+        try:
+            async with asyncio.timeout(0.04):
+                return await handler(request)  # type: ignore[no-any-return]
+        except TimeoutError:
+            return web.Response(status=HTTPStatus.GATEWAY_TIMEOUT)
+
+    async def record_prepared(request: web.Request, response: web.StreamResponse) -> None:
+        prepared.append(response.status)
+
+    app = build_mcp_app(mcp, path=TEST_PATH)
+    app.middlewares.append(deadline)
+    app.on_response_prepare.append(record_prepared)
+    async with TestClient(TestServer(app)) as http, asyncio.timeout(5.0):
+        response = await http.post(
+            TEST_PATH,
+            json=[tools_call("slow_to_stop", 1), tools_call("slow_to_stop", 2)],
             headers=rpc_headers(None),
         )
         await response.read()
-        idle = await no_task_left(set(asyncio.all_tasks()))
 
-    assert (response.status, seen_at_deadline, idle) == (HTTPStatus.GATEWAY_TIMEOUT, [["slow_to_stop"]], True)
+    assert (response.status, prepared) == (HTTPStatus.GATEWAY_TIMEOUT, [HTTPStatus.GATEWAY_TIMEOUT])

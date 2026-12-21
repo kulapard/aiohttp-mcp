@@ -42,6 +42,9 @@ from .protocol.typedefs import RequestId
 
 # Maximum size for incoming messages
 MAXIMUM_MESSAGE_SIZE = 4 * 1024 * 1024  # 4MB
+# Most elements a batch may carry: its requests all run at once, so one POST must not start an unbounded number of
+# tool calls (2025-03-26, Tools, Security Considerations: servers MUST "Rate limit tool invocations")
+MAXIMUM_BATCH_SIZE = 100
 
 # Content types
 CONTENT_TYPE_JSON = "application/json"
@@ -152,9 +155,10 @@ def _check_media_types(request: web.Request) -> Refused | None:
 def _admit_batch(request: web.Request, raw: list[Any], supported_versions: list[str]) -> AdmittedBatch | Refused:
     """Admit a JSON array, which only 2025-03-26 serves (``VersionRules.batches``).
 
-    Checks, in order: version, that the array serves batches, is not empty, and does not mix responses with
-    requests or notifications. An element refused alone (an invalid message or id, ``initialize``, or ``_meta``)
-    gets its own error in its place, and the other elements are still handled.
+    Checks, in order: version, that the array serves batches, is not empty, has at most ``MAXIMUM_BATCH_SIZE``
+    elements, and does not mix responses with requests or notifications. An element refused alone (an invalid
+    message or id, ``initialize``, or ``_meta``) gets its own error in its place, and the other elements are still
+    handled.
     """
     served_version = _served_version(request, supported_versions, None)
     if isinstance(served_version, Refused):
@@ -164,6 +168,8 @@ def _admit_batch(request: web.Request, raw: list[Any], supported_versions: list[
     # JSON-RPC 2.0, Batch: an empty array gets one Invalid Request error
     if not raw:
         return _refused(HTTPStatus.BAD_REQUEST, "Invalid Request: the batch is empty")
+    if len(raw) > MAXIMUM_BATCH_SIZE:
+        return _refused(HTTPStatus.BAD_REQUEST, f"Invalid Request: a batch has more than {MAXIMUM_BATCH_SIZE} elements")
 
     messages = [_batch_element(element) for element in raw]
     sent = [message.root for message in messages if isinstance(message, JSONRPCMessage)]
@@ -186,13 +192,27 @@ def _admit_batch(request: web.Request, raw: list[Any], supported_versions: list[
 
 
 def _batch_element(raw: Any) -> JSONRPCMessage | ErrorData:
-    """The element ``raw`` of a batch as a message, or the error that answers it if it is none."""
+    """The element ``raw`` of a batch as a message, or the error that answers it if it is none.
+
+    The envelope is checked as sent, before the message models fill in a missing ``jsonrpc`` or read a response
+    that sets both ``result`` and ``error``: such an element must neither run nor count as a response. JSON-RPC 2.0,
+    Request object: ``jsonrpc`` "MUST be exactly "2.0"" and ``params``, if present, a structured value; 2025-03-26,
+    Basic, Responses: a response "MUST NOT set both".
+    """
     if _has_invalid_request_id(raw):
         return ErrorData(code=INVALID_REQUEST, message=_INVALID_ID)
+    not_a_message = ErrorData(code=INVALID_REQUEST, message="Invalid Request: not a JSON-RPC request or notification")
+    if (
+        not isinstance(raw, dict)
+        or raw.get("jsonrpc") != "2.0"
+        or ("params" in raw and raw["params"] is None)
+        or ("result" in raw and "error" in raw)
+    ):
+        return not_a_message
     try:
         return JSONRPCMessage.model_validate(raw)
     except ValidationError:
-        return ErrorData(code=INVALID_REQUEST, message="Invalid Request: not a JSON-RPC request or notification")
+        return not_a_message
 
 
 def _batch_request(

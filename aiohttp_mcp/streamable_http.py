@@ -149,6 +149,9 @@ class _HeldResponse:
 
     def __init__(self, request: web.Request) -> None:
         self._request = request
+        # The handler's task: once it is being cancelled, as by a middleware's deadline, nothing opens the stream, so
+        # that the response the cancellation leads to is the only one, however long the requests take to stop
+        self._handler = asyncio.current_task()
         self._sse = EventSourceResponse(headers=SSE_HEADERS, allow_all_methods=True)
         # Prepares the SSE stream: started once, by the first notification or by the timer, awaited by every write
         self._opening: asyncio.Task[Any] | None = None
@@ -253,7 +256,7 @@ class _HeldResponse:
             self._sse.stop_streaming()
 
     def _open_stream(self) -> None:
-        if self._opening is None:
+        if self._opening is None and not self._handler_cancelling():
             self._opening = asyncio.ensure_future(self._prepare())
             # A failed opening that no write awaited, as when the handler was cancelled, would be logged as never
             # retrieved
@@ -269,9 +272,14 @@ class _HeldResponse:
         await self._sse.prepare(self._request)
         self._streaming = True
 
+    def _handler_cancelling(self) -> bool:
+        return self._handler is not None and self._handler.cancelling() > 0
+
     async def _write(self, data: str) -> None:
         self._open_stream()
-        assert self._opening is not None
+        if self._opening is None:
+            # The handler is being cancelled: the stream never opens, and the message is dropped
+            return
         try:
             # Shielded: the opening is shared, and a sender cancelled meanwhile must not cancel it for the others
             await asyncio.shield(self._opening)
