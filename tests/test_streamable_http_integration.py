@@ -335,6 +335,9 @@ async def test_tool_runs_to_completion_after_client_closes_its_sse_stream(
     app = AppBuilder(mcp=mcp, path=TEST_PATH, json_response=False).build()
     app.middlewares.append(mark_handled)
     params = rpc_params(protocol_version, {"name": "slow", "arguments": {}})
+    if "_meta" in params:
+        # A 2026-07-28 request gets log messages only when it names a level
+        params["_meta"]["io.modelcontextprotocol/logLevel"] = "info"
     async with run_on_default_runner(app, TEST_PATH) as url, ClientSession() as session:
         async with asyncio.timeout(5.0):
             response = await session.post(
@@ -543,15 +546,14 @@ class TestResponseWaitsForHandler:
     @pytest.mark.parametrize("protocol_version", [None, "2026-07-28"])
     async def test_notification_opens_the_stream(self, protocol_version: str | None) -> None:
         app = build_mcp_app(build_notifying_mcp(), path=TEST_PATH)
+        params = rpc_params(protocol_version, {"name": "notifying", "arguments": {}})
+        if "_meta" in params:
+            # A 2026-07-28 request gets log messages only when it names a level
+            params["_meta"]["io.modelcontextprotocol/logLevel"] = "info"
         async with TestClient(TestServer(app)) as http:
             response = await http.post(
                 TEST_PATH,
-                json={
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "tools/call",
-                    "params": rpc_params(protocol_version, {"name": "notifying", "arguments": {}}),
-                },
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params},
                 headers=rpc_headers(protocol_version),
             )
             messages = await response_messages(response)

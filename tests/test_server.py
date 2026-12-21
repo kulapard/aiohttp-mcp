@@ -572,6 +572,92 @@ class TestContextNotifications:
         assert "message" not in notifications[0].params
 
 
+LOG_LEVEL_KEY = "io.modelcontextprotocol/logLevel"
+
+
+class TestRequestLogLevel:
+    """2026-07-28, Logging, Per-request log level: "The server MUST NOT emit notifications/message for a request
+    that does not include this field", and with it "MAY send notifications/message notifications at or above the
+    requested level". Legacy versions have no per-request level: every log message is sent."""
+
+    @pytest.fixture
+    def log_server(self, server: MCPServer) -> MCPServer:
+        async def chatty(ctx: Context) -> str:
+            for level in ("debug", "info", "warning", "error"):
+                await ctx.log(level, level)
+            return "done"
+
+        server.registry.register_tool(chatty)
+        return server
+
+    @staticmethod
+    def _call(meta: dict[str, Any]) -> JSONRPCRequest:
+        return JSONRPCRequest(id=1, method="tools/call", params={"name": "chatty", "arguments": {}, "_meta": meta})
+
+    @pytest.mark.parametrize(
+        ("level", "sent"),
+        [
+            ("debug", ["debug", "info", "warning", "error"]),
+            ("info", ["info", "warning", "error"]),
+            ("notice", ["warning", "error"]),
+            ("warning", ["warning", "error"]),
+            ("critical", []),
+        ],
+    )
+    async def test_modern_request_gets_messages_at_or_above_its_level(
+        self, log_server: MCPServer, level: str, sent: list[str]
+    ) -> None:
+        result, notifications = await _run_request_with_notifications(
+            log_server, self._call({LOG_LEVEL_KEY: level}), "2026-07-28"
+        )
+
+        assert result["isError"] is False
+        assert [n.params["level"] for n in notifications if n.params] == sent
+
+    async def test_modern_request_without_level_gets_no_messages(self, log_server: MCPServer) -> None:
+        result, notifications = await _run_request_with_notifications(log_server, self._call({}), "2026-07-28")
+
+        assert (result["content"], notifications) == ([{"type": "text", "text": "done"}], [])
+
+    @pytest.mark.parametrize("version", ["2025-03-26", "2025-06-18", "2025-11-25"])
+    async def test_legacy_request_gets_every_message(self, log_server: MCPServer, version: str) -> None:
+        _, notifications = await _run_request_with_notifications(
+            log_server, self._call({LOG_LEVEL_KEY: "error"}), version
+        )
+
+        assert [n.params["level"] for n in notifications if n.params] == ["debug", "info", "warning", "error"]
+
+
+class TestSetLevel:
+    """2025-11-25, Logging, Setting Log Level: "clients MAY send a logging/setLevel request", and Error Handling:
+    "Invalid log level: -32602". Without sessions no later request keeps the level, so it changes nothing.
+    2026-07-28 removes the method (Key Changes, Major changes, item 5)."""
+
+    @pytest.mark.parametrize("version", ["2025-03-26", "2025-06-18", "2025-11-25"])
+    async def test_known_level_gets_an_empty_result(self, server: MCPServer, version: str) -> None:
+        request = JSONRPCRequest(id=1, method="logging/setLevel", params={"level": "notice"})
+
+        assert await _run_request(server, request, version) == {}
+
+    @pytest.mark.parametrize(
+        "params",
+        [{}, {"level": "verbose"}, {"level": "INFO"}, {"level": None}, {"level": ["info"]}, {"level": {"a": 1}}],
+    )
+    async def test_unknown_level_gets_invalid_params(self, server: MCPServer, params: dict[str, Any]) -> None:
+        request = JSONRPCRequest(id=1, method="logging/setLevel", params=params)
+
+        result = await _run_request(server, request, "2025-11-25")
+
+        assert result["_error"]["code"] == INVALID_PARAMS
+
+    async def test_method_is_unknown_at_2026_07_28(self, server: MCPServer) -> None:
+        request = JSONRPCRequest(id=1, method="logging/setLevel", params={"level": "info"})
+
+        result = await _run_request(server, request, "2026-07-28")
+
+        assert result["_error"]["code"] == METHOD_NOT_FOUND
+
+
 class TestListCursor:
     """Pagination, Error Handling (2025-11-25 and 2026-07-28): "Invalid cursors SHOULD result in an error with
     code -32602 (Invalid params)." Lists are not paginated, so the server has issued no cursor it could accept."""

@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from http import HTTPStatus
-from typing import Annotated, Any, Literal, NotRequired, TypedDict
+from typing import Annotated, Any, Literal, NotRequired, TypedDict, get_args
 
 from pydantic import AnyUrl, BaseModel, ConfigDict, Field, RootModel, field_validator
 
@@ -59,6 +59,9 @@ class VersionRules:
     # The error code of resources/read for a URI no resource matches
     unknown_resource_code: int
     structured_output: StructuredOutput
+    # A request asks for log messages with params["_meta"] LOG_LEVEL_META_KEY and gets none without it, and
+    # logging/setLevel does not exist. At the other versions a request gets every log message
+    request_log_level: bool
     # ping exists. 2026-07-28 removes it (Key Changes, Major changes, item 5)
     ping: bool
     # The HTTP status of a handler error whose code the revision ties to one; every other response gets 200
@@ -69,6 +72,7 @@ _LEGACY = VersionRules(
     request_meta=False,
     discover=False,
     result_fields=False,
+    request_log_level=False,
     unknown_resource_code=RESOURCE_NOT_FOUND,
     structured_output=StructuredOutput.OBJECT,
     ping=True,
@@ -82,6 +86,7 @@ VERSION_RULES: dict[str, VersionRules] = {
         request_meta=True,
         discover=True,
         result_fields=True,
+        request_log_level=True,
         # 2026-07-28 retired -32002 for -32602 (SEP-2164)
         unknown_resource_code=INVALID_PARAMS,
         structured_output=StructuredOutput.ANY,
@@ -108,6 +113,11 @@ SUPPORTED_PROTOCOL_VERSIONS: list[str] = list(VERSION_RULES)
 # 2026-07-28 request fields, required in every request's params["_meta"]
 PROTOCOL_VERSION_META_KEY: str = "io.modelcontextprotocol/protocolVersion"
 CLIENT_CAPABILITIES_META_KEY: str = "io.modelcontextprotocol/clientCapabilities"
+# 2026-07-28 minimum level of the log messages a request asks for, in its params["_meta"]
+LOG_LEVEL_META_KEY: str = "io.modelcontextprotocol/logLevel"
+# Logging, Log Levels: the syslog severities, least severe first
+LoggingLevel = Literal["debug", "info", "notice", "warning", "error", "critical", "alert", "emergency"]
+LOG_LEVELS: tuple[LoggingLevel, ...] = get_args(LoggingLevel)
 # 2026-07-28 server identity in each result's _meta
 SERVER_INFO_META_KEY: str = "io.modelcontextprotocol/serverInfo"
 # 2026-07-28 methods whose results carry the ttlMs and cacheScope caching hints

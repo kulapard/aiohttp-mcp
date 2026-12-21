@@ -16,6 +16,8 @@ from mcp import Client, MCPError
 from mcp.types import (
     ContentBlock,
     DiscoverResult,
+    LoggingCapability,
+    LoggingLevel,
     LoggingMessageNotificationParams,
     PromptReference,
     PromptsCapability,
@@ -184,7 +186,10 @@ async def test_official_client_adopts_the_discover_result() -> None:
     assert discover_result == DiscoverResult(
         supported_versions=["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"],
         capabilities=ServerCapabilities(
-            prompts=PromptsCapability(), resources=ResourcesCapability(), tools=ToolsCapability()
+            logging=LoggingCapability(),
+            prompts=PromptsCapability(),
+            resources=ResourcesCapability(),
+            tools=ToolsCapability(),
         ),
         instructions="Use the tools",
         ttl_ms=0,
@@ -206,10 +211,58 @@ async def test_official_client_receives_tool_notifications_over_sse(mode: str) -
         seen_progress.append((progress, total))
 
     async with run_server(app_builder) as url:
-        async with Client(url, mode=mode, logging_callback=on_log) as client:
+        async with Client(url, mode=mode, logging_callback=on_log, log_level="info") as client:
             await client.call_tool("add", {"a": 1, "b": 2}, progress_callback=on_progress)
 
     assert (logs, seen_progress) == (["adding"], [(1.0, 2.0)])
+
+
+# The client warns that 2026-07-28 deprecates Logging; the library keeps it (#175)
+@pytest.mark.filterwarnings("ignore:The logging capability is deprecated")
+async def test_official_legacy_client_sets_a_log_level_that_no_later_request_keeps() -> None:
+    logs: list[Any] = []
+
+    async def on_log(params: LoggingMessageNotificationParams) -> None:
+        logs.append(params.data)
+
+    async with run_server(build_app_builder(json_response=False)) as url:
+        async with Client(url, mode="legacy", logging_callback=on_log) as client:
+            await client.set_logging_level("error")
+            # Without sessions the level changes nothing: the next request still gets its info message
+            await client.call_tool("add", {"a": 1, "b": 2})
+
+    assert logs == ["adding"]
+
+
+@pytest.mark.parametrize(
+    ("log_level", "expected"),
+    [(None, []), ("debug", ["debug", "info", "warning"]), ("warning", ["warning"])],
+)
+async def test_official_client_gets_log_messages_at_the_level_it_asks_for(
+    log_level: LoggingLevel | None, expected: list[str]
+) -> None:
+    """2026-07-28, Logging, Per-request log level: no messages without io.modelcontextprotocol/logLevel in _meta,
+    and with it only those at or above that level."""
+    mcp = AiohttpMCP()
+
+    @mcp.tool()
+    async def chatty() -> str:
+        ctx = get_current_context()
+        await ctx.debug("debug")
+        await ctx.info("info")
+        await ctx.warning("warning")
+        return "done"
+
+    logs: list[Any] = []
+
+    async def on_log(params: LoggingMessageNotificationParams) -> None:
+        logs.append(params.data)
+
+    async with run_server(AppBuilder(mcp=mcp, path=PATH)) as url:
+        async with Client(url, logging_callback=on_log, log_level=log_level) as client:
+            result = await client.call_tool("chatty", {})
+
+    assert (result.is_error, logs) == (False, expected)
 
 
 @pytest.mark.parametrize("mode", ["auto", "legacy"])
