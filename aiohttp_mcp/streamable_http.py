@@ -101,10 +101,13 @@ class _HeldResponse:
         self._sse = EventSourceResponse(headers=SSE_HEADERS, allow_all_methods=True)
         # Prepares the SSE stream: started once, by the first notification or by the timer, awaited by every write
         self._opening: asyncio.Task[Any] | None = None
+        # Held by a write from before it waits for the opening until it has sent: a notification already waiting
+        # for the stream goes out before the response, and none follows it
+        self._writing = asyncio.Lock()
         self._timer: asyncio.TimerHandle | None = None
         # True once the stream's headers went out: it then has pings to stop, and the handler returns it
         self._streaming = False
-        # False once the response is decided or the client is gone: nothing is sent after that
+        # False once the response is decided, the handler ends or the client is gone: nothing is sent after that
         self._accepting = True
 
     def start_timer(self) -> None:
@@ -114,8 +117,13 @@ class _HeldResponse:
         self._timer = asyncio.get_running_loop().call_later(interval, self._open_stream)
 
     async def send(self, notification: JSONRPCNotification) -> None:
-        if self._accepting:
-            await self._write(notification.model_dump_json(by_alias=True, exclude_none=True))
+        if not self._accepting:
+            return
+        data = notification.model_dump_json(by_alias=True, exclude_none=True)
+        async with self._writing:
+            # Checked again: the response may have been decided while this waited
+            if self._accepting:
+                await self._write(data)
 
     async def finish(self, response: JSONRPCResponse | JSONRPCError, served_version: str) -> web.StreamResponse:
         """Send the response: as JSON if nothing has opened the stream, else as the stream's last event."""
@@ -133,30 +141,44 @@ class _HeldResponse:
                 logger.exception("Cannot serialize the response")
                 error = ErrorData(code=INTERNAL_ERROR, message=f"Cannot serialize the response: {err}")
                 data = JSONRPCError(id=response.id, error=error).model_dump_json(by_alias=True, exclude_none=True)
-            await self._write(data)
+            async with self._writing:
+                await self._write(data)
         if not self._streaming:
             # The client left before the stream could open: aiohttp drops this response unsent
             return web.Response()
         return self._sse
 
     async def close(self) -> None:
-        """Stop the timer, and the stream's pings if it opened."""
+        """Stop sending, the timer, and the stream's pings if it opened.
+
+        Runs on every exit of the handler, a cancelled one included, which skips ``finish``: a task the tool left
+        running must not open a stream after it.
+        """
+        self._accepting = False
         if self._timer is not None:
             self._timer.cancel()
-        if self._opening is not None:
-            # Wait for an opening still under way: only an opened stream has pings to stop
+        if self._opening is None:
+            return
+        if self._opening.done():
+            self._stop_pings(self._opening)
+        else:
+            # Only an opened stream has pings to stop. Stopped from the opening itself, so that they stop even if
+            # the handler is cancelled while it waits here
+            self._opening.add_done_callback(self._stop_pings)
             await asyncio.wait({self._opening})
-            # Retrieved here too: a failed opening that no write awaited would be logged as never retrieved.
-            # exception() raises CancelledError for a cancelled opening, which has nothing to retrieve
-            with contextlib.suppress(asyncio.CancelledError):
-                self._opening.exception()
+        if self._streaming:
+            await self._sse.wait()
+
+    def _stop_pings(self, opening: asyncio.Task[Any]) -> None:
         if self._streaming:
             self._sse.stop_streaming()
-            await self._sse.wait()
 
     def _open_stream(self) -> None:
         if self._opening is None:
             self._opening = asyncio.ensure_future(self._prepare())
+            # A failed opening that no write awaited, as when the handler was cancelled, would be logged as never
+            # retrieved
+            self._opening.add_done_callback(_retrieve_exception)
 
     async def _prepare(self) -> None:
         if self._request.transport is None:
@@ -177,3 +199,9 @@ class _HeldResponse:
             # stalled past its send timeout and aborted the connection
             logger.debug("Client is gone: dropping the messages of this request from now on")
             self._accepting = False
+
+
+def _retrieve_exception(task: asyncio.Task[Any]) -> None:
+    # exception() raises CancelledError for a cancelled task, which has nothing to retrieve
+    with contextlib.suppress(asyncio.CancelledError):
+        task.exception()

@@ -30,6 +30,7 @@ from aiohttp_mcp.protocol.models import (
     MCP_PROTOCOL_VERSION_HEADER,
     ErrorData,
     JSONRPCError,
+    JSONRPCNotification,
     JSONRPCResponse,
 )
 from aiohttp_mcp.streamable_http import respond, response_status
@@ -144,3 +145,36 @@ async def test_failed_opening_of_a_cancelled_request_is_retrieved(monkeypatch: p
         loop.set_exception_handler(None)
 
     assert (cancelled, loop_errors) == (True, [])
+
+
+async def test_handler_cancelled_while_the_stream_opens_stops_its_pings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The handler is cancelled while a notification waits for the stream, and again while it closes: once the
+    stream has opened, its pings stop all the same."""
+    release = asyncio.Event()
+    pings: list[asyncio.Task[None]] = []
+
+    async def slow_prepare(self: EventSourceResponse, request: web.Request) -> None:
+        await release.wait()
+        # What aiohttp-sse's prepare starts, without a connection to write to
+        self._ping_task = asyncio.create_task(asyncio.sleep(3600))
+        pings.append(self._ping_task)
+
+    monkeypatch.setattr(EventSourceResponse, "prepare", slow_prepare)
+    request = MagicMock(spec=web.Request)
+    notification = JSONRPCNotification(method="notifications/message", params={"level": "info", "data": "first"})
+
+    async def handle(send: Any, method_found: Any) -> JSONRPCResponse:
+        await send(notification)
+        return JSONRPCResponse(id=1, result={})
+
+    handler = asyncio.create_task(respond(request, handle, "2025-11-25"))
+    for _ in range(3):
+        # Cancelled while the notification waits for the stream, then while closing waits for it
+        await asyncio.sleep(0)
+        handler.cancel()
+    await asyncio.wait({handler})
+    release.set()
+    for _ in range(3):
+        await asyncio.sleep(0)
+
+    assert (handler.cancelled(), [ping.cancelled() for ping in pings]) == (True, [True])

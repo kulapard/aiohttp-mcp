@@ -21,7 +21,7 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
-from aiohttp import ClientSession, web
+from aiohttp import ClientPayloadError, ClientSession, web
 from aiohttp.test_utils import TestClient, TestServer
 from aiohttp.typedefs import Middleware
 from aiohttp_sse import EventSourceResponse
@@ -30,7 +30,14 @@ from aiohttp_mcp import AiohttpMCP, AppBuilder, Context, build_mcp_app
 from aiohttp_mcp.admission import CONTENT_TYPE_JSON, CONTENT_TYPE_SSE
 from aiohttp_mcp.protocol.models import LOG_LEVEL_META_KEY, MCP_PROTOCOL_VERSION_HEADER
 
-from .utils import register_mcp_resources, response_messages, rpc_headers, rpc_params, run_on_default_runner
+from .utils import (
+    no_task_left,
+    register_mcp_resources,
+    response_messages,
+    rpc_headers,
+    rpc_params,
+    run_on_default_runner,
+)
 
 TEST_PATH = "/streamable-mcp"
 DONE = {"content": [{"type": "text", "text": "done"}], "isError": False}
@@ -476,6 +483,128 @@ async def test_nothing_follows_the_response(notify_first: bool) -> None:
     expected = (CONTENT_TYPE_SSE, [log_message("first"), result]) if notify_first else (CONTENT_TYPE_JSON, [result])
     assert (response.content_type, messages) == expected
     assert outcomes == ["dropped", "dropped"]
+
+
+@pytest.mark.parametrize("protocol_version", [None, "2026-07-28"])
+@pytest.mark.parametrize(("text", "last"), [("done", "result"), ("\ud800", "error")])
+async def test_response_follows_a_notification_waiting_for_the_stream(
+    protocol_version: str | None, text: str, last: str
+) -> None:
+    """A task's notification waits for the stream to open, and the tool returns once it has opened: the response,
+    or the error that replaces a result that cannot be serialized, still comes last. A second task's notification,
+    queued behind the first, is dropped once the response is decided.
+
+    2026-07-28, Streamable HTTP, Receiving Messages: "The final JSON-RPC _response_ **SHOULD** terminate the
+    stream." The tool wakes before the waiting sender does, and writes its response at once unless the writes are
+    serialized.
+    """
+    prepared = asyncio.Event()
+    prepare = EventSourceResponse.prepare
+    tasks: list[asyncio.Task[None]] = []
+    mcp = AiohttpMCP()
+
+    async def signalling_prepare(self: EventSourceResponse, request: web.Request) -> Any:
+        writer = await prepare(self, request)
+        prepared.set()
+        return writer
+
+    @mcp.tool()
+    async def race(ctx: Context) -> str:
+        """Notify from two tasks, and return once the stream has opened"""
+        tasks.append(asyncio.create_task(ctx.info("first")))
+        tasks.append(asyncio.create_task(ctx.info("second")))
+        await prepared.wait()
+        return text
+
+    params = rpc_params(protocol_version, {"name": "race", "arguments": {}})
+    if "_meta" in params:
+        params["_meta"][LOG_LEVEL_META_KEY] = "info"
+    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
+    app = build_mcp_app(mcp, path=TEST_PATH)
+    with patch.object(EventSourceResponse, "prepare", signalling_prepare):
+        async with TestClient(TestServer(app)) as http:
+            response = await http.post(TEST_PATH, json=call, headers=rpc_headers(protocol_version, call))
+            messages = await response_messages(response)
+            await asyncio.gather(*tasks)
+
+    # A log message by its text, the response by its kind
+    kinds = [
+        message["params"]["data"] if "method" in message else ("error" if "error" in message else "result")
+        for message in messages
+    ]
+    assert kinds == ["first", last]
+
+
+async def test_cancelled_handler_sends_nothing_after_it() -> None:
+    """A middleware's deadline cancels the handler: a task the tool left running then notifies while the connection
+    is still open, and neither opens a stream nor leaves a task behind."""
+    answered = asyncio.Event()
+    tasks: list[asyncio.Task[None]] = []
+    prepared: list[EventSourceResponse] = []
+    prepare = EventSourceResponse.prepare
+    mcp = AiohttpMCP()
+
+    async def counting_prepare(self: EventSourceResponse, request: web.Request) -> Any:
+        prepared.append(self)
+        return await prepare(self, request)
+
+    async def late(ctx: Context) -> None:
+        await answered.wait()
+        await ctx.info("late")
+
+    @mcp.tool()
+    async def slow(ctx: Context) -> str:
+        """Leave a task behind, then outlast the deadline"""
+        tasks.append(asyncio.create_task(late(ctx)))
+        await asyncio.sleep(10)
+        return "done"
+
+    @web.middleware
+    async def deadline(
+        request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
+    ) -> web.StreamResponse:
+        try:
+            async with asyncio.timeout(0.05):
+                return await handler(request)
+        except TimeoutError:
+            return web.Response(status=HTTPStatus.GATEWAY_TIMEOUT)
+
+    app = build_mcp_app(mcp, path=TEST_PATH)
+    app.middlewares.append(deadline)
+    with patch.object(EventSourceResponse, "prepare", counting_prepare):
+        async with TestClient(TestServer(app)) as http:
+            response = await http.post(TEST_PATH, json=tools_call("slow"), headers=rpc_headers(None))
+            await response.read()
+            before = asyncio.all_tasks()
+            answered.set()
+            await asyncio.gather(*tasks)
+            idle = await no_task_left(before)
+
+    assert (response.status, prepared, idle) == (HTTPStatus.GATEWAY_TIMEOUT, [], True)
+
+
+async def test_handler_cancelled_while_closing_stops_the_pings() -> None:
+    """Cancellation that reaches the handler once the response is written still stops the stream's pings."""
+    mcp = AiohttpMCP()
+
+    @mcp.tool()
+    async def notify_and_cancel(ctx: Context) -> str:
+        """Open the stream, then have the handler cancelled at its next suspension"""
+        await ctx.info("first")
+        handler = asyncio.current_task()
+        assert handler is not None
+        asyncio.get_running_loop().call_soon(handler.cancel)
+        return "done"
+
+    app = build_mcp_app(mcp, path=TEST_PATH)
+    async with TestClient(TestServer(app)) as http:
+        before = asyncio.all_tasks()
+        with contextlib.suppress(ClientPayloadError):
+            response = await http.post(TEST_PATH, json=tools_call("notify_and_cancel"), headers=rpc_headers(None))
+            await response.read()
+        idle = await no_task_left(before)
+
+    assert idle
 
 
 async def test_notification_that_cannot_be_serialized_fails_the_tool() -> None:
