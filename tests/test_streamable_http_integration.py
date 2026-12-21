@@ -425,8 +425,10 @@ async def test_tool_runs_to_completion_when_the_client_stalls(caplog: pytest.Log
     assert [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING] == []
 
 
-async def test_nothing_follows_the_response_on_the_sse_stream() -> None:
-    """A task the tool leaves running sends nothing after the response, and its notifications never raise.
+@pytest.mark.parametrize("notify_first", [True, False])
+async def test_nothing_follows_the_response(notify_first: bool) -> None:
+    """A task the tool leaves running sends nothing after the response, and its notifications never raise, whether
+    the response ends an SSE stream or goes out as JSON.
 
     2026-07-28, Streamable HTTP, Receiving Messages: "The final JSON-RPC _response_ **SHOULD** terminate the
     stream." 2025-11-25, Streamable HTTP, Sending Messages, item 6: "After the JSON-RPC _response_ has been sent,
@@ -449,19 +451,32 @@ async def test_nothing_follows_the_response_on_the_sse_stream() -> None:
     @mcp.tool()
     async def spawn(ctx: Context) -> str:
         """Leave two tasks behind: one notifies at once, one after the client has the response"""
+        if notify_first:
+            await ctx.info("first")
         tasks.append(asyncio.create_task(notify(ctx, None)))
         tasks.append(asyncio.create_task(notify(ctx, answered)))
         return "done"
 
-    app = build_mcp_app(mcp, path=TEST_PATH)
-    async with run_on_default_runner(app, TEST_PATH) as url, ClientSession() as session:
-        response = await session.post(url, json=tools_call("spawn"), headers=rpc_headers(None))
-        messages = await response_messages(response)
-        answered.set()
-        async with asyncio.timeout(5.0):
-            await asyncio.gather(*tasks)
+    send = EventSourceResponse.send
 
-    assert (response.content_type, messages) == (CONTENT_TYPE_JSON, [{"jsonrpc": "2.0", "id": 1, "result": DONE}])
+    async def yielding_send(self: EventSourceResponse, *args: Any, **kwargs: Any) -> None:
+        # A write that yields, as one to a slow client does: the task notifying at once runs while the response
+        # is being written
+        await asyncio.sleep(0)
+        await send(self, *args, **kwargs)
+
+    app = build_mcp_app(mcp, path=TEST_PATH)
+    with patch.object(EventSourceResponse, "send", yielding_send):
+        async with run_on_default_runner(app, TEST_PATH) as url, ClientSession() as session:
+            response = await session.post(url, json=tools_call("spawn"), headers=rpc_headers(None))
+            messages = await response_messages(response)
+            answered.set()
+            async with asyncio.timeout(5.0):
+                await asyncio.gather(*tasks)
+
+    result = {"jsonrpc": "2.0", "id": 1, "result": DONE}
+    expected = (CONTENT_TYPE_SSE, [log_message("first"), result]) if notify_first else (CONTENT_TYPE_JSON, [result])
+    assert (response.content_type, messages) == expected
     assert outcomes == ["dropped", "dropped"]
 
 
