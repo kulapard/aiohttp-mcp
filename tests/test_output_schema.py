@@ -1106,6 +1106,38 @@ async def test_content_blocks_in_a_list_or_union_go_to_content_unchanged(annotat
     assert results == [{"content": [HI]}] * 4
 
 
+# A recursive alias Python 3.11 can spell: its core schema refers to itself through a definition
+NestedBlocks = typing_extensions.TypeAliasType("NestedBlocks", "list[NestedBlocks] | TextContent")
+
+
+@pytest.mark.parametrize(
+    ("annotation", "value"),
+    [
+        # The validator wraps the model in the core schema, so only reading through Annotated finds the block
+        pytest.param(list[Annotated[TextContent, AfterValidator(lambda v: v)]], [HI], id="list-of-annotated"),
+        pytest.param(Annotated[TextContent, AfterValidator(lambda v: v)] | None, HI, id="optional-annotated"),
+        # Found by following the definition, past the reference back to it
+        pytest.param(NestedBlocks, HI, id="recursive-extensions-alias"),
+    ],
+)
+async def test_content_block_below_annotated_or_a_reference_goes_to_content_unchanged(
+    annotation: Any, value: Any
+) -> None:
+    async def tool_fn() -> Any:
+        return value
+
+    tool_fn.__annotations__["return"] = annotation
+    mcp = AiohttpMCP()
+    mcp.add_tool(tool_fn, name="blocks")
+
+    versions = [*LEGACY_VERSIONS, "2026-07-28"]
+    schemas = [(await mcp.list_tools(version=v))[0].outputSchema for v in versions]
+    results = [await mcp.call_tool("blocks", {}, version=v) for v in versions]
+
+    assert schemas == [None] * 4
+    assert results == [{"content": [HI]}] * 4
+
+
 async def test_value_not_matching_a_non_object_schema_is_a_tool_error_only_at_2026_07_28() -> None:
     mcp = AiohttpMCP()
 
