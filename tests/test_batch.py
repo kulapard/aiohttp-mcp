@@ -343,3 +343,51 @@ async def test_a_request_that_fails_to_send_does_not_cancel_the_others() -> None
         await handled.wait()
 
     assert sorted(finished) == ["fast", "slow"]
+
+
+@pytest.mark.parametrize("json_response", [False, True])
+async def test_cancelled_handler_ends_after_every_request_of_the_batch(json_response: bool) -> None:
+    """A middleware's deadline cancels the handler: it regains control only once every request of the batch has
+    stopped, cleanup that awaits included, so that nothing of the batch runs on."""
+    cleaned_up: list[str] = []
+    seen_at_deadline: list[list[str]] = []
+    mcp = AiohttpMCP()
+
+    @mcp.tool()
+    async def quick_to_stop() -> str:
+        """Outlast the deadline, stopping at once when cancelled"""
+        await asyncio.sleep(10)
+        return "done"
+
+    @mcp.tool()
+    async def slow_to_stop() -> str:
+        """Outlast the deadline, cleaning up for a while when cancelled"""
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.05)
+            cleaned_up.append("slow_to_stop")
+            raise
+        return "done"
+
+    @web.middleware
+    async def deadline(request: web.Request, handler: Any) -> web.StreamResponse:
+        try:
+            async with asyncio.timeout(0.05):
+                return await handler(request)  # type: ignore[no-any-return]
+        except TimeoutError:
+            seen_at_deadline.append(list(cleaned_up))
+            return web.Response(status=HTTPStatus.GATEWAY_TIMEOUT)
+
+    app = build_mcp_app(mcp, path=TEST_PATH, json_response=json_response)
+    app.middlewares.append(deadline)
+    async with TestClient(TestServer(app)) as http, asyncio.timeout(5.0):
+        response = await http.post(
+            TEST_PATH,
+            json=[tools_call("quick_to_stop", 1), tools_call("slow_to_stop", 2)],
+            headers=rpc_headers(None),
+        )
+        await response.read()
+        idle = await no_task_left(set(asyncio.all_tasks()))
+
+    assert (response.status, seen_at_deadline, idle) == (HTTPStatus.GATEWAY_TIMEOUT, [["slow_to_stop"]], True)

@@ -4,9 +4,9 @@ import asyncio
 import contextlib
 import contextvars
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from http import HTTPStatus
-from typing import Any
+from typing import Any, TypeVar
 
 from aiohttp import web
 from aiohttp_sse import EventSourceResponse
@@ -26,6 +26,8 @@ from .protocol.server import NotificationSink
 from .protocol.typedefs import RequestId
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 SSE_HEADERS = {"Cache-Control": "no-cache, no-transform", "Connection": "keep-alive"}
 
@@ -104,6 +106,22 @@ async def respond(request: web.Request, handle: RequestHandler, served_version: 
         await held.close()
 
 
+async def run_all(awaitables: Iterable[Awaitable[_T]]) -> list[_T]:
+    """Run ``awaitables`` concurrently and return their results in order, once every one has ended.
+
+    One that fails does not cancel the others, unlike in a ``TaskGroup``: its exception is raised once they have
+    ended. If the caller is cancelled, every one is cancelled and awaited first, unlike with a plain ``gather``,
+    which returns once the first has stopped.
+    """
+    outcomes = await asyncio.gather(*awaitables, return_exceptions=True)
+    results: list[_T] = []
+    for outcome in outcomes:
+        if isinstance(outcome, BaseException):
+            raise outcome
+        results.append(outcome)
+    return results
+
+
 async def respond_batch(request: web.Request, handles: list[RequestHandler]) -> web.StreamResponse:
     """Answer the requests of a batch, handled concurrently, on one SSE stream.
 
@@ -116,11 +134,7 @@ async def respond_batch(request: web.Request, handles: list[RequestHandler]) -> 
     """
     held = _HeldResponse(request)
     try:
-        # Not a TaskGroup: one request's failure would cancel the others
-        outcomes = await asyncio.gather(*(held.answer(handle) for handle in handles), return_exceptions=True)
-        for outcome in outcomes:
-            if isinstance(outcome, BaseException):
-                raise outcome
+        await run_all([held.answer(handle) for handle in handles])
         return held.streamed()
     finally:
         await held.close()

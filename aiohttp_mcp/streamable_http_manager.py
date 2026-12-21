@@ -3,7 +3,6 @@
 Serves each POST request in one handler and keeps no state between requests (ADR 0003).
 """
 
-import asyncio
 import functools
 import logging
 from collections.abc import Callable
@@ -15,7 +14,15 @@ from .admission import AdmittedBatch, Refused, admit
 from .protocol.models import INTERNAL_ERROR, JSONRPCError, JSONRPCRequest, JSONRPCResponse
 from .protocol.server import MCPServer, NotificationSink
 from .protocol.typedefs import RequestId
-from .streamable_http import error_response, json_batch_response, json_response, respond, respond_batch, response_status
+from .streamable_http import (
+    error_response,
+    json_batch_response,
+    json_response,
+    respond,
+    respond_batch,
+    response_status,
+    run_all,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -98,10 +105,9 @@ class StreamableHTTPSessionManager:
             # Sending Messages to the Server, item 4: only notifications or responses get 202 with no body
             return json_response(None, HTTPStatus.ACCEPTED)
         if self.json_response:
-            # Each response in its request's place; the requests' notifications are dropped. handle_request answers
-            # every error of a request, so none cancels the others
-            responses = await asyncio.gather(
-                *(self._handle_element(request, element, batch.served_version) for element in batch.elements)
+            # Each response in its request's place; the requests' notifications are dropped
+            responses = await run_all(
+                [self._handle_element(request, element, batch.served_version) for element in batch.elements]
             )
             return json_batch_response(responses)
         return await respond_batch(
