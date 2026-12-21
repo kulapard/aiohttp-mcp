@@ -312,26 +312,24 @@ app = build_mcp_app(mcp, path="/mcp", json_response=True)
 
 ### Authentication
 
-The server checks no credentials. To require them, route the MCP path to a handler of your own that checks each request before it passes the request on:
+The server checks no credentials. To require them, route the MCP path to a handler of your own that checks each request before it passes the request on. This one resolves the request's bearer token to a user, answers `401 Unauthorized` when the token belongs to no user, and records the verified user on the request. `user_for_token()` stands for your own lookup, such as a query of your token store: it returns the user's ID, or `None` for a token that belongs to no user.
 
 ```python
-import hmac
-import os
-
 from aiohttp import web
 
 from aiohttp_mcp import AiohttpMCP, AppBuilder
 
 mcp = AiohttpMCP()
 app_builder = AppBuilder(mcp=mcp, path="/mcp")
-EXPECTED = f"Bearer {os.environ['MCP_TOKEN']}".encode()
 
 
 async def authenticated_handler(request: web.Request) -> web.StreamResponse:
-    """Pass the request to MCP only if it carries the bearer token in MCP_TOKEN."""
-    given = request.headers.get("Authorization", "").encode(errors="surrogateescape")
-    if not hmac.compare_digest(given, EXPECTED):
+    """Pass the request to MCP only if its bearer token belongs to a user, and record that user on it."""
+    scheme, _, token = request.headers.get("Authorization", "").partition(" ")
+    user_id = await user_for_token(token) if scheme.lower() == "bearer" and token else None
+    if user_id is None:
         raise web.HTTPUnauthorized(headers={"WWW-Authenticate": "Bearer"})
+    request["user_id"] = user_id  # the verified user, for tools to read
     return await app_builder.streamable_http_handler(request)
 
 
@@ -341,15 +339,15 @@ app_builder.end_requests_on_shutdown(app)  # see Shutdown
 web.run_app(app)
 ```
 
-Tools read who called from `ctx.request` (see [Context Access](#context-access)). [`examples/server_auth.py`](https://github.com/kulapard/aiohttp-mcp/blob/master/examples/server_auth.py) checks a bearer token or an API key inside a tool instead, and reads the request's headers, cookies and client IP.
+Tools read the verified user as `ctx.request["user_id"]`, which only this handler sets, and the rest of the request from `ctx.request` (see [Context Access](#context-access)). [`examples/server_auth.py`](https://github.com/kulapard/aiohttp-mcp/blob/master/examples/server_auth.py) checks a bearer token or an API key inside a tool instead, and reads the request's headers, cookies and client IP.
 
 ### Tools with Shared Resources
 
-A tool that uses a database, an HTTP client or another resource gets it from the application: in an application from `build_mcp_app()`, create it once in `app.cleanup_ctx`, store it under a `web.AppKey`, and read it as `ctx.app[...]`. For the order in which a shutdown cancels tools and closes resources, see [Shutdown](#shutdown). [`examples/server_context.py`](https://github.com/kulapard/aiohttp-mcp/blob/master/examples/server_context.py) sets up a stand-in database pool, API client and configuration in `cleanup_ctx` and reads them in tools.
+A tool that uses a database, an HTTP client or another resource gets it from the application whose router serves the MCP path, such as one from `build_mcp_app()` or the one in [Authentication](#authentication): create it once in `app.cleanup_ctx`, store it under a `web.AppKey`, and read it as `ctx.app[...]` with that key. For the order in which a shutdown cancels tools and closes resources, see [Shutdown](#shutdown). [`examples/server_context.py`](https://github.com/kulapard/aiohttp-mcp/blob/master/examples/server_context.py) sets up a stand-in database pool, API client and configuration in `cleanup_ctx` and reads them in tools.
 
-State that must outlive a call goes into that store, keyed by what the request carries, such as a user ID in its headers: the server keeps nothing between requests (see [No Sessions](#no-sessions)). A client can send any header, so take the key from one that your authentication checks or sets (see [Authentication](#authentication)). A write that must finish even when the client cancels the request goes under `asyncio.shield()` (see [Cancellation](#cancellation)).
+State that must outlive a call goes into that store, keyed by the identity that authentication verified for the request, such as the user that `authenticated_handler` records: the server keeps nothing between requests (see [No Sessions](#no-sessions)). Never key it by a header the client chooses, such as `X-User-ID`: any client can set it to any user. A write that must finish even when the client cancels the request goes under `asyncio.shield()` (see [Cancellation](#cancellation)).
 
-A database tool that writes and reads a user's notes, with a pool from your database driver (`create_db_pool()` and the pool's `execute()`, `fetch()` and `close()` stand for its API):
+A database tool that writes and reads the notes of the user that [Authentication](#authentication) verified. It goes into that example, which defines `mcp` and `app`, before its `web.run_app(app)`. `create_db_pool()` and the pool's `execute()`, `fetch()` and `close()` stand for your database driver's API, and the `notes` table, with `user_id` and `text` columns, for your schema:
 
 ```python
 from collections.abc import AsyncIterator
@@ -357,9 +355,8 @@ from typing import Any
 
 from aiohttp import web
 
-from aiohttp_mcp import AiohttpMCP, Context, build_mcp_app
+from aiohttp_mcp import Context
 
-mcp = AiohttpMCP()
 db_pool: web.AppKey[Any] = web.AppKey("db_pool")
 
 
@@ -371,23 +368,24 @@ async def database(app: web.Application) -> AsyncIterator[None]:
 
 @mcp.tool()
 async def add_note(text: str, ctx: Context) -> str:
-    """Save a note for the user in the X-User-ID header."""
-    user_id = ctx.request.headers["X-User-ID"]
+    """Save a note for the user that authenticated_handler verified."""
+    user_id = ctx.request["user_id"]
     await ctx.app[db_pool].execute("INSERT INTO notes (user_id, text) VALUES ($1, $2)", user_id, text)
     return "Note saved"
 
 
 @mcp.tool()
 async def list_notes(ctx: Context) -> list[str]:
-    """List the notes of the user in the X-User-ID header."""
-    user_id = ctx.request.headers["X-User-ID"]
+    """List the notes of the user that authenticated_handler verified."""
+    user_id = ctx.request["user_id"]
     rows = await ctx.app[db_pool].fetch("SELECT text FROM notes WHERE user_id = $1", user_id)
     return [row["text"] for row in rows]
 
 
-app = build_mcp_app(mcp, path="/mcp")
 app.cleanup_ctx.append(database)
 ```
+
+A request that did not pass `authenticated_handler` has no `"user_id"`, so the tool call ends in a tool error before it touches the database.
 
 A tool that calls a third-party HTTP API, here PyPI's, through one `aiohttp.ClientSession` for the whole application:
 
