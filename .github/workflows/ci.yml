@@ -64,6 +64,9 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # Codecov uploads authenticate with OIDC
     needs:
       - pre-commit
       - mypy
@@ -91,13 +94,20 @@ jobs:
             Py-${{
               matrix.python-version
             }}
-          token: ${{ secrets.CODECOV_TOKEN }}
+          use_oidc: true
+          fail_ci_if_error: true
 
       - name: Upload test results to Codecov
         if: ${{ !cancelled() }}
-        uses: codecov/test-results-action@v1
+        uses: codecov/codecov-action@v7.1.1
         with:
-          token: ${{ secrets.CODECOV_TOKEN }}
+          report_type: test_results
+          flags: >-
+              Py-${{
+                matrix.python-version
+            }}
+        use_oidc: true
+        fail_ci_if_error: true
 
   # The suite on the lowest versions of the direct runtime dependencies that pyproject.toml allows.
   # The dev dependency mcp needs a newer pydantic, so it and its interop tests stay out.
