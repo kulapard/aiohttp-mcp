@@ -13,14 +13,17 @@ which is the other case, ``handler_cancellation=True``.
 """
 
 import asyncio
+import contextlib
 import gc
 import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
+from typing import Any
 
 import pytest
-from aiohttp import ClientSession, web
+from aiohttp import ClientError, ClientSession, web
+from aiohttp.test_utils import TestClient, TestServer
 from yarl import URL
 
 from aiohttp_mcp import AiohttpMCP, AppBuilder, Context, build_mcp_app, setup_mcp_subapp, streamable_http_manager
@@ -422,3 +425,43 @@ async def test_modern_request_cancelled_while_a_prepare_hook_runs_logs_nothing(
         await asyncio.sleep(0.1)  # The opening fails once the hook returns
 
     assert warnings_logged(caplog) == []
+
+
+@pytest.mark.parametrize("json_response", [False, True])
+@pytest.mark.parametrize("batch", [False, True])
+async def test_manager_keeps_no_request_cancelled_as_it_finished(batch: bool, json_response: bool) -> None:
+    """The handler's cancel lands as the tool returns, once the request's task has finished: the manager keeps no
+    reference to that task, nor so to its result, after the request."""
+    handlers: list[asyncio.Task[Any]] = []
+    returned: list[str] = []
+    mcp = AiohttpMCP()
+
+    @mcp.tool()
+    async def finishing() -> str:
+        """Return as the handler is cancelled"""
+        asyncio.get_running_loop().call_soon(handlers[-1].cancel)
+        returned.append("done")
+        return "done"
+
+    @web.middleware
+    async def record_handler(
+        request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
+    ) -> web.StreamResponse:
+        task = asyncio.current_task()
+        assert task is not None
+        handlers.append(task)
+        return await handler(request)
+
+    builder = AppBuilder(mcp=mcp, path=TEST_PATH, json_response=json_response)
+    app = builder.build()
+    app.middlewares.append(record_handler)
+    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "finishing", "arguments": {}}}
+    async with TestClient(TestServer(app)) as http, asyncio.timeout(5.0):
+        for _ in range(3):
+            with contextlib.suppress(ClientError):
+                # Without a version header: 2025-03-26, the only version that serves a batch
+                response = await http.post(TEST_PATH, json=[call] if batch else call, headers=rpc_headers(None))
+                await response.read()
+
+    manager = builder._session_manager
+    assert (len(handlers), returned, manager._running, manager._cancelled) == (3, ["done"] * 3, set(), set())

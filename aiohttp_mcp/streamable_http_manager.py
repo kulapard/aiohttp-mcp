@@ -82,7 +82,8 @@ class StreamableHTTPSessionManager:
     def _cancel(self, task: asyncio.Task[JSONRPCResponse | JSONRPCError]) -> None:
         """Cancel ``task`` once. Not ``task.cancelling()``: that counts the tool's own cancels too, such as one of
         its ``asyncio.timeout``, and a cancel skipped while the tool unwinds one would be lost."""
-        if task not in self._cancelled:
+        # A finished task's done callbacks have run: one added to _cancelled now would stay there, with its result
+        if task not in self._cancelled and not task.done():
             self._cancelled.add(task)
             task.cancel()
 
