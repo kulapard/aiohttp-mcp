@@ -134,16 +134,46 @@ class TestPing:
         )
         assert result == {}
 
-    async def test_ping_at_the_served_version_from_metadata(self, server: MCPServer) -> None:
-        result = await _run_request(
-            server,
-            JSONRPCRequest(id=1, method="ping"),
-            "2026-07-28",
+    @pytest.mark.parametrize("method", ["ping", "logging/setLevel"])
+    async def test_removed_at_2026_07_28(self, server: MCPServer, method: str) -> None:
+        """2026-07-28, Key Changes, Major changes, item 5: "Remove `ping`, `logging/setLevel`, and
+        `notifications/roots/list_changed`"."""
+        result = await _run_request(server, JSONRPCRequest(id=1, method=method), "2026-07-28")
+        assert result == {"_error": {"code": -32601, "message": f"Method not found: {method}", "data": None}}
+
+
+class TestMethodFound:
+    """The dispatcher reports that it found the method before it runs it, so the response can wait (ADR 0002)."""
+
+    async def test_reported_before_the_handler_runs(self, registry: Registry) -> None:
+        events: list[str] = []
+
+        def noted() -> str:
+            """Note that the tool ran"""
+            events.append("ran")
+            return "done"
+
+        registry.register_tool(noted)
+        await MCPServer(registry=registry).handle_request(
+            JSONRPCRequest(id=1, method="tools/call", params={"name": "noted", "arguments": {}}),
+            DEFAULT_NEGOTIATED_VERSION,
+            method_found=lambda: events.append("found"),
         )
-        assert result == {
-            "resultType": "complete",
-            "_meta": {"io.modelcontextprotocol/serverInfo": {"name": "test-server", "version": "1.0.0"}},
-        }
+
+        assert events == ["found", "ran"]
+
+    @pytest.mark.parametrize(
+        ("method", "version"),
+        [("no/such/method", DEFAULT_NEGOTIATED_VERSION), ("server/discover", "2025-11-25"), ("ping", "2026-07-28")],
+    )
+    async def test_not_reported_for_an_unknown_method(self, server: MCPServer, method: str, version: str) -> None:
+        events: list[str] = []
+
+        response = await server.handle_request(
+            JSONRPCRequest(id=1, method=method), version, method_found=lambda: events.append("found")
+        )
+
+        assert (events, isinstance(response, JSONRPCError)) == ([], True)
 
 
 class TestToolsList:
@@ -200,6 +230,17 @@ class TestToolsCall:
 
         with pytest.raises(ValueError, match="No MCP context is currently set"):
             get_current_context()
+
+    @pytest.mark.parametrize("params", [{}, {"name": None}, {"name": 5}, {"name": True}, {"name": ["echo"]}])
+    async def test_tools_call_without_string_name_is_invalid_params(
+        self, server: MCPServer, params: dict[str, Any]
+    ) -> None:
+        """Admission leaves such a request's Mcp-Name unchecked (#183) and relies on the method to reject it."""
+        result = await _run_request(server, JSONRPCRequest(id=1, method="tools/call", params=params))
+
+        assert result == {
+            "_error": {"code": INVALID_PARAMS, "message": "Invalid params: name must be a string", "data": None}
+        }
 
 
 class TestResources:

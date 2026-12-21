@@ -24,6 +24,7 @@ from aiohttp import ClientSession, web
 from yarl import URL
 
 from aiohttp_mcp import AiohttpMCP, AppBuilder, Context, build_mcp_app, setup_mcp_subapp, streamable_http_manager
+from aiohttp_mcp.protocol.models import LOG_LEVEL_META_KEY
 
 from .utils import no_task_left, rpc_headers, rpc_params, run_on_default_runner
 
@@ -35,7 +36,9 @@ LEGACY = "2025-11-25"
 class Tool:
     """A tool that waits until released, recording what happens to it."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, notify_first: bool = False) -> None:
+        # Notify before waiting: in SSE mode the notification opens the stream, which the response holds until then
+        self.notify_first = notify_first
         self.entered = asyncio.Event()
         self.release = asyncio.Event()
         self.cancelled = asyncio.Event()
@@ -48,6 +51,8 @@ def waiting_mcp(tool: Tool) -> AiohttpMCP:
     @mcp.tool()
     async def waiting(ctx: Context) -> str:
         """Wait until released, then notify and finish"""
+        if tool.notify_first:
+            await ctx.info("working")
         tool.entered.set()
         try:
             await tool.release.wait()
@@ -84,9 +89,17 @@ async def calling_the_tool(url: str, protocol_version: str) -> AsyncIterator[Non
     Its own socket, so that the close does not depend on how the aiohttp client treats a cancelled request.
     """
     params = rpc_params(protocol_version, {"name": "waiting", "arguments": {}})
-    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}).encode()
+    if "_meta" in params:
+        # A 2026-07-28 request gets log messages only when it names a level
+        params["_meta"][LOG_LEVEL_META_KEY] = "info"
+    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
+    body = json.dumps(call).encode()
     target = URL(url)
-    headers = {**rpc_headers(protocol_version), "Host": f"{target.host}:{target.port}", "Content-Length": len(body)}
+    headers = {
+        **rpc_headers(protocol_version, call),
+        "Host": f"{target.host}:{target.port}",
+        "Content-Length": len(body),
+    }
     head = "".join(f"{name}: {value}\r\n" for name, value in headers.items())
     _, writer = await asyncio.open_connection(target.host, target.port)
     writer.write(f"POST {target.path} HTTP/1.1\r\n{head}\r\n".encode() + body)
@@ -109,8 +122,8 @@ def check_often(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 async def disconnect_during_tool(url: str, protocol_version: str, tool: Tool) -> None:
-    """Call the tool, and close the connection once it runs: before the response starts in JSON mode, mid-stream
-    in SSE mode."""
+    """Call the tool, and close the connection once it runs: mid-stream if the tool has opened an SSE stream by
+    notifying, else before the response starts."""
     async with calling_the_tool(url, protocol_version):
         await wait_until_entered(tool)
 
@@ -120,12 +133,14 @@ def warnings_logged(caplog: pytest.LogCaptureFixture) -> list[str]:
     return [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING]
 
 
+@pytest.mark.parametrize("notify_first", [False, True])
 @pytest.mark.parametrize("handler_cancellation", [False, True])
 @pytest.mark.parametrize("json_response", [False, True])
 async def test_modern_request_is_cancelled_when_the_client_disconnects(
-    json_response: bool, handler_cancellation: bool, caplog: pytest.LogCaptureFixture
+    json_response: bool, handler_cancellation: bool, notify_first: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
-    tool, handled = Tool(), asyncio.Event()
+    """Whether or not the client got anything yet: in SSE mode a notification has opened the stream."""
+    tool, handled = Tool(notify_first=notify_first), asyncio.Event()
     app = build_app(tool, handled, json_response=json_response)
 
     async with run_on_default_runner(app, TEST_PATH, handler_cancellation=handler_cancellation) as url:
@@ -144,16 +159,15 @@ async def test_modern_request_is_cancelled_when_the_client_disconnects(
 async def test_modern_request_runs_while_its_client_is_connected(json_response: bool) -> None:
     tool, handled = Tool(), asyncio.Event()
     app = build_app(tool, handled, json_response=json_response)
-    params = rpc_params(MODERN, {"name": "waiting", "arguments": {}})
+    call = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": rpc_params(MODERN, {"name": "waiting", "arguments": {}}),
+    }
 
     async with run_on_default_runner(app, TEST_PATH) as url, ClientSession() as session:
-        post = asyncio.create_task(
-            session.post(
-                url,
-                json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params},
-                headers=rpc_headers(MODERN),
-            )
-        )
+        post = asyncio.create_task(session.post(url, json=call, headers=rpc_headers(MODERN, call)))
         await wait_until_entered(tool)
         await asyncio.sleep(0.2)  # Several connection checks
         tool.release.set()

@@ -15,7 +15,7 @@ from .admission import Refused, admit
 from .protocol.models import INTERNAL_ERROR, VERSION_RULES, JSONRPCError, JSONRPCRequest, JSONRPCResponse
 from .protocol.server import MCPServer
 from .protocol.typedefs import RequestId
-from .streamable_http import error_response, json_response, sse_stream
+from .streamable_http import error_response, json_response, respond, response_status
 
 logger = logging.getLogger(__name__)
 
@@ -148,22 +148,26 @@ class StreamableHTTPSessionManager:
             disconnect_cancels = VERSION_RULES[served_version].disconnect_cancels
             if self.json_response:
                 # A JSON response carries only the response: the request's notifications are dropped
-                return json_response(
-                    await self._handle_until_disconnect(
-                        request,
-                        self.server.handle_request(rpc_request, served_version, http_request=request),
-                        disconnect_cancels=disconnect_cancels,
-                    )
+                response = await self._handle_until_disconnect(
+                    request,
+                    self.server.handle_request(rpc_request, served_version, http_request=request),
+                    disconnect_cancels=disconnect_cancels,
                 )
-            return await sse_stream(
+                return json_response(response, response_status(response, served_version))
+            return await respond(
                 request,
-                lambda send: self._handle_until_disconnect(
+                lambda send, method_found: self._handle_until_disconnect(
                     request,
                     self.server.handle_request(
-                        rpc_request, served_version, http_request=request, send_notification=send
+                        rpc_request,
+                        served_version,
+                        http_request=request,
+                        send_notification=send,
+                        method_found=method_found,
                     ),
                     disconnect_cancels=disconnect_cancels,
                 ),
+                served_version,
             )
         except Exception as err:
             logger.exception("Error handling POST request")

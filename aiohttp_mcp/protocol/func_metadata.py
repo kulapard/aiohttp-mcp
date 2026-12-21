@@ -159,4 +159,50 @@ def func_metadata(
         **dynamic_pydantic_model_params,
     )
 
+    _refuse_x_mcp_header(arguments_model, get_fn_name(func))
     return FuncMetadata(arg_model=arguments_model)
+
+
+def _refuse_x_mcp_header(arguments_model: type[ArgModelBase], fn_name: str) -> None:
+    """Refuse a parameter whose input schema asks clients to mirror a value into an ``Mcp-Param-{Name}`` header.
+
+    2026-07-28, Streamable HTTP, Server Behavior for Custom Headers: the server "MUST validate that encoded header
+    values [...] match the corresponding values in the request body". Until the server does (#191), a tool that
+    asks for such a header would let a gateway route on a value the tool never sees.
+    """
+    schema = arguments_model.clean_schema()
+    definitions = schema.get("$defs", {})
+    for parameter, parameter_schema in schema.get("properties", {}).items():
+        if _has_x_mcp_header(parameter_schema, definitions, set()):
+            raise InvalidSignature(
+                f"Parameter {parameter} of {fn_name} has x-mcp-header in its input schema, which is not supported"
+            )
+
+
+# Schema keywords whose values are instance data, not schemas: an x-mcp-header key in them asks for no header
+_DATA_KEYWORDS = frozenset({"default", "examples", "const", "enum"})
+_NAME_KEYWORDS = frozenset({"properties", "patternProperties", "dependentSchemas", "dependentRequired"})
+
+
+def _has_x_mcp_header(node: Any, definitions: dict[str, Any], seen: set[str]) -> bool:
+    """True if a schema in ``node`` has the ``x-mcp-header`` keyword, reading each ``$ref`` once."""
+    if isinstance(node, list):
+        return any(_has_x_mcp_header(item, definitions, seen) for item in node)
+    if not isinstance(node, dict):
+        return False
+    if "x-mcp-header" in node:
+        return True
+    ref = node.get("$ref")
+    if isinstance(ref, str) and ref not in seen:
+        seen.add(ref)
+        if _has_x_mcp_header(definitions.get(ref.removeprefix("#/$defs/")), definitions, seen):
+            return True
+    for keyword, value in node.items():
+        if keyword in _DATA_KEYWORDS:
+            continue
+        # The keys of these keywords are property names or patterns: only their values are schemas or name lists
+        if keyword in _NAME_KEYWORDS and isinstance(value, dict):
+            value = list(value.values())
+        if _has_x_mcp_header(value, definitions, seen):
+            return True
+    return False
