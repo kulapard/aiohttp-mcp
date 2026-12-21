@@ -486,6 +486,8 @@ class TestInitializeVersionNegotiation:
         server = MCPServer(name="test")
         result, _ = server._handle_initialize({"protocolVersion": "2025-03-26"})
         assert result["capabilities"] == {
+            # Logging, Capabilities: "Servers that emit log message notifications MUST declare the logging capability"
+            "logging": {},
             "tools": {"listChanged": True},
             "resources": {"subscribe": False, "listChanged": True},
             "prompts": {"listChanged": True},
