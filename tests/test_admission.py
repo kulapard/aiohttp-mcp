@@ -7,6 +7,7 @@ transport answers a refusal. The terms follow GLOSSARY.md.
 
 import asyncio
 import json
+import sys
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from typing import Any
@@ -43,6 +44,7 @@ INITIALIZED = {"jsonrpc": "2.0", "method": "notifications/initialized"}
 # A client's answer to a server request: a response, or an error that could not read that request's id
 CLIENT_RESPONSE = {"jsonrpc": "2.0", "id": 3, "result": {}}
 CLIENT_ERROR_WITHOUT_ID = {"jsonrpc": "2.0", "error": {"code": PARSE_ERROR, "message": "Parse error"}}
+INVALID_REQUEST_ID_MESSAGE = "Invalid Request: id must be a string or an integer"
 NOT_ACCEPTABLE_POST = "Not Acceptable: Client must accept both application/json and text/event-stream"
 
 
@@ -191,6 +193,41 @@ class StartsWith:
             admitted("2025-11-25", CLIENT_ERROR_WITHOUT_ID),
             id="post-error-response-without-id",
         ),
+        *[
+            pytest.param(
+                Case(body={**TOOLS_LIST, "id": invalid_id}),
+                refused(HTTPStatus.BAD_REQUEST, INVALID_REQUEST, INVALID_REQUEST_ID_MESSAGE),
+                id=f"post-request-id-{name}",
+            )
+            for name, invalid_id in [
+                ("null", None),
+                ("float", 1.5),
+                ("whole-float", 1.0),
+                ("bool", True),
+                ("list", [1]),
+                ("object", {"a": 1}),
+            ]
+        ],
+        pytest.param(
+            Case(body={**TOOLS_LIST, "id": True, "error": {"code": INVALID_REQUEST, "message": "oops"}}),
+            refused(HTTPStatus.BAD_REQUEST, INVALID_REQUEST, INVALID_REQUEST_ID_MESSAGE),
+            id="post-request-id-bool-with-error-member",
+        ),
+        pytest.param(
+            Case(body={"jsonrpc": "2.0", "method": 1, "id": None}),
+            refused(HTTPStatus.BAD_REQUEST, INVALID_REQUEST, INVALID_REQUEST_ID_MESSAGE),
+            id="post-request-id-null-with-method-not-a-string",
+        ),
+        pytest.param(
+            Case(headers=rpc_headers("2099-01-01"), body={**TOOLS_LIST, "id": None}),
+            refused(HTTPStatus.BAD_REQUEST, INVALID_REQUEST, INVALID_REQUEST_ID_MESSAGE),
+            id="post-request-id-checked-before-version",
+        ),
+        pytest.param(
+            Case(body={**TOOLS_LIST, "id": "abc"}),
+            admitted("2025-11-25", {**TOOLS_LIST, "id": "abc"}),
+            id="post-request-id-string",
+        ),
         pytest.param(
             Case(body={**CLIENT_ERROR_WITHOUT_ID, "id": None}),
             refused(HTTPStatus.BAD_REQUEST, INVALID_PARAMS, StartsWith("Validation error: ")),
@@ -265,6 +302,19 @@ class StartsWith:
 )
 async def test_admit(case: Case, decision: Admitted | Refused) -> None:
     assert await admit(build_request(case), case.supported_versions) == decision
+
+
+async def test_request_id_is_checked_whatever_python_s_integer_digit_limit() -> None:
+    # json.loads raises ValueError on an integer literal longer than this limit, which pydantic's parser reads
+    previous_limit = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(640)
+    try:
+        body = b'{"jsonrpc":"2.0","method":"tools/list","id":null,"params":{"n":1' + b"0" * 1000 + b"}}"
+        decision = await admit(build_request(Case(body=body)), SUPPORTED_PROTOCOL_VERSIONS)
+    finally:
+        sys.set_int_max_str_digits(previous_limit)
+
+    assert decision == refused(HTTPStatus.BAD_REQUEST, INVALID_REQUEST, INVALID_REQUEST_ID_MESSAGE)
 
 
 async def test_refusal_before_parse_is_a_json_rpc_error() -> None:

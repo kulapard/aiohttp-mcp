@@ -24,6 +24,7 @@ from mcp.types import (
     TextResourceContents,
     ToolsCapability,
 )
+from multidict import CIMultiDict
 from pydantic import BaseModel, Field, TypeAdapter
 
 from aiohttp_mcp import AiohttpMCP, AppBuilder, build_mcp_app, get_current_context
@@ -589,7 +590,8 @@ async def test_cancelled_request_leaves_no_task() -> None:
 
     request = MagicMock()
     request.method = "POST"
-    request.headers = {"accept": "application/json, text/event-stream", "content-type": "application/json"}
+    # No Origin: past the Origin check
+    request.headers = CIMultiDict({"accept": "application/json, text/event-stream", "content-type": "application/json"})
     request.text = blocked_body
 
     handler = asyncio.create_task(app_builder.streamable_http_handler(request))
