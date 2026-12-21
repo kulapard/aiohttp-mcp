@@ -247,9 +247,10 @@ class StreamableHTTPSessionManager:
     ) -> JSONRPCResponse | JSONRPCError:
         """Handle one request of a batch, in the task ``_handle_until_disconnect`` runs it in.
 
-        A request that ends with ``CancelledError`` though nothing cancelled its task, as a tool awaiting a future
-        someone else cancelled does, gets ``-32603``: the batch's other responses still go out. Shutdown or a
-        cancelled handler cancels this task, and that cancellation propagates.
+        A request that ends with ``CancelledError`` though this manager did not cancel its task, as a tool awaiting a
+        future someone else cancelled or cancelling its own task does, gets ``-32603``: the batch's other responses
+        still go out. Shutdown or a cancelled handler cancels this task through ``_cancel``, and that cancellation
+        propagates.
         """
         try:
             return await self.server.handle_request(
@@ -260,8 +261,8 @@ class StreamableHTTPSessionManager:
                 method_found=method_found,
             )
         except asyncio.CancelledError:
-            task = asyncio.current_task()
-            if task is not None and task.cancelling():
+            # Not task.cancelling(): that counts the tool's own cancels too, as of its own task
+            if asyncio.current_task() in self._cancelled:
                 raise
             logger.warning("Request %r of a batch was cancelled on its own", element.id)
             return JSONRPCError(id=element.id, error=ErrorData(code=INTERNAL_ERROR, message="Request cancelled"))

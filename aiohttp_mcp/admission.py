@@ -197,7 +197,8 @@ def _batch_element(raw: Any) -> JSONRPCMessage | ErrorData:
     The envelope is checked as sent, before the message models fill in a missing ``jsonrpc`` or read a response
     that sets both ``result`` and ``error``: such an element must neither run nor count as a response. JSON-RPC 2.0,
     Request object: ``jsonrpc`` "MUST be exactly "2.0"" and ``params``, if present, a structured value; 2025-03-26,
-    Basic, Responses: a response "MUST NOT set both".
+    Basic, Responses: a response "MUST NOT set both". An element with a ``method`` and a ``result`` or an
+    ``error`` is neither a request nor a response: it would run as one, or refuse the batch as mixed as the other.
     """
     if _has_invalid_request_id(raw):
         return ErrorData(code=INVALID_REQUEST, message=_INVALID_ID)
@@ -207,6 +208,7 @@ def _batch_element(raw: Any) -> JSONRPCMessage | ErrorData:
         or raw.get("jsonrpc") != "2.0"
         or ("params" in raw and raw["params"] is None)
         or ("result" in raw and "error" in raw)
+        or ("method" in raw and ("result" in raw or "error" in raw))
     ):
         return not_a_message
     try:

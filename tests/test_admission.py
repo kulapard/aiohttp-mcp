@@ -794,6 +794,10 @@ class StartsWith:
                 ("notification-without-jsonrpc", {"method": "notifications/initialized"}),
                 ("with-result-and-error", {**CLIENT_RESPONSE, "error": {"code": PARSE_ERROR, "message": "oops"}}),
                 ("response-without-jsonrpc", {"id": 3, "result": {}}),
+                # A request or a response, not both: it would count as a response and refuse the batch as mixed,
+                # or run as a request carrying a result
+                ("with-method-and-error", {**TOOLS_LIST, "error": {"code": PARSE_ERROR, "message": "oops"}}),
+                ("with-method-and-result", {**TOOLS_LIST, "result": {}}),
             ]
         ],
         pytest.param(
@@ -894,4 +898,16 @@ async def test_header_bytes_that_are_not_ascii_are_refused() -> None:
     assert (status_line, json.loads(rest.partition(b"\r\n\r\n")[2])) == (
         b"HTTP/1.1 400 Bad Request",
         {"jsonrpc": "2.0", "id": 7, "error": {"code": HEADER_MISMATCH, "message": NAME_INVALID}},
+    )
+
+
+async def test_batch_over_the_cap_is_refused_before_any_element_is_read() -> None:
+    """The cap bounds the work one POST costs: a larger array is refused before a message model is built."""
+    body = [{**TOOLS_LIST, "id": n} for n in range(101)]
+    with mock.patch.object(JSONRPCMessage, "model_validate", wraps=JSONRPCMessage.model_validate) as model_validate:
+        decision = await admit(build_request(Case(headers=rpc_headers(None), body=body)), SUPPORTED_PROTOCOL_VERSIONS)
+
+    assert (decision, model_validate.call_count) == (
+        refused(HTTPStatus.BAD_REQUEST, INVALID_REQUEST, BATCH_TOO_LARGE),
+        0,
     )

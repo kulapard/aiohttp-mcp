@@ -25,6 +25,9 @@ from yarl import URL
 
 from aiohttp_mcp import AiohttpMCP, Context, build_mcp_app, streamable_http_manager
 from aiohttp_mcp.admission import CONTENT_TYPE_JSON, CONTENT_TYPE_SSE
+from aiohttp_mcp.protocol.models import JSONRPCError, JSONRPCNotification, JSONRPCResponse
+from aiohttp_mcp.protocol.server import NotificationSink
+from aiohttp_mcp.streamable_http import respond_batch
 
 from .utils import STALE_CANCEL_COUNT_MIDDLEWARES, no_task_left, response_messages, rpc_headers, run_on_default_runner
 
@@ -455,8 +458,9 @@ async def test_batch_over_100_elements_runs_nothing(json_response: bool) -> None
     )
 
 
+@pytest.mark.parametrize("own_task", [False, True])
 @pytest.mark.parametrize("json_response", [False, True])
-async def test_request_cancelled_on_its_own_gets_an_error_in_its_place(json_response: bool) -> None:
+async def test_request_cancelled_on_its_own_gets_an_error_in_its_place(json_response: bool, own_task: bool) -> None:
     """A tool that ends with CancelledError though nothing cancelled the handler, as one awaiting a future someone
     else cancelled does, gets -32603 with its id: the other responses still reach the client, and the response
     ends cleanly. 2025-03-26, Streamable HTTP, Sending Messages to the Server, item 6: "one JSON-RPC response per
@@ -465,9 +469,14 @@ async def test_request_cancelled_on_its_own_gets_an_error_in_its_place(json_resp
 
     @mcp.tool()
     async def cancelled() -> str:
-        """Await a future that was cancelled"""
+        """Cancel its own task, or await a future that was cancelled"""
         future: asyncio.Future[str] = asyncio.get_running_loop().create_future()
-        future.cancel()
+        if own_task:
+            task = asyncio.current_task()
+            assert task is not None
+            task.cancel()
+        else:
+            future.cancel()
         return await future
 
     @mcp.tool()
@@ -646,7 +655,11 @@ async def test_batch_runs_on_after_the_client_disconnects(
 @pytest.mark.parametrize("handler_cancellation", [False, True])
 @pytest.mark.parametrize("json_response", [False, True])
 async def test_shutdown_cancels_every_request_of_a_batch_before_the_application_cleans_up(
-    json_response: bool, handler_cancellation: bool, client_gone: bool, monkeypatch: pytest.MonkeyPatch
+    json_response: bool,
+    handler_cancellation: bool,
+    client_gone: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """At shutdown every request of the batch is cancelled, whether its client is still connected or gone and the
     requests run on, before the application's own clean-up runs, and nothing of the batch is left running."""
@@ -673,6 +686,8 @@ async def test_shutdown_cancels_every_request_of_a_batch_before_the_application_
         assert await no_task_left(before)
 
     assert (cancelled_before_cleanup, tools.finished) == ([[0, 1]], [])
+    # The manager's own cancel is not a request cancelled on its own
+    assert [record.getMessage() for record in caplog.records if "cancelled on its own" in record.getMessage()] == []
 
 
 @pytest.mark.parametrize("json_response", [False, True])
@@ -701,3 +716,92 @@ async def test_cancel_count_left_by_a_middleware_does_not_lose_the_batch(middlew
     results = [text_result(1, "done"), text_result(2, "done")]
     expected = results if json_response else [log_message("working"), log_message("working"), *results]
     assert (response.status, sorted(messages, key=json.dumps)) == (HTTPStatus.OK, sorted(expected, key=json.dumps))
+
+
+async def test_respond_batch_sends_nothing_of_a_request_after_its_response() -> None:
+    """The transport's own guard, without MCPServer's: a notification a request sends after its handle returned is
+    dropped, while another request of the batch still runs and sends."""
+    late_sent = asyncio.Event()
+    leftovers: list[asyncio.Task[None]] = []
+
+    async def early(send: NotificationSink, method_found: Callable[[], None]) -> JSONRPCResponse | JSONRPCError:
+        async def send_late() -> None:
+            await asyncio.sleep(0.01)
+            await send(JSONRPCNotification(method="notifications/message", params={"level": "info", "data": "late"}))
+            late_sent.set()
+
+        leftovers.append(asyncio.create_task(send_late()))
+        return JSONRPCResponse(id=1, result={})
+
+    async def later(send: NotificationSink, method_found: Callable[[], None]) -> JSONRPCResponse | JSONRPCError:
+        await late_sent.wait()
+        await send(JSONRPCNotification(method="notifications/message", params={"level": "info", "data": "later"}))
+        return JSONRPCResponse(id=2, result={})
+
+    async def handler(request: web.Request) -> web.StreamResponse:
+        return await respond_batch(request, [early, later])
+
+    app = web.Application()
+    app.router.add_post(TEST_PATH, handler)
+    async with TestClient(TestServer(app)) as http, asyncio.timeout(5.0):
+        response = await http.post(TEST_PATH)
+        messages = await response_messages(response)
+        await asyncio.gather(*leftovers)
+
+    assert messages == [
+        {"jsonrpc": "2.0", "id": 1, "result": {}},
+        {"jsonrpc": "2.0", "method": "notifications/message", "params": {"level": "info", "data": "later"}},
+        {"jsonrpc": "2.0", "id": 2, "result": {}},
+    ]
+
+
+async def test_prepare_hook_that_notifies_does_not_block_the_batch() -> None:
+    """A response-prepare hook that sends a notification through a request of the batch, directly or from a task,
+    while the stream opens: the message is dropped, since it would wait for the stream it runs in, and every
+    request still gets its response (#205)."""
+    contexts: dict[str, Context] = {}
+    both_in = asyncio.Event()
+    mcp = AiohttpMCP()
+
+    @mcp.tool()
+    async def a(ctx: Context) -> str:
+        """Open the stream once both tools run"""
+        contexts["a"] = ctx
+        await both_in.wait()
+        await ctx.info("a")
+        return "a done"
+
+    @mcp.tool()
+    async def b(ctx: Context) -> str:
+        """Notify after a"""
+        contexts["b"] = ctx
+        both_in.set()
+        await asyncio.sleep(0.02)
+        await ctx.info("b")
+        return "b done"
+
+    async def notify_from_hook(request: web.Request, response: web.StreamResponse) -> None:
+        if isinstance(response, EventSourceResponse):
+            for name, ctx in sorted(contexts.items()):
+                await ctx.info(f"hook via {name}")
+                await asyncio.gather(ctx.info(f"hook task via {name}"))
+
+    app = build_mcp_app(mcp, path=TEST_PATH)
+    app.on_response_prepare.append(notify_from_hook)
+    async with TestClient(TestServer(app)) as http, asyncio.timeout(5.0):
+        before = asyncio.all_tasks()
+        response = await http.post(
+            TEST_PATH,
+            json=[tools_call("a", 1), tools_call("b", 2)],
+            headers={**rpc_headers(None), "Connection": "close"},
+        )
+        messages = await response_messages(response)
+        idle = await no_task_left(before)
+
+    assert (response.status, sorted(messages, key=json.dumps), idle) == (
+        HTTPStatus.OK,
+        sorted(
+            [log_message("a"), text_result(1, "a done"), log_message("b"), text_result(2, "b done")], key=json.dumps
+        ),
+        True,
+    )
