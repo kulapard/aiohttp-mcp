@@ -258,14 +258,16 @@ def log_message(text: str) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "method": "notifications/message", "params": {"level": "info", "data": text}}
 
 
-@pytest.mark.parametrize("protocol_version", ["2026-07-28", "2025-11-25"])
-async def test_tool_runs_to_completion_after_client_closes_its_sse_stream(
-    protocol_version: str, caplog: pytest.LogCaptureFixture
+async def test_legacy_tool_runs_to_completion_after_client_closes_its_sse_stream(
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A 2026-07-28 client closes the response stream to cancel a request, e.g. on its read timeout.
+    """2025-11-25, Streamable HTTP, Sending Messages to the Server, item 6: "Disconnection **SHOULD NOT** be
+    interpreted as the client cancelling its request."
 
-    The request still runs to completion (cancelling it is #180), and the handler ends with it.
+    The request runs to completion, its notifications after the disconnect are dropped, and the handler ends
+    with it. A 2026-07-28 request is cancelled instead (test_disconnect.py).
     """
+    protocol_version = "2025-11-25"
     entered = asyncio.Event()
     release = asyncio.Event()
     handled = asyncio.Event()

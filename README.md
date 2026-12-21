@@ -134,8 +134,27 @@ The check does not add CORS headers. A browser app on another origin needs the a
 The official `mcp` client in its default `auto` mode asks the server for `server/discover` and, when it answers, uses 2026-07-28 for the whole connection. This affects deployments in three ways:
 
 - **Upgrades:** replace every instance of a multi-instance deployment at once. During a rolling upgrade, a client that reached an upgraded instance first fails on the instances still running an earlier release, which reject 2026-07-28. After a rollback, connected clients fail until they reconnect. Clients created with `mode="legacy"` are not affected.
-- **Cancellation:** a 2026-07-28 client cancels a request by closing its SSE stream, for example when its read timeout expires. The server then sends nothing more for that request, but the tool still runs to completion: the server cannot cancel a running tool yet.
+- **Cancellation:** a 2026-07-28 client cancels a request by closing its response stream, for example when its read timeout expires, and the server cancels the tool (see [Cancellation](#cancellation)).
 - **Long resource URIs:** the client copies the URI of `resources/read` into the `Mcp-Name` header, and aiohttp rejects a header longer than 8190 bytes with `400 Bad Request`. A non-ASCII URI is Base64-encoded and reaches the limit at about 6 KB. To raise it, pass `max_field_size` to `web.AppRunner(app, max_field_size=32768)`, or to `web.run_app` on aiohttp 3.13.1 and later. Under the Gunicorn worker, which takes neither, create the application yourself as `web.Application(handler_args={"max_field_size": 32768})` and add MCP with `setup_mcp_subapp()`. A reverse proxy in front may have its own header limit.
+
+### Cancellation
+
+At 2026-07-28 a client cancels a request by closing its response stream, and the server must treat that as cancellation (MCP 2026-07-28, Streamable HTTP, Cancellation). The server checks once a second whether the client of a 2026-07-28 request is still connected, in SSE and JSON modes, and cancels the request once it is gone: the tool gets `asyncio.CancelledError` at its next `await`, and the client gets nothing more for that request. Work that must finish anyway goes into `asyncio.shield()`:
+
+```python
+import asyncio
+
+
+@mcp.tool()
+async def place_order(item: str) -> str:
+    # Saved even if the client cancels: only the tool's wait for it is cancelled
+    order_id = await asyncio.shield(save_order(item))
+    return f"Order {order_id} placed"
+```
+
+A sync tool (`def` instead of `async def`) cannot be interrupted: it runs in the event loop until it returns, and its result is dropped.
+
+A request at an earlier version (2025-11-25, 2025-06-18, 2025-03-26) runs to completion after its client disconnects, since those revisions say a disconnect is not a cancellation; what it sends after the disconnect is dropped. Both hold under aiohttp's `handler_cancellation=True`, which cancels the handler when the client disconnects: a 2026-07-28 request is cancelled with it, an earlier one runs on. When the server shuts down while a client is still connected, aiohttp cancels the handler and the request with it, at every version.
 
 ### Context Access
 

@@ -56,6 +56,8 @@ class VersionRules:
     # The error code of resources/read for a URI no resource matches
     unknown_resource_code: int
     structured_output: StructuredOutput
+    # A client that disconnects cancels its request; otherwise the request runs on and its messages are dropped
+    disconnect_cancels: bool
 
 
 _LEGACY = VersionRules(
@@ -64,6 +66,9 @@ _LEGACY = VersionRules(
     result_fields=False,
     unknown_resource_code=RESOURCE_NOT_FOUND,
     structured_output=StructuredOutput.OBJECT,
+    # 2025-11-25, Streamable HTTP, Sending Messages to the Server, item 6: "Disconnection SHOULD NOT be interpreted
+    # as the client cancelling its request"
+    disconnect_cancels=False,
 )
 
 # Every version the server speaks, newest first, and how a request served at it is handled
@@ -75,6 +80,9 @@ VERSION_RULES: dict[str, VersionRules] = {
         # 2026-07-28 retired -32002 for -32602 (SEP-2164)
         unknown_resource_code=INVALID_PARAMS,
         structured_output=StructuredOutput.ANY,
+        # 2026-07-28, Streamable HTTP, Cancellation: "Closing the SSE response stream MUST be treated by the server
+        # as cancellation of that request"
+        disconnect_cancels=True,
     ),
     "2025-11-25": _LEGACY,
     "2025-06-18": _LEGACY,
