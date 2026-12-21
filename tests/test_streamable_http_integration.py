@@ -318,16 +318,18 @@ def short_interval(monkeypatch: pytest.MonkeyPatch) -> float:
     return interval
 
 
-@pytest.mark.parametrize("protocol_version", ["2026-07-28", "2025-11-25"])
 @pytest.mark.usefixtures("short_interval")
-async def test_tool_runs_to_completion_after_client_closes_its_sse_stream(
-    protocol_version: str, caplog: pytest.LogCaptureFixture
+async def test_legacy_tool_runs_to_completion_after_client_closes_its_sse_stream(
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A 2026-07-28 client closes the response stream to cancel a request, e.g. on its read timeout.
+    """2025-11-25, Streamable HTTP, Sending Messages to the Server, item 6: "Disconnection **SHOULD NOT** be
+    interpreted as the client cancelling its request."
 
-    The request still runs to completion (cancelling it is #180), and the handler ends with it. The tool is silent
-    until then: the stream opens once the interval passes.
+    The request runs to completion, its notifications after the disconnect are dropped, and the handler ends
+    with it. The tool is silent until then: the stream opens once the interval passes. A 2026-07-28 request is
+    cancelled instead (test_disconnect.py).
     """
+    protocol_version = "2025-11-25"
     entered = asyncio.Event()
     release = asyncio.Event()
     handled = asyncio.Event()
@@ -352,9 +354,6 @@ async def test_tool_runs_to_completion_after_client_closes_its_sse_stream(
     app = AppBuilder(mcp=mcp, path=TEST_PATH, json_response=False).build()
     app.middlewares.append(marking_handled(handled))
     params = rpc_params(protocol_version, {"name": "slow", "arguments": {}})
-    if "_meta" in params:
-        # A 2026-07-28 request gets log messages only when it names a level
-        params["_meta"][LOG_LEVEL_META_KEY] = "info"
     async with run_on_default_runner(app, TEST_PATH) as url, ClientSession() as session:
         call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
         async with asyncio.timeout(5.0):
@@ -638,20 +637,32 @@ async def test_cancelled_handler_sends_nothing_after_it() -> None:
     assert (response.status, prepared, idle) == (HTTPStatus.GATEWAY_TIMEOUT, [], True)
 
 
-async def test_handler_cancelled_while_closing_stops_the_pings() -> None:
-    """Cancellation that reaches the handler once the response is written still stops the stream's pings."""
+async def test_handler_cancelled_as_the_tool_returns_stops_the_pings() -> None:
+    """Cancellation that reaches the handler as the tool returns, once a notification has opened the stream, still
+    stops the stream's pings. The tool runs in a task of its own (#180), so the cancel reaches the handler while it
+    waits for that task, before the response is written."""
     mcp = AiohttpMCP()
+    # The handler's task: the tool runs in a task of its own (#180)
+    handlers: list[asyncio.Task[Any]] = []
 
     @mcp.tool()
     async def notify_and_cancel(ctx: Context) -> str:
         """Open the stream, then have the handler cancelled at its next suspension"""
         await ctx.info("first")
-        handler = asyncio.current_task()
-        assert handler is not None
-        asyncio.get_running_loop().call_soon(handler.cancel)
+        asyncio.get_running_loop().call_soon(handlers[0].cancel)
         return "done"
 
+    @web.middleware
+    async def record_handler(
+        request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
+    ) -> web.StreamResponse:
+        task = asyncio.current_task()
+        assert task is not None
+        handlers.append(task)
+        return await handler(request)
+
     app = build_mcp_app(mcp, path=TEST_PATH)
+    app.middlewares.append(record_handler)
     async with TestClient(TestServer(app)) as http:
         before = asyncio.all_tasks()
         with contextlib.suppress(ClientPayloadError):

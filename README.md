@@ -136,10 +136,39 @@ The check does not add CORS headers. A browser app on another origin needs the a
 The official `mcp` client in its default `auto` mode asks the server for `server/discover` and, when it answers, uses 2026-07-28 for the whole connection. This affects deployments in four ways:
 
 - **Upgrades:** replace every instance of a multi-instance deployment at once. During a rolling upgrade, a client that reached an upgraded instance first fails on the instances still running an earlier release, which reject 2026-07-28. After a rollback, connected clients fail until they reconnect. Clients created with `mode="legacy"` are not affected.
-- **Cancellation:** a 2026-07-28 client cancels a request by closing its SSE stream, for example when its read timeout expires. The server then sends nothing more for that request, but the tool still runs to completion: the server cannot cancel a running tool yet.
+- **Cancellation:** a 2026-07-28 client cancels a request by closing its response stream, for example when its read timeout expires, and the server cancels the tool (see [Cancellation](#cancellation)).
 - **Request headers:** a 2026-07-28 request names its method in `Mcp-Method`, and `tools/call`, `prompts/get` and `resources/read` also name the tool, prompt or resource URI in `Mcp-Name`, so that a gateway can route on them. The server refuses a request whose headers are missing, repeated, not plain ASCII or different from the body with `400 Bad Request` and `-32020` (`HeaderMismatch`), after decoding a Base64-encoded `Mcp-Name`. The official client sends both; a hand-written client must too. A proxy that routes on these headers should do so only for 2026-07-28 requests, which the server checks; a request with more than one `MCP-Protocol-Version` header gets 400 with `-32022` at every version. A tool parameter marked with `x-mcp-header` (for example `Field(json_schema_extra={"x-mcp-header": "Region"})`) raises `InvalidSignature` (`aiohttp_mcp.protocol.func_metadata`) at registration: the server cannot check the `Mcp-Param-{Name}` header yet (#191).
 - **Long resource URIs:** the client copies the URI of `resources/read` into the `Mcp-Name` header, and aiohttp rejects a header longer than 8190 bytes with `400 Bad Request`. A non-ASCII URI is Base64-encoded and reaches the limit at about 6 KB. To raise it, pass `max_field_size` to `web.AppRunner(app, max_field_size=32768)`, or to `web.run_app` on aiohttp 3.13.1 and later. Under the Gunicorn worker, which takes neither, create the application yourself as `web.Application(handler_args={"max_field_size": 32768})` and add MCP with `setup_mcp_subapp()`. A reverse proxy in front may have its own header limit.
 - **Log messages:** a 2026-07-28 request gets the messages of `ctx.log()`, `ctx.info()` and the other log methods only if it names a level in `params._meta` (`io.modelcontextprotocol/logLevel`), and then only those at that level or above, on the SSE stream of that request: with `json_response=True` the server sends no log messages. The official client sends none by default, so `ctx.info()` reaches it only when it is created with `Client(url, log_level="info")` (or another level). A level that is not one of `debug`, `info`, `notice`, `warning`, `error`, `critical`, `alert`, `emergency` gets `400 Bad Request` with `-32602`. Legacy versions apply no level filter, and `logging/setLevel` answers an empty result but changes nothing, since no state outlives a request. At every version a notification sent while the response is being prepared, such as a log message from an `on_response_prepare` hook or from a task it starts, is dropped. 2026-07-28 deprecates Logging; the library keeps it while the spec does.
+
+### Cancellation
+
+At 2026-07-28 a client cancels a request by closing its response stream, and the server must treat that as cancellation (MCP 2026-07-28, Streamable HTTP, Cancellation). The server checks once a second whether the client of a 2026-07-28 request is still connected, in SSE and JSON modes, and cancels the request once it is gone: the tool gets `asyncio.CancelledError` at its next `await`, and the client gets nothing more for that request. Work that must finish anyway goes into `asyncio.shield()`:
+
+```python
+import asyncio
+
+background_tasks: set[asyncio.Task[str]] = set()
+
+
+@mcp.tool()
+async def place_order(item: str) -> str:
+    save = asyncio.create_task(save_order(item))
+    # asyncio keeps only a weak reference to a task: keep it until it ends
+    background_tasks.add(save)
+    save.add_done_callback(background_tasks.discard)
+    # Saved even if the client cancels: only the tool's wait for it is cancelled
+    order_id = await asyncio.shield(save)
+    return f"Order {order_id} placed"
+```
+
+A sync tool (`def` instead of `async def`) cannot be interrupted: it runs in the event loop until it returns, and its result is dropped.
+
+A request at an earlier version (2025-11-25, 2025-06-18, 2025-03-26) runs to completion after its client disconnects, since those revisions say a disconnect is not a cancellation; what it sends after the disconnect is dropped. Both hold under aiohttp's `handler_cancellation=True`, which cancels the handler when the client disconnects: a 2026-07-28 request is cancelled with it, an earlier one runs on. Any other cancel of the handler, such as a timeout in the application's middleware, cancels the request at every version; one that comes less than a second after the client has gone is taken for the disconnect.
+
+A shutdown cancels every request still running, at every version: aiohttp cancels the handlers whose clients are still connected, and the application's clean-up then cancels the requests that ran on after their client had gone, before the application's own `on_cleanup` and `cleanup_ctx` run, so a tool never uses a resource they have closed. Clean-up waits until every cancelled tool has stopped, without a time limit: a tool whose clean-up awaits holds back the application's clean-up until it ends. `build_mcp_app()`, `setup_mcp_subapp()` and `AppBuilder.build()` set this up; an application that routes to `AppBuilder.streamable_http_handler` from its own handler calls `app_builder.cancel_requests_on_cleanup(app)` itself, before the application starts (`examples/server_custom.py`). A sub-application cleans up after its parent's `cleanup_ctx`, so one added by hand with `app.add_subapp(prefix, build_mcp_app(mcp, is_subapp=True))` cancels its requests only after the parent's resources have closed: use `setup_mcp_subapp()`, or build it with an `AppBuilder` and call `app_builder.cancel_requests_on_cleanup(parent)`.
+
+A client is gone once its connection is closed, by either side's FIN or RST: a client that half-closes its side and keeps reading counts as gone too. One that vanishes without closing it, such as when its network drops, is noticed only when the operating system reports the connection lost: once an SSE stream is open its pings make that happen sooner; before that, and in JSON mode, nothing is written until the response, and only TCP keepalive ends the connection.
 
 ### Context Access
 

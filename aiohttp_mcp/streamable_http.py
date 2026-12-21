@@ -81,8 +81,9 @@ async def respond(request: web.Request, handle: RequestHandler, served_version: 
     the notifications and the response, each as a ``message`` event, and aiohttp-sse's pings keep it alive.
 
     The response ends the request: a message sent after it, such as one from a task the tool left running, is
-    dropped. A client that closes the stream gets nothing more for the request, but the request runs to
-    completion: a write that fails drops that message and every later one. Neither case raises into the tool;
+    dropped. A client that closes the stream gets nothing more for the request: a write that fails drops that
+    message and every later one. Whether the request runs on is the handler's decision (#180); if it cancels the
+    request, ``handle`` raises ``asyncio.CancelledError`` and nothing more is sent. Neither case raises into the tool;
     a notification that cannot be serialized does, such as a log message with a lone surrogate, so the tool
     fails with it instead of leaving the client without a response. A response that cannot be serialized gets
     ``-32603`` with the request id: as JSON with 500 (raised to the caller), or as the stream's last event.
@@ -204,8 +205,10 @@ class _HeldResponse:
         self._open_stream()
         assert self._opening is not None
         try:
-            # Shielded: the opening is shared, and a sender cancelled meanwhile must not cancel it for the others
-            await asyncio.shield(self._opening)
+            # Not cancelled with a sender cancelled meanwhile: the opening is shared. asyncio.wait rather than
+            # asyncio.shield, which logs an opening that fails after its awaiter was cancelled at ERROR (Python 3.14)
+            await asyncio.wait({self._opening})
+            self._opening.result()
             await self._sse.send(data=data, event="message")
         except (ConnectionResetError, TimeoutError):
             # ConnectionResetError: the client closed the stream. TimeoutError: aiohttp-sse found the client

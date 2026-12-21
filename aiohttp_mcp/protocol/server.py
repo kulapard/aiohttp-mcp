@@ -86,9 +86,9 @@ class MCPServer:
         """Handle one JSON-RPC request at ``served_version`` and return its response.
 
         The request's notifications, such as a tool's ``ctx.info()``, go to ``send_notification`` while it runs;
-        without one they are dropped. ``http_request`` is passed through to the tool's context. ``method_found`` is
-        called once the dispatcher has found the method, before it runs it: from then on the response cannot be
-        method not found (ADR 0002).
+        without one, or once it is handled, they are dropped. ``http_request`` is passed through to the tool's context.
+        ``method_found`` is called once the dispatcher has found the method, before it runs it: from then on the
+        response cannot be method not found (ADR 0002).
         """
         request_id = request.id
         method = request.method
@@ -103,8 +103,12 @@ class MCPServer:
             if method == "logging/setLevel" and not VERSION_RULES[served_version].request_log_level:
                 return JSONRPCResponse(id=request_id, result=_set_level(params))
 
+            running = True
+
             async def _send_notification(method_name: str, notification_params: dict[str, Any] | None) -> None:
-                if send_notification is not None:
+                # Dropped once the request is handled: a task the tool left running must not reach the client
+                # after the response, which the caller may write before that task next runs
+                if send_notification is not None and running:
                     await send_notification(JSONRPCNotification(method=method_name, params=notification_params))
 
             ctx: Context = Context(
@@ -122,6 +126,7 @@ class MCPServer:
             try:
                 result = await self._dispatch(method, params, served_version, method_found)
             finally:
+                running = False
                 reset_current_context(token)
             return JSONRPCResponse(id=request_id, result=self._with_modern_fields(result, method, served_version))
 
