@@ -223,7 +223,7 @@ async def my_tool(query: str, ctx: Context) -> str:
 **Context capabilities:**
 
 - `ctx.request` — aiohttp `Request` (headers, cookies, client IP)
-- `ctx.app` — aiohttp `Application` for shared state (`ctx.app["db_pool"]`)
+- `ctx.app` — aiohttp `Application` for shared state (`ctx.app["db_pool"]`; see [Tools with Shared Resources](#tools-with-shared-resources))
 - `ctx.request_id` — JSON-RPC request ID
 - `ctx.protocol_version` — MCP protocol version the request is served at
 - `await ctx.log(level, msg)` / `info(msg)` / `debug()` / `warning()` / `error()` — send log to client; `log()` takes any of the eight log levels (`debug` to `emergency`) and raises `ValueError` for another; for the messages a 2026-07-28 request gets, see [Protocol 2026-07-28](#protocol-2026-07-28)
@@ -345,7 +345,7 @@ Tools read who called from `ctx.request` (see [Context Access](#context-access))
 
 ### Tools with Shared Resources
 
-A tool that uses a database, an HTTP client or another resource gets it from the application: create it once in `app.cleanup_ctx`, store it under a `web.AppKey`, and read it as `ctx.app[...]`. For the order in which a shutdown cancels tools and closes resources, see [Shutdown](#shutdown). [`examples/server_context.py`](https://github.com/kulapard/aiohttp-mcp/blob/master/examples/server_context.py) sets up a stand-in database pool, API client and configuration in `cleanup_ctx` and reads them in tools.
+A tool that uses a database, an HTTP client or another resource gets it from the application: in an application from `build_mcp_app()`, create it once in `app.cleanup_ctx`, store it under a `web.AppKey`, and read it as `ctx.app[...]`. For the order in which a shutdown cancels tools and closes resources, see [Shutdown](#shutdown). [`examples/server_context.py`](https://github.com/kulapard/aiohttp-mcp/blob/master/examples/server_context.py) sets up a stand-in database pool, API client and configuration in `cleanup_ctx` and reads them in tools.
 
 State that must outlive a call goes into that store, keyed by what the request carries, such as a user ID in its headers: the server keeps nothing between requests (see [No Sessions](#no-sessions)). A client can send any header, so take the key from one that your authentication checks or sets (see [Authentication](#authentication)). A write that must finish even when the client cancels the request goes under `asyncio.shield()` (see [Cancellation](#cancellation)).
 
