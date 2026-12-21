@@ -675,6 +675,20 @@ async def test_tuple_of_any_length_and_new_type_get_a_schema(monkeypatch: pytest
     assert result.get("structuredContent") == [1, 2, 3]
 
 
+async def test_none_inside_a_generic_gets_a_schema(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Rule 3: None, which list[None] and a generic pydantic model's parameters keep as None, not NoneType
+    source = (
+        PRELUDE
+        + "class Box(BaseModel, Generic[T]):\n    x: T\n\ndef own(x: Box[None]) -> list[None]:\n    return [None]\n"
+    )
+    registry = Registry()
+    registry.register_tool(module(monkeypatch, source)["own"], name="own")
+
+    [tool] = await registry.list_tools("2026-07-28")
+    assert tool.inputSchema["$defs"]["Box_NoneType_"]["properties"]["x"] == {"title": "X", "type": "null"}
+    assert tool.outputSchema == {"items": {"type": "null"}, "type": "array"}
+
+
 PAIRS = [
     pytest.param("Pair = TypeAliasType('Pair', tuple[T, T], type_params=(T,))\n\n", id="TypeAliasType"),
     pytest.param(
