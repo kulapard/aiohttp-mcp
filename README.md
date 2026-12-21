@@ -15,7 +15,7 @@ Implements the MCP protocol natively — no heavy SDK dependencies. Only 3 runti
 
 ## Features
 
-- Native MCP protocol implementation (supports specs 2025-11-25, 2025-06-18, 2025-03-26, and 2026-07-28: `server/discover` and requests without `initialize`; the rest of 2026-07-28 is tracked in [#175](https://github.com/kulapard/aiohttp-mcp/issues/175))
+- Native MCP protocol implementation (supports specs 2025-11-25, 2025-06-18, 2025-03-26, and 2026-07-28: `server/discover`, requests without `initialize` and `subscriptions/listen`; the rest of 2026-07-28 is tracked in [#175](https://github.com/kulapard/aiohttp-mcp/issues/175))
 - Streamable HTTP transport with SSE streaming
 - Easy integration with aiohttp web applications
 - Tool, Resource, and Prompt support with decorator-based registration
@@ -136,6 +136,8 @@ The official `mcp` client in its default `auto` mode asks the server for `server
 - **Upgrades:** replace every instance of a multi-instance deployment at once. During a rolling upgrade, a client that reached an upgraded instance first fails on the instances still running an earlier release, which reject 2026-07-28. After a rollback, connected clients fail until they reconnect. Clients created with `mode="legacy"` are not affected.
 - **Cancellation:** a 2026-07-28 client cancels a request by closing its SSE stream, for example when its read timeout expires. The server then sends nothing more for that request, but the tool still runs to completion: the server cannot cancel a running tool yet.
 - **Long resource URIs:** the client copies the URI of `resources/read` into the `Mcp-Name` header, and aiohttp rejects a header longer than 8190 bytes with `400 Bad Request`. A non-ASCII URI is Base64-encoded and reaches the limit at about 6 KB. To raise it, pass `max_field_size` to `web.AppRunner(app, max_field_size=32768)`, or to `web.run_app` on aiohttp 3.13.1 and later. Under the Gunicorn worker, which takes neither, create the application yourself as `web.Application(handler_args={"max_field_size": 32768})` and add MCP with `setup_mcp_subapp()`. A reverse proxy in front may have its own header limit.
+
+A 2026-07-28 client can open a subscription with `subscriptions/listen`. The server supports no notification type yet ([#189](https://github.com/kulapard/aiohttp-mcp/issues/189)), so it acknowledges every subscription with an empty `notifications` filter and sends nothing more on it. The stream is always SSE, also with `json_response=True`, and stays open until the client closes it; the server notices the close at its next keep-alive ping, at most 15 seconds later. When the application shuts down, each subscription gets its completion result and its stream closes, so shutdown does not wait for them. The shutdown hook is added by `build_mcp_app()`, `setup_mcp_subapp()` and `AppBuilder.setup_routes()`: an application that routes to `AppBuilder.streamable_http_handler` from its own handler without calling one of them gets no completion result, and its subscriptions hold shutdown until aiohttp's shutdown timeout cancels them.
 
 ### Context Access
 

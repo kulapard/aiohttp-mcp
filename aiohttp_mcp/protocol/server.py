@@ -5,6 +5,7 @@ Replaces mcp.server.lowlevel.Server: handles one JSON-RPC request and returns it
 
 import logging
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from .context import Context, RequestContext, reset_current_context, set_current_context
@@ -16,6 +17,7 @@ from .models import (
     LATEST_PROTOCOL_VERSION,
     METHOD_NOT_FOUND,
     SERVER_INFO_META_KEY,
+    SUBSCRIPTION_ID_META_KEY,
     SUPPORTED_PROTOCOL_VERSIONS,
     VERSION_RULES,
     DiscoverResult,
@@ -43,7 +45,19 @@ logger = logging.getLogger(__name__)
 # Where a request's notifications go while it runs
 NotificationSink = Callable[[JSONRPCNotification], Awaitable[None]]
 
+SUBSCRIPTIONS_LISTEN = "subscriptions/listen"
+
 _LIST_METHODS = frozenset({"tools/list", "prompts/list", "resources/list", "resources/templates/list"})
+
+
+@dataclass(frozen=True, slots=True)
+class Subscription:
+    """An accepted ``subscriptions/listen`` request: the message that opens its stream and the one that ends it."""
+
+    # notifications/subscriptions/acknowledged, the first message on the stream
+    acknowledgement: JSONRPCNotification
+    # The response to the request, sent when the server ends the subscription (Subscriptions, Graceful Closure)
+    completion: JSONRPCResponse
 
 
 class MCPServer:
@@ -126,6 +140,32 @@ class MCPServer:
             logger.exception("Error handling request %s: %s", method, e)
             return _error(request_id, INTERNAL_ERROR, str(e))
 
+    def open_subscription(self, request: JSONRPCRequest, served_version: str) -> Subscription | JSONRPCError | None:
+        """Accept a ``subscriptions/listen`` request, or refuse it with ``-32602`` if it has no ``notifications``.
+
+        None for any other request, and for ``subscriptions/listen`` at a version without it: ``handle_request``
+        answers those. The server supports no notification type yet (#189), so the acknowledgement grants none:
+        Subscriptions, Acknowledgment: "Notification types the server does not support are omitted."
+        """
+        if request.method != SUBSCRIPTIONS_LISTEN or not VERSION_RULES[served_version].subscriptions:
+            return None
+        params = request.params or {}
+        if not isinstance(params.get("notifications"), dict):
+            # The spec names no error for a missing filter; -32602 is this project's choice (#181)
+            return _error(request.id, INVALID_PARAMS, "Invalid params: notifications must be an object")
+        # Subscriptions, Receiving Notifications: the subscription ID "is the JSON-RPC ID of the
+        # subscriptions/listen request"
+        meta = {SUBSCRIPTION_ID_META_KEY: request.id}
+        return Subscription(
+            acknowledgement=JSONRPCNotification(
+                method="notifications/subscriptions/acknowledged", params={"_meta": meta, "notifications": {}}
+            ),
+            completion=JSONRPCResponse(
+                id=request.id,
+                result=self._with_modern_fields({"_meta": dict(meta)}, request.method, served_version),
+            ),
+        )
+
     def _server_info_dict(self, version: str) -> dict[str, Any]:
         """Server identity, serialized for the given protocol version."""
         return dump_for_version(Implementation(name=self.name, version=self.version), version)
@@ -189,7 +229,8 @@ class MCPServer:
 
     def _handle_discover(self) -> dict[str, Any]:
         """Handle a 2026-07-28 ``server/discover`` request."""
-        # No listChanged/subscribe: 2026-07-28 delivers those notifications only via subscriptions/listen (#98)
+        # No listChanged/subscribe: 2026-07-28 delivers those notifications only via subscriptions/listen, which carries
+        # none yet (#189)
         capabilities = ServerCapabilities(
             prompts=PromptsCapability(),
             resources=ResourcesCapability(),

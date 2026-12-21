@@ -6,7 +6,7 @@ from http import HTTPStatus
 from typing import Any
 
 from aiohttp import web
-from aiohttp_sse import sse_response
+from aiohttp_sse import EventSourceResponse, sse_response
 
 from .admission import CONTENT_TYPE_JSON
 from .protocol.models import (
@@ -16,7 +16,7 @@ from .protocol.models import (
     JSONRPCNotification,
     JSONRPCResponse,
 )
-from .protocol.server import NotificationSink
+from .protocol.server import NotificationSink, Subscription
 from .protocol.typedefs import RequestId
 
 logger = logging.getLogger(__name__)
@@ -89,3 +89,47 @@ async def sse_stream(
             open_ = False
             await write(response)
     return sse
+
+
+async def subscription_stream(
+    request: web.Request, subscription: Subscription, open_streams: set[EventSourceResponse]
+) -> web.StreamResponse:
+    """Open a subscription's SSE stream, send its acknowledgement, and keep the stream open until it ends.
+
+    The client ends the subscription by closing the stream (Subscriptions, Cancellation): aiohttp-sse's pings,
+    which keep the connection alive meanwhile, find that out at the next ping, and nothing more is sent. The
+    server ends it with ``end_subscriptions``, and the stream then gets the completion result.
+    """
+    async with sse_response(request, headers=SSE_HEADERS, allow_all_methods=True) as sse:
+        open_streams.add(sse)
+        try:
+            if await _send(sse, subscription.acknowledgement):
+                await sse.wait()
+        finally:
+            ended_by_server = sse not in open_streams
+            open_streams.discard(sse)
+        if ended_by_server:
+            await _send(sse, subscription.completion)
+    return sse
+
+
+def end_subscriptions(open_streams: set[EventSourceResponse]) -> None:
+    """End every subscription in ``open_streams``: each stream sends its completion result and closes.
+
+    Subscriptions, Graceful Closure: "When the server ends a subscription on its own initiative (for example,
+    during shutdown), it **SHOULD** respond to the original ``subscriptions/listen`` request with a completion
+    result before closing the stream."
+    """
+    while open_streams:
+        # Out of the set marks the stream as ended by the server; stopping its pings ends its wait
+        open_streams.pop().stop_streaming()
+
+
+async def _send(sse: EventSourceResponse, message: JSONRPCNotification | JSONRPCResponse) -> bool:
+    """Send ``message`` as an SSE event; False if the client is gone, as in ``sse_stream``."""
+    try:
+        await sse.send(data=message.model_dump_json(by_alias=True, exclude_none=True), event="message")
+    except (ConnectionResetError, TimeoutError):
+        logger.debug("Client is gone: ending its subscription")
+        return False
+    return True

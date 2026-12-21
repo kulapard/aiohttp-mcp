@@ -7,12 +7,13 @@ import logging
 from http import HTTPStatus
 
 from aiohttp import web
+from aiohttp_sse import EventSourceResponse
 
 from .admission import Refused, admit
 from .protocol.models import INTERNAL_ERROR, JSONRPCRequest
-from .protocol.server import MCPServer
+from .protocol.server import MCPServer, Subscription
 from .protocol.typedefs import RequestId
-from .streamable_http import error_response, json_response, sse_stream
+from .streamable_http import end_subscriptions, error_response, json_response, sse_stream, subscription_stream
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +28,13 @@ class StreamableHTTPSessionManager:
     def __init__(self, server: MCPServer, json_response: bool = False) -> None:
         self.server = server
         self.json_response = json_response
+        # The streams of the subscriptions open now, so that application shutdown can end them. Not session
+        # state: a stream leaves the set when its subscription ends
+        self._subscriptions: set[EventSourceResponse] = set()
+
+    async def end_subscriptions(self, app: web.Application) -> None:
+        """An ``on_shutdown`` signal handler: end every open subscription with its completion result."""
+        end_subscriptions(self._subscriptions)
 
     async def handle_request(self, request: web.Request) -> web.StreamResponse:
         if request.method != "POST":
@@ -58,6 +66,12 @@ class StreamableHTTPSessionManager:
             rpc_request_id = rpc_request.id
 
             served_version = decision.served_version
+            subscription = self.server.open_subscription(rpc_request, served_version)
+            if isinstance(subscription, Subscription):
+                # Always SSE, also in JSON mode: a subscription is a stream of messages, not one JSON object
+                return await subscription_stream(request, subscription, self._subscriptions)
+            if subscription is not None:
+                return json_response(subscription)
             if self.json_response:
                 # A JSON response carries only the response: the request's notifications are dropped
                 return json_response(

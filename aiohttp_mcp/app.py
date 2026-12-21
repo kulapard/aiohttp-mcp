@@ -48,8 +48,9 @@ class AppBuilder:
         return app
 
     def setup_routes(self, app: web.Application, path: str) -> None:
-        """Setup routes for the MCP server (Streamable HTTP)."""
+        """Setup routes for the MCP server (Streamable HTTP), and end its subscriptions when ``app`` shuts down."""
         app.router.add_route("*", path, self.streamable_http_handler)
+        app.on_shutdown.append(self._session_manager.end_subscriptions)
 
     async def streamable_http_handler(self, request: web.Request) -> web.StreamResponse:
         """Handle requests in streamable HTTP mode.

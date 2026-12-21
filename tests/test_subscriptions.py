@@ -1,0 +1,212 @@
+"""subscriptions/listen at 2026-07-28: a subscription carries only its acknowledgement until notifications exist (#189).
+
+2026-07-28, Basic, Patterns, Subscriptions.
+"""
+
+import asyncio
+import json
+from collections.abc import Awaitable, Callable
+from functools import partial
+from http import HTTPStatus
+from typing import Any
+from unittest.mock import ANY, patch
+
+import pytest
+from aiohttp import ClientResponse, ClientSession, web
+from aiohttp.test_utils import TestClient, TestServer
+from aiohttp_sse import EventSourceResponse, sse_response
+
+from aiohttp_mcp import AiohttpMCP, AppBuilder, build_mcp_app, setup_mcp_subapp
+from aiohttp_mcp.protocol.models import INVALID_PARAMS, METHOD_NOT_FOUND, SERVER_INFO_META_KEY
+
+from .utils import no_task_left, rpc_headers, rpc_params, run_on_default_runner
+
+PATH = "/mcp"
+MODERN = "2026-07-28"
+SUBSCRIPTION_ID_META_KEY = "io.modelcontextprotocol/subscriptionId"
+# Short enough that a test sees pings and the close without waiting aiohttp-sse's default 15 s
+PING_INTERVAL = 0.05
+
+
+def listen(request_id: int | str, notifications: Any, protocol_version: str = MODERN) -> dict[str, Any]:
+    params = {} if notifications is None else {"notifications": notifications}
+    return {
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "method": "subscriptions/listen",
+        "params": rpc_params(protocol_version, params),
+    }
+
+
+async def next_event(response: ClientResponse) -> dict[str, Any]:
+    """The data of the next SSE event, skipping comments such as pings."""
+    data: list[str] = []
+    while True:
+        line = (await response.content.readline()).decode()
+        assert line, "the stream ended"
+        line = line.rstrip("\r\n")
+        if line.startswith("data: "):
+            data.append(line.removeprefix("data: "))
+        elif not line and data:
+            return json.loads("\n".join(data))  # type: ignore[no-any-return]
+
+
+@pytest.mark.parametrize("request_id", [7, "sub-1"])
+@pytest.mark.parametrize("json_response", [False, True])
+async def test_acknowledgement_comes_first_and_carries_the_request_id(
+    request_id: int | str, json_response: bool
+) -> None:
+    """Subscriptions, Acknowledgment: the server MUST send notifications/subscriptions/acknowledged as the first
+    message, with the subscription ID (the request's JSON-RPC id) in _meta. Notification types the server does
+    not support are omitted: it supports none yet, so a filter that asks for list changes is acknowledged as {}.
+
+    A subscription is always an SSE stream, also with json_response=True.
+    """
+    app = build_mcp_app(AiohttpMCP(), path=PATH, json_response=json_response)
+    async with TestClient(TestServer(app)) as http:
+        response = await http.post(
+            PATH,
+            json=listen(request_id, {"toolsListChanged": True, "resourceSubscriptions": ["file:///a"]}),
+            headers=rpc_headers(MODERN),
+        )
+        assert (response.status, response.content_type) == (HTTPStatus.OK, "text/event-stream")
+        assert await next_event(response) == {
+            "jsonrpc": "2.0",
+            "method": "notifications/subscriptions/acknowledged",
+            "params": {"_meta": {SUBSCRIPTION_ID_META_KEY: request_id}, "notifications": {}},
+        }
+        response.close()
+
+
+async def test_stream_stays_open_with_pings_until_the_client_closes_it() -> None:
+    """Subscriptions, Cancellation: on HTTP the client ends a subscription by closing the SSE stream. Until then the
+    stream stays open, and aiohttp-sse's pings keep it alive (Streamable HTTP: servers are encouraged to emit an SSE
+    comment line as a keep-alive on the subscriptions/listen stream). The handler ends at the next ping after the
+    close and leaves no task behind.
+
+    Runs on aiohttp's default runner: TestServer cancels the handler on disconnect, which hides this path.
+    """
+    handled = asyncio.Event()
+
+    @web.middleware
+    async def mark_handled(
+        request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
+    ) -> web.StreamResponse:
+        try:
+            return await handler(request)
+        finally:
+            handled.set()
+
+    app = build_mcp_app(AiohttpMCP(), path=PATH)
+    app.middlewares.append(mark_handled)
+    with patch("aiohttp_mcp.streamable_http.sse_response", partial(sse_response, ping_interval=PING_INTERVAL)):
+        async with run_on_default_runner(app, PATH) as url, ClientSession() as session:
+            before = asyncio.all_tasks()
+            response = await session.post(url, json=listen(1, {}), headers=rpc_headers(MODERN))
+            await next_event(response)
+            async with asyncio.timeout(5.0):
+                assert await response.content.readline() == b": ping\r\n"
+                assert await response.content.readline() == b"\r\n"
+                assert await response.content.readline() == b": ping\r\n"
+            assert not handled.is_set()
+
+            response.close()
+            async with asyncio.timeout(5.0):
+                await handled.wait()
+            assert await no_task_left(before)
+
+
+def app_builder_app(mcp: AiohttpMCP) -> web.Application:
+    return AppBuilder(mcp=mcp, path=PATH).build()
+
+
+def subapp_app(mcp: AiohttpMCP) -> web.Application:
+    app = web.Application()
+    setup_mcp_subapp(app, mcp, prefix=PATH)
+    return app
+
+
+@pytest.mark.parametrize(
+    "make_app",
+    [app_builder_app, lambda mcp: build_mcp_app(mcp, path=PATH), subapp_app],
+    ids=["AppBuilder", "build_mcp_app", "setup_mcp_subapp"],
+)
+@pytest.mark.parametrize("request_id", [7, "sub-1"])
+async def test_shutdown_ends_the_subscription_with_its_completion_result(
+    make_app: Callable[[AiohttpMCP], web.Application], request_id: int | str
+) -> None:
+    """Subscriptions, Graceful Closure: when the server ends a subscription on its own initiative (for example,
+    during shutdown), it SHOULD respond to the subscriptions/listen request with a completion result before
+    closing the stream; the result carries the subscription ID in _meta.
+
+    Shutdown does not wait for aiohttp's shutdown timeout, which would cancel the handler instead.
+    """
+    runner = web.AppRunner(make_app(AiohttpMCP()), shutdown_timeout=10.0)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    host, port = runner.addresses[0][:2]
+    async with ClientSession() as session:
+        response = await session.post(
+            f"http://{host}:{port}{PATH}", json=listen(request_id, {}), headers=rpc_headers(MODERN)
+        )
+        await next_event(response)
+
+        async with asyncio.timeout(5.0):
+            cleanup = asyncio.create_task(runner.cleanup())
+            completion = await next_event(response)
+            rest = await response.content.read()
+            await cleanup
+
+    assert completion == {
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "result": {
+            "_meta": {
+                SUBSCRIPTION_ID_META_KEY: request_id,
+                SERVER_INFO_META_KEY: {"name": "aiohttp-mcp", "version": "1.0.0"},
+            },
+            "resultType": "complete",
+        },
+    }
+    assert rest == b""
+
+
+@pytest.mark.parametrize("json_response", [False, True])
+@pytest.mark.parametrize("notifications", [None, [], "all", True], ids=["missing", "list", "string", "bool"])
+async def test_listen_without_a_notifications_object_gets_invalid_params(notifications: Any, json_response: bool) -> None:
+    """The spec names no error for a request without a filter; -32602 is this project's choice (#181)."""
+    app = build_mcp_app(AiohttpMCP(), path=PATH, json_response=json_response)
+    async with TestClient(TestServer(app)) as http:
+        response = await http.post(PATH, json=listen(3, notifications), headers=rpc_headers(MODERN))
+        body = await response.json()
+
+    assert (response.status, body["id"], body["error"]["code"]) == (HTTPStatus.OK, 3, INVALID_PARAMS)
+
+
+@pytest.mark.parametrize("protocol_version", ["2025-11-25", "2025-06-18", "2025-03-26"])
+async def test_listen_is_unknown_at_legacy_versions(protocol_version: str) -> None:
+    app = build_mcp_app(AiohttpMCP(), path=PATH, json_response=True)
+    async with TestClient(TestServer(app)) as http:
+        response = await http.post(PATH, json=listen(3, {}, protocol_version), headers=rpc_headers(protocol_version))
+        body = await response.json()
+
+    assert body == {"jsonrpc": "2.0", "id": 3, "error": {"code": METHOD_NOT_FOUND, "message": ANY}}
+
+
+@pytest.mark.parametrize("error", [ConnectionResetError, TimeoutError])
+async def test_subscription_ends_when_the_acknowledgement_cannot_be_sent(error: type[Exception]) -> None:
+    """A client gone before the acknowledgement (ConnectionResetError), or stalled past aiohttp-sse's send timeout
+    (TimeoutError), ends the subscription at once: the handler returns and nothing raises."""
+
+    async def fail(self: EventSourceResponse, *args: Any, **kwargs: Any) -> None:
+        raise error
+
+    app = build_mcp_app(AiohttpMCP(), path=PATH)
+    with patch.object(EventSourceResponse, "send", fail):
+        async with TestClient(TestServer(app)) as http:
+            response = await http.post(PATH, json=listen(1, {}), headers=rpc_headers(MODERN))
+            async with asyncio.timeout(5.0):
+                body = await response.read()
+
+    assert (response.status, body) == (HTTPStatus.OK, b"")
