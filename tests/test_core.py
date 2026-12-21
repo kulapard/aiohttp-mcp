@@ -337,3 +337,19 @@ async def test_server_info_carries_the_version(
 
     assert isinstance(response, JSONRPCResponse)
     assert server_info_of(response.result) == {"name": "versioned-server", "version": "2.3.4"}
+
+
+def test_version_is_keyword_only() -> None:
+    """A seventh positional argument, such as one written for an earlier release's signature, raises TypeError."""
+    with pytest.raises(TypeError):
+        AiohttpMCP("weather", None, False, True, True, True, "2.3.4")  # type: ignore[call-arg]
+
+
+async def test_six_positionals_and_version_keyword() -> None:
+    mcp = AiohttpMCP("weather", "Use the tools", False, True, True, True, version="2.3.4")
+
+    response = await mcp.server.handle_request(JSONRPCRequest(id=1, method="server/discover"), "2026-07-28")
+
+    assert isinstance(response, JSONRPCResponse)
+    assert response.result["_meta"][SERVER_INFO_META_KEY] == {"name": "weather", "version": "2.3.4"}
+    assert response.result["instructions"] == "Use the tools"

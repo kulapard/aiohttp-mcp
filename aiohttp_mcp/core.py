@@ -37,7 +37,10 @@ class AiohttpMCP:
         warn_on_duplicate_resources: bool = True,
         warn_on_duplicate_tools: bool = True,
         warn_on_duplicate_prompts: bool = True,
-        version: str = "1.0.0",  # last, so that positional calls written before it keep their meaning
+        *,
+        # keyword-only: a positional call written for an earlier release's signature raises TypeError instead of
+        # binding its seventh argument here (#177: old code fails loudly)
+        version: str = "1.0.0",
     ) -> None:
         self._registry = Registry(
             warn_on_duplicate_tools=warn_on_duplicate_tools,
