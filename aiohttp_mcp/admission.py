@@ -18,7 +18,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from .protocol.models import (
     CLIENT_CAPABILITIES_META_KEY,
-    DEFAULT_NEGOTIATED_VERSION,
+    DEFAULT_SERVED_VERSION,
     HEADER_MISMATCH,
     INVALID_PARAMS,
     INVALID_REQUEST,
@@ -249,7 +249,7 @@ def _served_version(request: web.Request, supported_versions: list[str], request
     2026-07-28, Streamable HTTP, Protocol Version Header: a server that supports clients
     earlier than 2025-06-18 "MAY treat a request that omits the header as protocol version 2025-03-26".
     """
-    values = request.headers.getall(MCP_PROTOCOL_VERSION_HEADER, [DEFAULT_NEGOTIATED_VERSION])
+    values = request.headers.getall(MCP_PROTOCOL_VERSION_HEADER, [DEFAULT_SERVED_VERSION])
     if len(values) > 1:
         # Admission would serve the first and a gateway may read the last: a 2026-07-28 request whose Mcp-Method and
         # Mcp-Name it trusts would then be served at a legacy version that does not check them

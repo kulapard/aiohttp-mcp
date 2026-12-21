@@ -11,10 +11,10 @@ from typing import TYPE_CHECKING, Any, cast
 from .context import Context, RequestContext, reset_current_context, set_current_context
 from .models import (
     CACHEABLE_METHODS,
-    HANDSHAKE_PROTOCOL_VERSIONS,
     INTERNAL_ERROR,
     INVALID_PARAMS,
     LATEST_PROTOCOL_VERSION,
+    LEGACY_PROTOCOL_VERSIONS,
     LOG_LEVEL_META_KEY,
     LOG_LEVELS,
     METHOD_NOT_FOUND,
@@ -213,7 +213,7 @@ class MCPServer:
         client_version = params.get("protocolVersion", LATEST_PROTOCOL_VERSION)
 
         # initialize agrees only on a legacy version: 2026-07-28 has no handshake
-        if client_version in HANDSHAKE_PROTOCOL_VERSIONS:
+        if client_version in LEGACY_PROTOCOL_VERSIONS:
             negotiated_version = client_version
         else:
             negotiated_version = LATEST_PROTOCOL_VERSION

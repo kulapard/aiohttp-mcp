@@ -23,10 +23,10 @@ from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 from aiohttp_mcp import AiohttpMCP, build_mcp_app
 from aiohttp_mcp.admission import Admitted, AdmittedBatch, Refused, admit
 from aiohttp_mcp.protocol.models import (
-    HANDSHAKE_PROTOCOL_VERSIONS,
     HEADER_MISMATCH,
     INVALID_PARAMS,
     INVALID_REQUEST,
+    LEGACY_PROTOCOL_VERSIONS,
     PARSE_ERROR,
     SUPPORTED_PROTOCOL_VERSIONS,
     UNSUPPORTED_PROTOCOL_VERSION,
@@ -272,7 +272,7 @@ class StartsWith:
             id="post-unsupported-version",
         ),
         pytest.param(
-            Case(headers=rpc_headers("2026-07-28"), body=TOOLS_LIST, supported_versions=HANDSHAKE_PROTOCOL_VERSIONS),
+            Case(headers=rpc_headers("2026-07-28"), body=TOOLS_LIST, supported_versions=LEGACY_PROTOCOL_VERSIONS),
             refused(
                 HTTPStatus.BAD_REQUEST,
                 UNSUPPORTED_PROTOCOL_VERSION,
