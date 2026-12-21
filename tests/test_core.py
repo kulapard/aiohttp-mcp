@@ -1,8 +1,12 @@
+from collections.abc import Callable
+from typing import Any
+
 import pytest
 from aiohttp import web
+from pydantic import ValidationError
 
 from aiohttp_mcp import AiohttpMCP, Annotations, Icon, Tool, ToolError
-from aiohttp_mcp.protocol.models import TextContent
+from aiohttp_mcp.protocol.models import SERVER_INFO_META_KEY, JSONRPCRequest, JSONRPCResponse, TextContent
 
 from .utils import register_mcp_resources
 
@@ -313,3 +317,49 @@ async def test_add_prompt_directly() -> None:
     content = result.messages[0].content
     assert isinstance(content, TextContent)
     assert content.text == "prompt-text"
+
+
+@pytest.mark.parametrize(
+    ("method", "served_version", "server_info_of"),
+    [
+        ("initialize", "2025-03-26", lambda result: result["serverInfo"]),
+        ("server/discover", "2026-07-28", lambda result: result["_meta"][SERVER_INFO_META_KEY]),
+        ("tools/list", "2026-07-28", lambda result: result["_meta"][SERVER_INFO_META_KEY]),
+    ],
+)
+async def test_server_info_carries_the_version(
+    method: str, served_version: str, server_info_of: Callable[[dict[str, Any]], Any]
+) -> None:
+    """The version given to AiohttpMCP reaches every serverInfo: initialize, server/discover and 2026-07-28 _meta."""
+    mcp = AiohttpMCP(name="versioned-server", version="2.3.4")
+    params = {"protocolVersion": served_version} if method == "initialize" else None
+
+    response = await mcp.server.handle_request(JSONRPCRequest(id=1, method=method, params=params), served_version)
+
+    assert isinstance(response, JSONRPCResponse)
+    assert server_info_of(response.result) == {"name": "versioned-server", "version": "2.3.4"}
+
+
+def test_version_is_keyword_only() -> None:
+    """A seventh positional argument, such as one written for an earlier release's signature, raises TypeError."""
+    args: tuple[Any, ...] = ("weather", None, False, True, True, True, "2.3.4")
+    with pytest.raises(TypeError, match="positional"):
+        AiohttpMCP(*args)
+
+
+def test_version_that_is_not_a_string_raises_at_construction() -> None:
+    """A version such as an unset environment variable fails when the server is built, not on each request."""
+    version: Any = None
+    with pytest.raises(ValidationError, match="version"):
+        AiohttpMCP(version=version)
+
+
+async def test_six_positionals_and_version_keyword() -> None:
+    mcp = AiohttpMCP("weather", "Use the tools", False, True, True, True, version="2.3.4")
+    assert (mcp.server.name, mcp.server.version) == ("weather", "2.3.4")
+
+    response = await mcp.server.handle_request(JSONRPCRequest(id=1, method="server/discover"), "2026-07-28")
+
+    assert isinstance(response, JSONRPCResponse)
+    assert response.result["_meta"][SERVER_INFO_META_KEY] == {"name": "weather", "version": "2.3.4"}
+    assert response.result["instructions"] == "Use the tools"

@@ -37,6 +37,11 @@ class AiohttpMCP:
         warn_on_duplicate_resources: bool = True,
         warn_on_duplicate_tools: bool = True,
         warn_on_duplicate_prompts: bool = True,
+        *,
+        # The server's own version for serverInfo, not a protocol version. Keyword-only: a positional call written for
+        # an earlier release's signature raises TypeError instead of binding its seventh argument here (#177: old code
+        # fails loudly)
+        version: str = "1.0.0",
     ) -> None:
         self._registry = Registry(
             warn_on_duplicate_tools=warn_on_duplicate_tools,
@@ -45,6 +50,7 @@ class AiohttpMCP:
         )
         self._server = MCPServer(
             name=name,
+            version=version,
             instructions=instructions,
             registry=self._registry,
         )

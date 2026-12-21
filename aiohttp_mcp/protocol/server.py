@@ -77,10 +77,18 @@ class MCPServer:
         instructions: str | None = None,
         registry: Registry | None = None,
     ) -> None:
-        self.name = name or "aiohttp-mcp"
-        self.version = version
+        # Built here, so that a version that is not a string raises when the server is built, not on every request
+        self._server_info = Implementation(name=name or "aiohttp-mcp", version=version)
         self.instructions = instructions
         self.registry = registry or Registry()
+
+    @property
+    def name(self) -> str:
+        return self._server_info.name
+
+    @property
+    def version(self) -> str:
+        return self._server_info.version
 
     @property
     def supported_versions(self) -> list[str]:
@@ -183,7 +191,7 @@ class MCPServer:
 
     def _server_info_dict(self, version: str) -> dict[str, Any]:
         """Server identity, serialized for the given protocol version."""
-        return dump_for_version(Implementation(name=self.name, version=self.version), version)
+        return dump_for_version(self._server_info, version)
 
     def _with_modern_fields(self, result: dict[str, Any], method: str, version: str) -> dict[str, Any]:
         """Add the fields a 2026-07-28 result carries.
@@ -228,21 +236,16 @@ class MCPServer:
             tools=ToolsCapability(),
         )
 
-        server_info = Implementation(
-            name=self.name,
-            version=self.version,
-        )
-
         result = InitializeResult(
             protocolVersion=negotiated_version,
             capabilities=capabilities,
-            serverInfo=server_info,
+            serverInfo=self._server_info,
             instructions=self.instructions,
         )
 
         # Serialize with version-aware field handling
         result_dict = result.model_dump(by_alias=True, exclude_none=True)
-        result_dict["serverInfo"] = dump_for_version(server_info, negotiated_version)
+        result_dict["serverInfo"] = self._server_info_dict(negotiated_version)
 
         return result_dict, negotiated_version
 
