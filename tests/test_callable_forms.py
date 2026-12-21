@@ -8,11 +8,12 @@ through ``MCPServer`` at a legacy and at the modern version.
 
 import asyncio
 import functools
+import inspect
 import re
 import sys
 import textwrap
 import types
-from collections.abc import Callable, Iterable
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Generator, Iterable, Iterator
 from typing import Any
 
 import pytest
@@ -638,3 +639,124 @@ async def test_partial_as_call_follows_python(version: str) -> None:
 
     expected = ({}, "instance!") if sys.version_info >= (3, 14) else ({"x": {"title": "X"}}, "a!")
     assert (listed["tools"][0]["inputSchema"]["properties"], result["content"][0]["text"]) == expected
+
+
+def lookup(user_id: str, db: str) -> str:
+    return f"{user_id}@{db}"
+
+
+@functools.wraps(lookup)
+def injects_db(**kwargs: Any) -> str:
+    return lookup(db="DB", **kwargs)
+
+
+@functools.wraps(lookup)
+def injects_db_with_signature(**kwargs: Any) -> str:
+    return lookup(db="DB", **kwargs)
+
+
+# The recipe for a wrapper that injects an argument: its own signature, without what it injects
+injects_db_with_signature.__signature__ = inspect.signature(lookup).replace(  # type: ignore[attr-defined]
+    parameters=[inspect.signature(lookup).parameters["user_id"]]
+)
+
+
+def context_in_uri(ctx: Context) -> str:
+    return "a!"
+
+
+# More resources whose function and URI do not match, each named by the URI check
+MISMATCHED_RESOURCE_URIS: dict[str, tuple[Callable[..., Any], str, str]] = {
+    "functools.wraps wrapper that injects an argument": (
+        injects_db,
+        "r://{user_id}",
+        "parameter db is not in its URI",
+    ),
+    "template URI repeating a parameter": (needs_x, "dup://{x}/{x}", "names URI parameter x more than once"),
+    "template URI naming the context parameter": (
+        context_in_uri,
+        "r://{ctx}",
+        "URI parameter ctx is the injected Context parameter",
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("fn", "uri", "reason"), MISMATCHED_RESOURCE_URIS.values(), ids=MISMATCHED_RESOURCE_URIS.keys()
+)
+async def test_resource_uri_check_names_the_mismatch(fn: Callable[..., Any], uri: str, reason: str) -> None:
+    registry = Registry()
+    with pytest.raises(InvalidSignature, match="^" + re.escape(f"Resource {uri!r} {reason}")):
+        registry.register_resource(fn, uri=uri)
+    assert await registry.list_resource_templates() == []
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+async def test_wrapper_with_its_own_signature_as_resource(version: str) -> None:
+    """A wrapper that injects an argument sets ``__signature__`` to what it takes, and reads."""
+    registry = Registry()
+    registry.register_resource(injects_db_with_signature, uri="r://{user_id}", name="r")
+    server = MCPServer(registry=registry)
+
+    result = await _handle(server, "resources/read", {"uri": "r://u1"}, version)
+
+    assert [c["text"] for c in result["contents"]] == ["u1@DB"]
+
+
+def iterable_generator(x: int) -> Iterable[int]:
+    yield from range(x + 1)
+
+
+def generator_generator(x: int) -> Generator[int, None, None]:
+    yield from range(x + 1)
+
+
+def iterator_generator(x: int) -> Iterator[int]:
+    yield from range(x + 1)
+
+
+async def async_iterator_generator(x: int) -> AsyncIterator[int]:
+    for i in range(x + 1):
+        yield i
+
+
+async def async_iterable_generator(x: int) -> AsyncIterable[int]:
+    for i in range(x + 1):
+        yield i
+
+
+async def async_generator_generator(x: int) -> AsyncGenerator[int, None]:
+    for i in range(x + 1):
+        yield i
+
+
+GENERATOR_ANNOTATIONS: dict[str, tuple[Callable[..., Any], bool]] = {
+    "-> Iterable[int]": (iterable_generator, True),
+    "-> Generator[int, None, None]": (generator_generator, True),
+    "-> Iterator[int]": (iterator_generator, False),
+    "-> AsyncIterator[int]": (async_iterator_generator, False),
+    "-> AsyncIterable[int]": (async_iterable_generator, False),
+    "-> AsyncGenerator[int, None]": (async_generator_generator, False),
+}
+
+
+@pytest.mark.parametrize(("fn", "has_schema"), GENERATOR_ANNOTATIONS.values(), ids=GENERATOR_ANNOTATIONS.keys())
+async def test_generator_annotation_decides_output_schema(fn: Callable[..., Any], has_schema: bool) -> None:
+    """At 2026-07-28 a generator annotated ``Iterable[T]`` or ``Generator[T, ...]`` gets an output schema.
+
+    Other iterator annotations get none, and the items go out as one content block each.
+    """
+    registry = Registry()
+    registry.register_tool(fn, name="t")
+    server = MCPServer(registry=registry)
+
+    listed = await _handle(server, "tools/list", {}, "2026-07-28")
+    result = await _handle(server, "tools/call", {"name": "t", "arguments": {"x": 1}}, "2026-07-28")
+
+    if has_schema:
+        assert listed["tools"][0]["outputSchema"] == {"type": "array", "items": {"type": "integer"}}
+        assert (result["content"], result["structuredContent"]) == ([{"type": "text", "text": "[0,1]"}], [0, 1])
+    else:
+        assert "outputSchema" not in listed["tools"][0]
+        assert "structuredContent" not in result
+        assert result["content"] == [{"type": "text", "text": "0"}, {"type": "text", "text": "1"}]

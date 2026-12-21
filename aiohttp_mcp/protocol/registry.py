@@ -526,21 +526,24 @@ def _check_callable(fn: Callable[..., Any], label: str, *, variadic: bool) -> No
 
 
 def _check_uri_parameters(fn: Callable[..., Any], label: str, uri_params: list[str], context_kwarg: str | None) -> None:
-    """Raise ``InvalidSignature`` for a resource whose URI and function do not match, which fails every read.
+    """Raise ``InvalidSignature`` for a resource whose URI and function signature do not match.
 
-    Each parameter without a default must be in the URI, and each URI parameter must be a parameter of the
-    function, unless it takes ``**kwargs`` (#226).
+    The URI names each parameter once, and not the injected ``Context`` parameter, whose value would replace the
+    URI's. Each parameter without a default must be in the URI, and each URI parameter must be a parameter of the
+    function, unless it takes ``**kwargs``. The parameters are those of ``inspect.signature``, which a
+    ``functools.wraps`` wrapper takes from the function it wraps unless it sets ``__signature__`` (#226).
     """
+    if repeated := next((p for i, p in enumerate(uri_params) if p in uri_params[:i]), None):
+        raise InvalidSignature(f"{label} names URI parameter {repeated} more than once")
+    if context_kwarg in uri_params:
+        raise InvalidSignature(f"{label} URI parameter {context_kwarg} is the injected Context parameter")
     parameters = inspect.signature(fn).parameters.values()
     named = {p.name for p in parameters if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)} - {context_kwarg}
-    for parameter in parameters:
-        if parameter.name in named and parameter.default is parameter.empty and parameter.name not in uri_params:
-            raise InvalidSignature(f"{label} parameter {parameter.name} is not in its URI")
-    if any(p.kind is p.VAR_KEYWORD for p in parameters):
-        return
-    for uri_param in uri_params:
-        if uri_param not in named:
-            raise InvalidSignature(f"{label} URI parameter {uri_param} is not a parameter of its function")
+    if missing := [p.name for p in parameters if p.name in named and p.default is p.empty and p.name not in uri_params]:
+        raise InvalidSignature(f"{label} parameter {missing[0]} is not in its URI")
+    takes_any = any(p.kind is p.VAR_KEYWORD for p in parameters)
+    if extra := [p for p in uri_params if p not in named and not takes_any]:
+        raise InvalidSignature(f"{label} URI parameter {extra[0]} is not a parameter of its function")
 
 
 def _unpassable(parameter: inspect.Parameter, *, variadic: bool) -> str | None:
