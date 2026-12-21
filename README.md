@@ -421,6 +421,14 @@ uv sync --all-extras
 uv run pytest
 ```
 
+### Checking the CRAP Score
+
+```bash
+make crap
+```
+
+Runs the tests, then fails if a function of `aiohttp_mcp/` has a CRAP score of 20 or more: complexity² · (1 − coverage)³ + complexity, per function. CI runs the same check on every supported Python version.
+
 ## Requirements
 
 - Python 3.11 or higher

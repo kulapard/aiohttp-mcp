@@ -1,0 +1,107 @@
+"""Check the CRAP score of every function in ``aiohttp_mcp/`` (issue #219).
+
+CRAP = complexity² · (1 - coverage)³ + complexity, per function. The complexity is the one ruff's ``C901`` caps
+(mccabe), and the coverage is ``summary.percent_covered`` of coverage.py's JSON report (lines and branches
+together, as ``branch = true``). Each function of the report is matched with its complexity on its file and the
+line of its ``def``.
+
+Usage: ``uv run scripts/crap.py coverage.json``; ``make crap-check`` writes the report from ``.coverage`` and runs it.
+"""
+
+import json
+import re
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+# Every function must score below this. #220 lowers it to 8.
+CEILING = 20.0
+
+ROOT = Path(__file__).resolve().parent.parent
+PACKAGE = "aiohttp_mcp"
+# Every function gets a C901 message with its complexity at a cap of 0, and --ignore-noqa keeps a `# noqa: C901`,
+# which lifts the lint cap, from hiding a function here
+RUFF = [
+    *["uv", "run", "ruff", "check", PACKAGE, "--select", "C901", "--config", "lint.mccabe.max-complexity = 0"],
+    *["--ignore-noqa", "--output-format", "json", "--exit-zero"],
+]
+_COMPLEXITY = re.compile(r"is too complex \((\d+) > 0\)$")
+
+
+@dataclass(frozen=True)
+class Score:
+    path: str
+    line: int
+    name: str
+    complexity: int
+    coverage: float  # 0 to 1
+
+    @property
+    def crap(self) -> float:
+        return self.complexity**2 * (1 - self.coverage) ** 3 + self.complexity
+
+    def __str__(self) -> str:
+        return (
+            f"{self.path}:{self.line} {self.name}: complexity {self.complexity}, "
+            f"coverage {self.coverage:.1%}, CRAP {self.crap:.1f}"
+        )
+
+
+def complexities(diagnostics: list[dict[str, Any]], root: Path) -> dict[tuple[str, int], int]:
+    """The complexity of each function in ruff's JSON output, by its file (relative to ``root``) and ``def`` line."""
+    found: dict[tuple[str, int], int] = {}
+    for diagnostic in diagnostics:
+        match = _COMPLEXITY.search(diagnostic["message"])
+        if diagnostic["code"] != "C901" or match is None:
+            raise SystemExit(f"Not a C901 complexity from ruff: {diagnostic['code']} {diagnostic['message']!r}")
+        path = Path(diagnostic["filename"]).resolve().relative_to(root).as_posix()
+        found[path, diagnostic["location"]["row"]] = int(match[1])
+    return found
+
+
+def scores(report: dict[str, Any], complexity: dict[tuple[str, int], int]) -> list[Score]:
+    """A score for each function of a coverage.py JSON report, highest first."""
+    found: list[Score] = []
+    unmatched: list[str] = []
+    for path, file in report["files"].items():
+        for name, function in file["functions"].items():
+            if not name:  # the code outside any function
+                continue
+            if "start_line" not in function:
+                raise SystemExit("The coverage report has no start_line: it needs coverage.py 7.13.1 or later")
+            line = function["start_line"]
+            if (path, line) not in complexity:
+                unmatched.append(f"{path}:{line} {name}")
+                continue
+            coverage = function["summary"]["percent_covered"] / 100
+            found.append(Score(path, line, name, complexity[path, line], coverage))
+    if unmatched:
+        raise SystemExit("No complexity from ruff for:\n" + "\n".join(f"  {u}" for u in unmatched))
+    return sorted(found, key=lambda score: score.crap, reverse=True)
+
+
+def verdict(found: list[Score], ceiling: float) -> tuple[bool, str]:
+    """Whether every score is below ``ceiling``, and what to print."""
+    if not found:
+        return False, "No functions in the coverage report"
+    over = [score for score in found if score.crap >= ceiling]
+    if over:
+        lines = "\n".join(f"  {score}" for score in over)
+        return False, f"CRAP score of {ceiling:g} or more, the ceiling:\n{lines}"
+    return True, f"Highest CRAP score {found[0].crap:.1f} ({found[0]}), below the ceiling {ceiling:g}"
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 1:
+        raise SystemExit("Usage: uv run scripts/crap.py coverage.json")
+    report = json.loads(Path(argv[0]).read_text())
+    ruff = subprocess.run(RUFF, cwd=ROOT, check=True, stdout=subprocess.PIPE, text=True)
+    passed, message = verdict(scores(report, complexities(json.loads(ruff.stdout), ROOT)), CEILING)
+    (sys.stdout if passed else sys.stderr).write(message + "\n")
+    return 0 if passed else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
