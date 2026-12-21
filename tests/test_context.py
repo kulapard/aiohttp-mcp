@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import types
 from unittest.mock import AsyncMock
 
 import pytest
@@ -188,3 +189,22 @@ def test_find_context_kwarg_builtin_no_signature() -> None:
     """Built-in functions that can't have their signature inspected return None."""
     result = find_context_kwarg(len)
     assert result is None
+
+
+def test_find_context_kwarg_signature_not_inspectable() -> None:
+    """A callable whose signature cannot be read takes no Context."""
+
+    class Unreadable:
+        __signature__ = 0
+
+        def __call__(self, ctx: Context) -> None: ...
+
+    assert find_context_kwarg(Unreadable()) is None
+
+
+def test_find_context_kwarg_generic_alias_of_context() -> None:
+    def fn(x: int, ctx: Context) -> None: ...
+
+    fn.__annotations__["ctx"] = types.GenericAlias(Context, (int,))
+
+    assert find_context_kwarg(fn) == "ctx"
