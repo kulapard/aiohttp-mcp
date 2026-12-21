@@ -98,38 +98,43 @@ class SubscriptionStreams:
     """
 
     def __init__(self) -> None:
-        # A stream leaves the set when its subscription ends; one ``end_all`` took out was ended by the server
-        self._open: set[EventSourceResponse] = set()
+        # Each open stream, with the applications its request was routed through (``request.match_info.apps``):
+        # a stream leaves when its subscription ends, and one ``end`` took out was ended by the server
+        self._open: dict[EventSourceResponse, tuple[web.Application, ...]] = {}
 
     async def serve(self, request: web.Request, subscription: Subscription) -> web.StreamResponse:
         """Open the subscription's SSE stream, send its acknowledgement, and keep the stream open until it ends.
 
         The client ends the subscription by closing the stream (Subscriptions, Cancellation): aiohttp-sse's pings,
         which keep the connection alive meanwhile, find that out at the next ping, and nothing more is sent. The
-        server ends it with ``end_all``, and the stream then gets the completion result.
+        server ends it with ``end``, and the stream then gets the completion result.
         """
         async with sse_response(request, headers=SSE_HEADERS, allow_all_methods=True) as sse:
-            self._open.add(sse)
+            self._open[sse] = tuple(request.match_info.apps)
             try:
                 if await _send(sse, subscription.acknowledgement):
                     await sse.wait()
             finally:
                 ended_by_server = sse not in self._open
-                self._open.discard(sse)
+                self._open.pop(sse, None)
             if ended_by_server:
                 await _send(sse, subscription.completion)
         return sse
 
-    def end_all(self) -> None:
-        """End every open subscription: each stream sends its completion result and closes.
+    def end(self, app: web.Application) -> None:
+        """End every open subscription routed through ``app``: each stream sends its completion result and closes.
+
+        Only ``app``'s: another application built from the same ``AppBuilder`` keeps its subscriptions.
 
         Subscriptions, Graceful Closure: "When the server ends a subscription on its own initiative (for example,
         during shutdown), it **SHOULD** respond to the original ``subscriptions/listen`` request with a completion
         result before closing the stream."
         """
-        while self._open:
-            # Stopping its pings ends the stream's wait
-            self._open.pop().stop_streaming()
+        for sse, apps in list(self._open.items()):
+            if app in apps:
+                # Stopping its pings ends the stream's wait
+                del self._open[sse]
+                sse.stop_streaming()
 
 
 async def _send(sse: EventSourceResponse, message: JSONRPCNotification | JSONRPCResponse) -> bool:

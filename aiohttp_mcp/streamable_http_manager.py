@@ -30,8 +30,8 @@ class StreamableHTTPSessionManager:
         self._subscriptions = SubscriptionStreams()
 
     async def end_subscriptions(self, app: web.Application) -> None:
-        """An ``on_shutdown`` signal handler: end every open subscription with its completion result."""
-        self._subscriptions.end_all()
+        """An ``on_shutdown`` signal handler: end the open subscriptions of ``app`` with their completion results."""
+        self._subscriptions.end(app)
 
     async def handle_request(self, request: web.Request) -> web.StreamResponse:
         if request.method != "POST":
