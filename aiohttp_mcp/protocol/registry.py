@@ -514,7 +514,7 @@ class Registry:
 
 
 def _check_callable(signature: inspect.Signature, label: str, *, variadic: bool) -> None:
-    """Raise ``InvalidSignature`` for a callable, of ``signature``, that would register and then fail or answer wrongly.
+    """Raise ``InvalidSignature`` for a callable with ``signature`` that would register and then fail or answer wrongly.
 
     A positional-only parameter has a name the call cannot take: a tool's input schema or a resource template's
     URI names it, and a call that sets it fails. Unless ``variadic``, as for a tool, whose input schema cannot
