@@ -233,7 +233,11 @@ INITIALIZE_PARAMS = {"protocolVersion": "2025-11-25", "capabilities": {}, "clien
 async def test_mcp_session_id_is_ignored_and_never_sent(
     json_response: bool, protocol_version: str | None, method: str, params: dict[str, Any]
 ) -> None:
-    """A request with a session ID from an earlier server is served as any other, and no response mints one."""
+    """A request with a session ID from an earlier server is served as any other, and no response mints one.
+
+    2026-07-28, Streamable HTTP, Earlier Streamable HTTP Revisions: "An `Mcp-Session-Id` header on a request:
+    ignore it, and do not mint or echo session IDs."
+    """
     app = build_mcp_app(AiohttpMCP(), path=TEST_PATH, json_response=json_response)
     async with TestClient(TestServer(app)) as http:
         response = await http.post(
