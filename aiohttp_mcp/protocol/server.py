@@ -14,6 +14,8 @@ from .models import (
     INTERNAL_ERROR,
     INVALID_PARAMS,
     LATEST_PROTOCOL_VERSION,
+    LOG_LEVEL_META_KEY,
+    LOG_LEVELS,
     METHOD_NOT_FOUND,
     SERVER_INFO_META_KEY,
     SUPPORTED_PROTOCOL_VERSIONS,
@@ -26,6 +28,7 @@ from .models import (
     JSONRPCNotification,
     JSONRPCRequest,
     JSONRPCResponse,
+    LoggingLevel,
     PromptsCapability,
     ResourcesCapability,
     ServerCapabilities,
@@ -105,6 +108,7 @@ class MCPServer:
                     request=http_request,
                     protocol_version=served_version,
                     progress_token=_progress_token(params),
+                    log_level=_log_level(params, served_version),
                 ),
                 send_notification=_send_notification,
                 read_resource=self.registry.read_resource,
@@ -320,3 +324,17 @@ def _progress_token(params: dict[str, Any]) -> str | int | None:
         case {"_meta": {"progressToken": str() | int() as token}} if not isinstance(token, bool):
             return token
     return None
+
+
+def _log_level(params: dict[str, Any], version: str) -> LoggingLevel | None:
+    """The least severe level of the log messages the request gets, or None if it gets none.
+
+    At 2026-07-28 that is the level in ``params._meta``, absent when the request asks for no log messages (admission
+    refuses an unknown one); legacy versions have no per-request level and send every message.
+    """
+    if not VERSION_RULES[version].request_log_level:
+        return "debug"
+    meta = params.get("_meta")
+    level = meta.get(LOG_LEVEL_META_KEY) if isinstance(meta, dict) else None
+    # Compared, not looked up: a level that is a list or an object is unhashable
+    return next((known for known in LOG_LEVELS if known == level), None)

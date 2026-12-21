@@ -20,6 +20,8 @@ from .protocol.models import (
     HEADER_MISMATCH,
     INVALID_PARAMS,
     INVALID_REQUEST,
+    LOG_LEVEL_META_KEY,
+    LOG_LEVELS,
     MCP_PROTOCOL_VERSION_HEADER,
     PARSE_ERROR,
     PROTOCOL_VERSION_META_KEY,
@@ -138,7 +140,7 @@ def _served_version(request: web.Request, supported_versions: list[str], request
 
 
 def _check_request_meta(request: web.Request, rpc_request: JSONRPCRequest, served_version: str) -> Refused | None:
-    """Check the params["_meta"] fields that every 2026-07-28 request must carry.
+    """Check the params["_meta"] fields that every 2026-07-28 request must carry, and its log level if it asks for one.
 
     A request is a 2026-07-28 one when it is served at a modern version or
     its params["_meta"] carries a protocol version.
@@ -166,6 +168,17 @@ def _check_request_meta(request: web.Request, rpc_request: JSONRPCRequest, serve
             HEADER_MISMATCH,
             request_id=rpc_request.id,
         )
+    # Logging, Error Handling: a level that is not a recognized log level "SHOULD" get -32602.
+    # Absent asks for no log messages; null is not a level
+    if VERSION_RULES[served_version].request_log_level and LOG_LEVEL_META_KEY in meta:
+        level = meta[LOG_LEVEL_META_KEY]
+        if not (isinstance(level, str) and level in LOG_LEVELS):
+            return _refused(
+                HTTPStatus.BAD_REQUEST,
+                f"Invalid params: params._meta {LOG_LEVEL_META_KEY} must be one of {', '.join(LOG_LEVELS)}",
+                INVALID_PARAMS,
+                request_id=rpc_request.id,
+            )
     return None
 
 

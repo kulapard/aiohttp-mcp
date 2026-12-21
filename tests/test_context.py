@@ -44,7 +44,7 @@ async def test_log_no_sender() -> None:
 
 async def test_log_with_logger_name() -> None:
     sender = AsyncMock()
-    ctx = Context(send_notification=sender)
+    ctx = Context(RequestContext(log_level="debug"), send_notification=sender)
     await ctx.log("info", "test message", logger_name="my.logger")
     sender.assert_called_once_with(
         "notifications/message",
@@ -54,12 +54,20 @@ async def test_log_with_logger_name() -> None:
 
 async def test_log_levels() -> None:
     sender = AsyncMock()
-    ctx = Context(send_notification=sender)
+    ctx = Context(RequestContext(log_level="debug"), send_notification=sender)
     await ctx.debug("d")
     await ctx.info("i")
     await ctx.warning("w")
     await ctx.error("e")
     assert sender.call_count == 4
+
+
+async def test_log_without_level_is_a_no_op() -> None:
+    """A request that asks for no log messages gets none."""
+    sender = AsyncMock()
+    ctx = Context(RequestContext(), send_notification=sender)
+    await ctx.error("e")
+    sender.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
