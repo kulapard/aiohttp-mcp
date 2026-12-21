@@ -107,6 +107,10 @@ select = [
 "examples/*.py" = ["T201"]  # Allow print statements in examples
 "tests/*.py" = ["C901"]  # Allow complex test fixtures
 
+[tool.ruff.lint.mccabe]
+# A function of complexity 8 or more scores a CRAP of 8 or more however well it is tested (scripts/crap.py, #220)
+max-complexity = 7
+
 [tool.ruff.format]
 docstring-code-format = true
 docstring-code-line-length = 60
@@ -116,6 +120,8 @@ addopts = """
     --cov=aiohttp_mcp
 """
 asyncio_mode = "auto"
+# tests/test_crap.py imports scripts/crap.py as crap
+pythonpath = ["scripts"]
 
 [tool.codespell]
 skip = '.git,*.pdf,*.svg,Makefile,.venv,_build'
