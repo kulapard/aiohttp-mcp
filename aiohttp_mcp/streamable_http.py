@@ -1,6 +1,7 @@
 """Streamable HTTP responses: one JSON-RPC response as JSON, or an SSE stream of a request's messages."""
 
 import asyncio
+import contextlib
 import logging
 from collections.abc import Awaitable, Callable
 from http import HTTPStatus
@@ -102,9 +103,9 @@ class _HeldResponse:
         self._opening: asyncio.Task[Any] | None = None
         self._timer: asyncio.TimerHandle | None = None
         # True once the stream's headers went out: it then has pings to stop, and the handler returns it
-        self._opened = False
+        self._streaming = False
         # False once the response is decided or the client is gone: nothing is sent after that
-        self._open = True
+        self._accepting = True
 
     def start_timer(self) -> None:
         """Open the stream if the request sends nothing within aiohttp-sse's ping interval from now."""
@@ -113,7 +114,7 @@ class _HeldResponse:
         self._timer = asyncio.get_running_loop().call_later(interval, self._open_stream)
 
     async def send(self, notification: JSONRPCNotification) -> None:
-        if self._open:
+        if self._accepting:
             await self._write(notification.model_dump_json(by_alias=True, exclude_none=True))
 
     async def finish(self, response: JSONRPCResponse | JSONRPCError, served_version: str) -> web.StreamResponse:
@@ -121,10 +122,10 @@ class _HeldResponse:
         if self._timer is not None:
             self._timer.cancel()
         # Closed before the write, so that nothing a still running task sends can follow the response
-        was_open, self._open = self._open, False
+        was_accepting, self._accepting = self._accepting, False
         if self._opening is None:
             return json_response(response, response_status(response, served_version))
-        if was_open:
+        if was_accepting:
             try:
                 data = response.model_dump_json(by_alias=True, exclude_none=True)
             except PydanticSerializationError as err:
@@ -133,7 +134,7 @@ class _HeldResponse:
                 error = ErrorData(code=INTERNAL_ERROR, message=f"Cannot serialize the response: {err}")
                 data = JSONRPCError(id=response.id, error=error).model_dump_json(by_alias=True, exclude_none=True)
             await self._write(data)
-        if not self._opened:
+        if not self._streaming:
             # The client left before the stream could open: aiohttp drops this response unsent
             return web.Response()
         return self._sse
@@ -145,7 +146,11 @@ class _HeldResponse:
         if self._opening is not None:
             # Wait for an opening still under way: only an opened stream has pings to stop
             await asyncio.wait({self._opening})
-        if self._opened:
+            # Retrieved here too: a failed opening that no write awaited would be logged as never retrieved.
+            # exception() raises CancelledError for a cancelled opening, which has nothing to retrieve
+            with contextlib.suppress(asyncio.CancelledError):
+                self._opening.exception()
+        if self._streaming:
             self._sse.stop_streaming()
             await self._sse.wait()
 
@@ -158,7 +163,7 @@ class _HeldResponse:
             # aiohttp-sse asserts a transport on Linux, where it sets TCP_USER_TIMEOUT: a gone client must not reach it
             raise ConnectionResetError("Client is gone")
         await self._sse.prepare(self._request)
-        self._opened = True
+        self._streaming = True
 
     async def _write(self, data: str) -> None:
         self._open_stream()
@@ -171,4 +176,4 @@ class _HeldResponse:
             # ConnectionResetError: the client closed the stream. TimeoutError: aiohttp-sse found the client
             # stalled past its send timeout and aborted the connection
             logger.debug("Client is gone: dropping the messages of this request from now on")
-            self._open = False
+            self._accepting = False

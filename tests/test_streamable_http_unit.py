@@ -11,6 +11,8 @@ Related test files:
 - test_mcp_client_interop.py: Official mcp SDK client against the server over HTTP
 """
 
+import asyncio
+import gc
 import json
 from http import HTTPStatus
 from typing import Any
@@ -18,6 +20,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from aiohttp import HttpVersion, web
+from aiohttp_sse import EventSourceResponse
 from multidict import CIMultiDict, CIMultiDictProxy
 
 from aiohttp_mcp import AiohttpMCP
@@ -29,7 +32,7 @@ from aiohttp_mcp.protocol.models import (
     JSONRPCError,
     JSONRPCResponse,
 )
-from aiohttp_mcp.streamable_http import response_status
+from aiohttp_mcp.streamable_http import respond, response_status
 from aiohttp_mcp.streamable_http_manager import StreamableHTTPSessionManager
 
 
@@ -112,3 +115,32 @@ def test_error_status(code: int, version: str, status: HTTPStatus) -> None:
 @pytest.mark.parametrize("version", ["2026-07-28", "2025-11-25"])
 def test_result_status(version: str) -> None:
     assert response_status(JSONRPCResponse(id=1, result={}), version) == HTTPStatus.OK
+
+
+async def test_failed_opening_of_a_cancelled_request_is_retrieved(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The timer opens the stream for a client that is gone, and aiohttp cancels the handler before the response:
+    the failed opening must not be reported as "Task exception was never retrieved"."""
+    loop = asyncio.get_running_loop()
+    loop_errors: list[str | None] = []
+    loop.set_exception_handler(lambda _, context: loop_errors.append(context.get("message")))
+    monkeypatch.setattr(EventSourceResponse, "DEFAULT_PING_INTERVAL", 0.01)
+    # The client is gone: aiohttp has dropped the request's transport
+    request = MagicMock(spec=web.Request, transport=None)
+
+    async def handle(send: Any, method_found: Any) -> JSONRPCResponse:
+        method_found()
+        await asyncio.sleep(0.05)
+        raise asyncio.CancelledError
+
+    cancelled = False
+    try:
+        try:
+            await respond(request, handle, "2025-11-25")
+        except asyncio.CancelledError:
+            # Not pytest.raises: its traceback would keep the task alive past the collection below
+            cancelled = True
+        gc.collect()
+    finally:
+        loop.set_exception_handler(None)
+
+    assert (cancelled, loop_errors) == (True, [])
