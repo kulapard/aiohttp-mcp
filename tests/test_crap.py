@@ -3,45 +3,30 @@
 Nothing here runs ruff, which ``test-floors`` does not install.
 """
 
-import importlib.util
-import sys
 from pathlib import Path
-from types import ModuleType
-from typing import Any
 
+import crap  # scripts/ is on the path: pythonpath in [tool.pytest.ini_options]
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def _load_script() -> ModuleType:
-    spec = importlib.util.spec_from_file_location("crap_script", ROOT / "scripts" / "crap.py")
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module  # dataclasses look up the module of the class
-    spec.loader.exec_module(module)
-    return module
-
-
-crap = _load_script()
-
-
-def diagnostic(path: str, row: int, complexity: int) -> dict[str, Any]:
-    """A C901 diagnostic as ``ruff check --output-format json`` writes it."""
+def diagnostic(path: str, row: int, complexity: int) -> crap.RuffDiagnostic:
+    """A C901 diagnostic as ``ruff check --output-format json`` writes it, with the keys the check reads."""
     return {
         "code": "C901",
         "filename": str(ROOT / path),
-        "location": {"row": row, "column": 5},
+        "location": {"row": row},
         "message": f"`f` is too complex ({complexity} > 0)",
     }
 
 
-def report(functions: dict[str, dict[str, Any]]) -> dict[str, Any]:
+def report(functions: dict[str, crap.CoverageFunction]) -> crap.CoverageReport:
     """A coverage.py JSON report with one file."""
     return {"meta": {"version": "7.18.0"}, "files": {"aiohttp_mcp/a.py": {"functions": functions}}}
 
 
-def function(start_line: int, percent_covered: float) -> dict[str, Any]:
+def function(start_line: int, percent_covered: float) -> crap.CoverageFunction:
     return {"start_line": start_line, "summary": {"percent_covered": percent_covered}}
 
 
@@ -52,7 +37,11 @@ def test_complexities_by_file_and_def_line() -> None:
 
 
 def test_complexities_refuse_another_diagnostic() -> None:
-    syntax_error = {**diagnostic("aiohttp_mcp/a.py", 3, 7), "code": None, "message": "SyntaxError: Expected ':'"}
+    syntax_error: crap.RuffDiagnostic = {
+        **diagnostic("aiohttp_mcp/a.py", 3, 7),
+        "code": None,
+        "message": "SyntaxError: Expected ':'",
+    }
 
     with pytest.raises(SystemExit, match="Not a C901 complexity from ruff: None"):
         crap.complexities([syntax_error], ROOT)
@@ -76,14 +65,14 @@ def test_scores_highest_first_without_module_level_code() -> None:
 
 @pytest.mark.parametrize("version", ["7.13.5", "7.17.2"])
 def test_scores_refuse_a_report_of_an_older_coverage(version: str) -> None:
-    old = {**report({"f": function(3, 100.0)}), "meta": {"version": version}}
+    old: crap.CoverageReport = {**report({"f": function(3, 100.0)}), "meta": {"version": version}}
 
     with pytest.raises(SystemExit, match=rf"coverage\.py {version} wrote the report; this check needs 7\.17\.3"):
         crap.scores(old, {("aiohttp_mcp/a.py", 3): 2})
 
 
 def test_scores_of_a_report_from_a_prerelease() -> None:
-    newer = {**report({"f": function(3, 100.0)}), "meta": {"version": "7.18.1a0"}}
+    newer: crap.CoverageReport = {**report({"f": function(3, 100.0)}), "meta": {"version": "7.18.1a0"}}
 
     assert [s.name for s in crap.scores(newer, {("aiohttp_mcp/a.py", 3): 2})] == ["f"]
 

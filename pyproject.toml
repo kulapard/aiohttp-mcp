@@ -120,6 +120,8 @@ addopts = """
     --cov=aiohttp_mcp
 """
 asyncio_mode = "auto"
+# tests/test_crap.py imports scripts/crap.py as crap
+pythonpath = ["scripts"]
 
 [tool.codespell]
 skip = '.git,*.pdf,*.svg,Makefile,.venv,_build'
