@@ -11,6 +11,7 @@ import pytest
 from pydantic import AnyUrl
 
 from aiohttp_mcp.protocol.models import (
+    LEGACY_PROTOCOL_VERSIONS,
     Annotations,
     Icon,
     Implementation,
@@ -482,15 +483,20 @@ class TestInitializeVersionNegotiation:
         _, version = server._handle_initialize({})
         assert version == "2025-11-25"
 
-    def test_capabilities_present(self) -> None:
+    @pytest.mark.parametrize("version", LEGACY_PROTOCOL_VERSIONS)
+    def test_capabilities_present(self, version: str) -> None:
         server = MCPServer(name="test")
-        result, _ = server._handle_initialize({"protocolVersion": "2025-03-26"})
+        result, _ = server._handle_initialize({"protocolVersion": version})
         assert result["capabilities"] == {
             # Logging, Capabilities: "Servers that emit log message notifications MUST declare the logging capability"
             "logging": {},
-            "tools": {"listChanged": True},
-            "resources": {"subscribe": False, "listChanged": True},
-            "prompts": {"listChanged": True},
+            # No listChanged or subscribe: the server sends no list_changed or resources/updated notification (#145).
+            # 2025-03-26 to 2025-11-25, Tools, Capabilities: "`listChanged` indicates whether the server will emit
+            # notifications when the list of available tools changes"; Resources, Capabilities: "Both `subscribe` and
+            # `listChanged` are optional—servers can support neither"
+            "tools": {},
+            "resources": {},
+            "prompts": {},
         }
 
     def test_instructions_included_when_set(self) -> None:
