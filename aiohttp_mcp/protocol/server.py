@@ -5,7 +5,7 @@ Replaces mcp.server.lowlevel.Server: handles one JSON-RPC request and returns it
 
 import logging
 from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from .context import Context, RequestContext, reset_current_context, set_current_context
 from .models import (
@@ -14,6 +14,8 @@ from .models import (
     INTERNAL_ERROR,
     INVALID_PARAMS,
     LATEST_PROTOCOL_VERSION,
+    LOG_LEVEL_META_KEY,
+    LOG_LEVELS,
     METHOD_NOT_FOUND,
     SERVER_INFO_META_KEY,
     SUPPORTED_PROTOCOL_VERSIONS,
@@ -26,6 +28,8 @@ from .models import (
     JSONRPCNotification,
     JSONRPCRequest,
     JSONRPCResponse,
+    LoggingCapability,
+    LoggingLevel,
     PromptsCapability,
     ResourcesCapability,
     ServerCapabilities,
@@ -92,6 +96,10 @@ class MCPServer:
                 result, _ = self._handle_initialize(params)
                 return JSONRPCResponse(id=request_id, result=result)
 
+            # 2026-07-28 removes logging/setLevel: a request asks for its own log level in _meta
+            if method == "logging/setLevel" and not VERSION_RULES[served_version].request_log_level:
+                return JSONRPCResponse(id=request_id, result=_set_level(params))
+
             if method == "ping":
                 return JSONRPCResponse(id=request_id, result=self._with_modern_fields({}, method, served_version))
 
@@ -109,6 +117,7 @@ class MCPServer:
                     request=http_request,
                     protocol_version=served_version,
                     progress_token=_progress_token(params),
+                    log_level=_log_level(params, served_version),
                 ),
                 send_notification=_send_notification,
                 read_resource=self.registry.read_resource,
@@ -169,6 +178,8 @@ class MCPServer:
             negotiated_version = LATEST_PROTOCOL_VERSION
 
         capabilities = ServerCapabilities(
+            # Logging, Capabilities: "Servers that emit log message notifications MUST declare the logging capability"
+            logging=LoggingCapability(),
             prompts=PromptsCapability(listChanged=True),
             resources=ResourcesCapability(subscribe=False, listChanged=True),
             tools=ToolsCapability(listChanged=True),
@@ -196,6 +207,7 @@ class MCPServer:
         """Handle a 2026-07-28 ``server/discover`` request."""
         # No listChanged/subscribe: 2026-07-28 delivers those notifications only via subscriptions/listen (#98)
         capabilities = ServerCapabilities(
+            logging=LoggingCapability(),
             prompts=PromptsCapability(),
             resources=ResourcesCapability(),
             tools=ToolsCapability(),
@@ -325,3 +337,30 @@ def _progress_token(params: dict[str, Any]) -> str | int | None:
         case {"_meta": {"progressToken": str() | int() as token}} if not isinstance(token, bool):
             return token
     return None
+
+
+def _log_level(params: dict[str, Any], version: str) -> LoggingLevel | None:
+    """The least severe level of the log messages the request gets, or None if it gets none.
+
+    At 2026-07-28 that is the level in ``params._meta``, absent when the request asks for no log messages (admission
+    refuses an unknown one); legacy versions have no per-request level and send every message.
+    """
+    if not VERSION_RULES[version].request_log_level:
+        return "debug"
+    meta = params.get("_meta")
+    return _known_level(meta.get(LOG_LEVEL_META_KEY) if isinstance(meta, dict) else None)
+
+
+def _set_level(params: dict[str, Any]) -> dict[str, Any]:
+    """Answer a legacy ``logging/setLevel``: an empty result for a log level, -32602 otherwise.
+
+    Without sessions no later request keeps the level: every legacy request gets every log message.
+    """
+    if _known_level(params.get("level")) is None:
+        raise _InvalidParamsError("Invalid params: unknown log level")
+    return {}
+
+
+def _known_level(value: Any) -> LoggingLevel | None:
+    """``value`` if it is a log level, else None."""
+    return cast(LoggingLevel, value) if value in LOG_LEVELS else None
