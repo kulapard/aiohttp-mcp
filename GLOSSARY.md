@@ -29,5 +29,5 @@ A `subscriptions/listen` request together with the stream of notifications the s
 _Avoid_: listen stream, GET stream
 
 **Admission**:
-The decision, made before the server handles a request, to serve it at its served version or to refuse it with an HTTP status and a JSON-RPC error.
+The decision, made before the server handles a request, to serve it at its served version or to refuse it with an HTTP status and a JSON-RPC error. The Origin check comes before it and is not part of it: a request whose `Origin` is not allowed gets 403 whatever its method, body or version.
 _Avoid_: validation

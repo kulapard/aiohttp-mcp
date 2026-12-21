@@ -35,6 +35,7 @@ Only 3 runtime dependencies: `aiohttp`, `aiohttp-sse` (>= 3.0), `pydantic`
   - `streams.py` — asyncio.Queue-based memory streams (replacing anyio)
   - `messages.py` — `SessionMessage` and `ServerMessageMetadata`, the messages passed between the transport and `MCPServer`
 - **Admission** (`aiohttp_mcp/admission.py`): `admit(request, supported_versions)` decides, before the server handles a POST and before any response starts, whether to serve it and at which served version (`Admitted`) or to refuse it with an HTTP status and a JSON-RPC error (`Refused`). It checks Accept, Content-Type, size, parse, request id (a message with an `id` that is not a string or integer: 400 with `-32600`, no id in the error), version and `params._meta`, in that order. Only a POST reaches it: `StreamableHTTPSessionManager` answers every other HTTP method with 405 and `Allow: POST`. Admission reads HTTP; nothing in `protocol/` does: `MCPServer` gets the served version in `ServerMessageMetadata.served_version`
+- **Origin check** (`aiohttp_mcp/origin.py`): `OriginCheck` decides from the `Origin` header whether a request passes, against `allowed_origins` of `build_mcp_app()`, `setup_mcp_subapp()` and `AppBuilder` (issue #184): `None` allows `http`/`https` on `localhost`, `127.0.0.1` and `[::1]`, any port; a list allows exactly its origins except `null`, or any with `"*"`; no `Origin` always passes, and more than one `Origin` header gets 403. `AppBuilder.streamable_http_handler` runs it first, before the 405 for other methods and before admission, and answers 403 with a JSON-RPC error without an id. It stays out of the transport classes
 - **StreamableHTTPServerTransport** (`aiohttp_mcp/streamable_http.py`): Serves one POST, answered as JSON or as an SSE stream that carries the request's notifications and then its response
 - **StreamableHTTPSessionManager** (`aiohttp_mcp/streamable_http_manager.py`): Serves each POST on a fresh transport and server task, and answers every other HTTP method with 405
 - **Discovery utilities** (`aiohttp_mcp/utils/discover.py`): Module discovery for finding decorated MCP functions
@@ -48,7 +49,7 @@ The library supports two main integration patterns:
 ### Transport
 
 The library uses **Streamable HTTP** transport (MCP spec 2025-11-25):
-- One POST endpoint; GET, DELETE and every other HTTP method get 405 with `Allow: POST`
+- One POST endpoint; GET, DELETE and every other HTTP method get 405 with `Allow: POST`, after the Origin check (403 for an origin not in `allowed_origins`)
 - SSE streaming of a request's notifications and response
 - JSON response mode for request-response patterns
 
