@@ -15,6 +15,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import sys
 from collections.abc import Awaitable, Callable
 from http import HTTPStatus
 from typing import Any
@@ -536,14 +537,33 @@ async def test_response_follows_a_notification_waiting_for_the_stream(
 
 
 @pytest.mark.parametrize("protocol_version", [None, "2026-07-28"])
-async def test_response_prepare_hook_that_logs_does_not_block_the_stream(protocol_version: str | None) -> None:
+@pytest.mark.parametrize("from_a_task", [False, True], ids=["awaited", "gathered"])
+@pytest.mark.parametrize(
+    "eager",
+    [
+        False,
+        pytest.param(
+            True,
+            marks=pytest.mark.skipif(sys.version_info < (3, 12), reason="asyncio.eager_task_factory is 3.12+"),
+        ),
+    ],
+    ids=["lazy", "eager"],
+)
+async def test_response_prepare_hook_that_logs_does_not_block_the_stream(
+    protocol_version: str | None, from_a_task: bool, eager: bool
+) -> None:
     """An ``on_response_prepare`` hook runs while the stream opens, in the request's context: a log message it
-    sends is dropped, since the stream it would go on is not open yet, instead of waiting for that stream."""
+    sends, itself or from a task it starts, is dropped, since the stream it would go on is not open yet, instead
+    of waiting for that stream. With an eager task factory the opening runs before the server holds its task."""
     hooked: list[str] = []
 
     async def log_on_prepare(request: web.Request, response: web.StreamResponse) -> None:
         if isinstance(response, EventSourceResponse):
-            await get_current_context().info("preparing")
+            ctx = get_current_context()
+            if from_a_task:
+                await asyncio.gather(ctx.info("preparing"))
+            else:
+                await ctx.info("preparing")
             hooked.append("preparing")
 
     params = rpc_params(protocol_version, {"name": "notifying", "arguments": {}})
@@ -552,9 +572,15 @@ async def test_response_prepare_hook_that_logs_does_not_block_the_stream(protoco
     call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
     app = build_mcp_app(build_notifying_mcp(), path=TEST_PATH)
     app.on_response_prepare.append(log_on_prepare)
-    async with TestClient(TestServer(app)) as http, asyncio.timeout(5.0):
-        response = await http.post(TEST_PATH, json=call, headers=rpc_headers(protocol_version, call))
-        messages = await response_messages(response)
+    loop = asyncio.get_running_loop()
+    if eager:
+        loop.set_task_factory(asyncio.eager_task_factory)  # type: ignore[attr-defined,unused-ignore]
+    try:
+        async with TestClient(TestServer(app)) as http, asyncio.timeout(2.0):
+            response = await http.post(TEST_PATH, json=call, headers=rpc_headers(protocol_version, call))
+            messages = await response_messages(response)
+    finally:
+        loop.set_task_factory(None)
 
     *notifications, result = messages
     assert (hooked, notifications, result["result"]["content"]) == (

@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import contextvars
 import logging
 from collections.abc import Awaitable, Callable
 from http import HTTPStatus
@@ -93,6 +94,10 @@ async def respond(request: web.Request, handle: RequestHandler, served_version: 
         await held.close()
 
 
+# The held response whose stream the current task is opening, if any
+_preparing: contextvars.ContextVar["_HeldResponse | None"] = contextvars.ContextVar("_preparing", default=None)
+
+
 class _HeldResponse:
     """The response to one request, held until the request produces its first message."""
 
@@ -119,9 +124,9 @@ class _HeldResponse:
         self._timer = asyncio.get_running_loop().call_later(interval, self._open_stream)
 
     async def send(self, notification: JSONRPCNotification) -> None:
-        # Sent while the stream opens, from a response-prepare hook, say: the stream it would go on is not open, and
-        # waiting for it would wait for itself
-        if not self._accepting or asyncio.current_task() is self._opening:
+        # Sent while the stream opens, from a response-prepare hook or a task it started, say: the stream it would go
+        # on is not open, and waiting for it would wait for itself
+        if not self._accepting or _preparing.get() is self:
             return
         data = notification.model_dump_json(by_alias=True, exclude_none=True)
         async with self._writing:
@@ -189,6 +194,9 @@ class _HeldResponse:
         if self._request.transport is None:
             # aiohttp-sse asserts a transport on Linux, where it sets TCP_USER_TIMEOUT: a gone client must not reach it
             raise ConnectionResetError("Client is gone")
+        # Marks the opening and the tasks it starts, which copy its context, even before it is self._opening, as
+        # under an eager task factory. Set in the opening's own context, which ends with it
+        _preparing.set(self)
         await self._sse.prepare(self._request)
         self._streaming = True
 
