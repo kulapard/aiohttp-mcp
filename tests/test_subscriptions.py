@@ -98,7 +98,8 @@ async def test_stream_stays_open_with_pings_until_the_client_closes_it() -> None
         finally:
             handled.set()
 
-    app = build_mcp_app(AiohttpMCP(), path=PATH)
+    builder = AppBuilder(mcp=AiohttpMCP(), path=PATH)
+    app = builder.build()
     app.middlewares.append(mark_handled)
     with patch("aiohttp_mcp.streamable_http.sse_response", partial(sse_response, ping_interval=PING_INTERVAL)):
         async with run_on_default_runner(app, PATH) as url, ClientSession() as session:
@@ -115,6 +116,112 @@ async def test_stream_stays_open_with_pings_until_the_client_closes_it() -> None
             async with asyncio.timeout(5.0):
                 await handled.wait()
             assert await no_task_left(before)
+            assert open_streams(builder) == 0
+
+
+def open_streams(builder: AppBuilder) -> int:
+    """How many subscription streams ``builder`` remembers: none once their subscriptions have ended (ADR 0003)."""
+    return len(builder._session_manager._subscriptions._open)
+
+
+async def start(app: web.Application, shutdown_timeout: float = 10.0) -> tuple[web.AppRunner, str]:
+    runner = web.AppRunner(app, shutdown_timeout=shutdown_timeout)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    host, port = runner.addresses[0][:2]
+    return runner, f"http://{host}:{port}{PATH}"
+
+
+def completion(request_id: int | str) -> dict[str, Any]:
+    return {
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "result": {
+            "_meta": {
+                SUBSCRIPTION_ID_META_KEY: request_id,
+                SERVER_INFO_META_KEY: {"name": "aiohttp-mcp", "version": "1.0.0"},
+            },
+            "resultType": "complete",
+        },
+    }
+
+
+async def test_shutdown_ends_every_subscription_and_leaves_no_task() -> None:
+    """Shutdown alone, with the server still listening, ends each subscription with its completion result, and
+    nothing of them stays: no task and no remembered stream (ADR 0003)."""
+    builder = AppBuilder(mcp=AiohttpMCP(), path=PATH)
+    runner, url = await start(builder.build())
+    try:
+        before = asyncio.all_tasks()
+        async with ClientSession() as session:
+            responses = [
+                await session.post(url, json=listen(request_id, {}), headers=rpc_headers(MODERN))
+                for request_id in range(3)
+            ]
+            for response in responses:
+                await next_event(response)
+            assert open_streams(builder) == 3
+
+            async with asyncio.timeout(5.0):
+                await runner.shutdown()
+                for request_id, response in enumerate(responses):
+                    assert await next_event(response) == completion(request_id)
+                    assert await response.content.read() == b""
+        # The client's keep-alive connections are closed now: their aiohttp handler tasks end with them
+        assert await no_task_left(before)
+        assert open_streams(builder) == 0
+    finally:
+        await runner.cleanup()
+
+
+async def test_shutting_down_one_app_leaves_the_subscriptions_of_another_open() -> None:
+    """Two applications built from one AppBuilder: each one's shutdown ends only its own subscriptions."""
+    builder = AppBuilder(mcp=AiohttpMCP(), path=PATH)
+    runner_a, url_a = await start(builder.build())
+    runner_b, url_b = await start(builder.build())
+    try:
+        async with ClientSession() as session:
+            on_a = await session.post(url_a, json=listen("a", {}), headers=rpc_headers(MODERN))
+            on_b = await session.post(url_b, json=listen("b", {}), headers=rpc_headers(MODERN))
+            await next_event(on_a)
+            await next_event(on_b)
+
+            async with asyncio.timeout(5.0):
+                await runner_a.cleanup()
+                assert await next_event(on_a) == completion("a")
+            assert open_streams(builder) == 1
+
+            async with asyncio.timeout(5.0):
+                await runner_b.cleanup()
+                assert await next_event(on_b) == completion("b")
+    finally:
+        await runner_a.cleanup()
+        await runner_b.cleanup()
+
+
+async def test_app_with_its_own_handler_ends_subscriptions_with_end_subscriptions() -> None:
+    """An application that routes to streamable_http_handler from its own handler, as in the authentication
+    pattern, adds AppBuilder.end_subscriptions to on_shutdown: its shutdown then ends each subscription with its
+    completion result instead of waiting for aiohttp's shutdown timeout."""
+    builder = AppBuilder(mcp=AiohttpMCP(), path=PATH)
+
+    async def authenticated_handler(request: web.Request) -> web.StreamResponse:
+        return await builder.streamable_http_handler(request)
+
+    app = web.Application()
+    app.router.add_route("*", PATH, authenticated_handler)
+    app.on_shutdown.append(builder.end_subscriptions)
+    runner, url = await start(app, shutdown_timeout=30.0)
+    try:
+        async with ClientSession() as session:
+            response = await session.post(url, json=listen(5, {}), headers=rpc_headers(MODERN))
+            await next_event(response)
+            async with asyncio.timeout(5.0):
+                await runner.cleanup()
+                assert await next_event(response) == completion(5)
+    finally:
+        await runner.cleanup()
 
 
 def app_builder_app(mcp: AiohttpMCP) -> web.Application:
