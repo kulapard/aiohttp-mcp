@@ -23,8 +23,8 @@ from pydantic import AnyUrl, BaseModel, TypeAdapter
 from .context import Context, find_context_kwarg, get_current_context
 from .func_metadata import FuncMetadata, func_metadata
 from .models import (
-    MODERN_PROTOCOL_VERSIONS,
     SUPPORTED_PROTOCOL_VERSIONS,
+    VERSION_RULES,
     Annotations,
     AudioContent,
     CallToolResult,
@@ -39,6 +39,7 @@ from .models import (
     Resource,
     ResourceLink,
     ResourceTemplate,
+    StructuredOutput,
     TextContent,
     TextResourceContents,
     Tool,
@@ -59,6 +60,22 @@ class ResourceNotFoundError(ValueError):
     def __init__(self, uri: str) -> None:
         super().__init__(f"Unknown resource: {uri}")
         self.uri = uri
+
+
+class PromptNotFoundError(ValueError):
+    """Raised when no registered prompt has the requested name."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(f"Unknown prompt: {name}")
+        self.name = name
+
+
+class PromptArgumentError(ValueError):
+    """Raised when the arguments do not match the prompt's parameters."""
+
+    def __init__(self, name: str, message: str) -> None:
+        super().__init__(message)
+        self.name = name
 
 
 # ---------------------------------------------------------------------------
@@ -107,6 +124,31 @@ class PromptDef:
     is_async: bool
     context_kwarg: str | None
     icons: list[Icon] | None = None
+
+    def parameters(self) -> list[inspect.Parameter]:
+        """The parameters a client passes by name: not positional-only ones, ``*args``, ``**kwargs`` or the context."""
+        return [
+            p
+            for p in inspect.signature(self.fn).parameters.values()
+            if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY) and p.name != self.context_kwarg
+        ]
+
+    def check_arguments(self, arguments: Mapping[str, Any]) -> None:
+        """Raise ``PromptArgumentError`` for a missing required argument, or an unknown one without ``**kwargs``."""
+        params = self.parameters()
+        missing = [p.name for p in params if p.default is p.empty and p.name not in arguments]
+        if missing:
+            raise PromptArgumentError(
+                self.name, f"Missing required argument for prompt '{self.name}': {', '.join(missing)}"
+            )
+        if any(p.kind is p.VAR_KEYWORD for p in inspect.signature(self.fn).parameters.values()):
+            return
+        known = {p.name for p in params}
+        unexpected = [key for key in arguments if key not in known]
+        if unexpected:
+            raise PromptArgumentError(
+                self.name, f"Unexpected argument for prompt '{self.name}': {', '.join(unexpected)}"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -248,8 +290,7 @@ class Registry:
         if td.structured_adapter is None or _output_schema_at(td, version) is None:
             return {"content": _build_content(td, result)}
 
-        # Legacy versions define structuredContent as a JSON object; 2026-07-28 allows any JSON value
-        object_only = version not in MODERN_PROTOCOL_VERSIONS
+        object_only = VERSION_RULES[version].structured_output is StructuredOutput.OBJECT
         structured = _build_structured_content(td.structured_adapter, result, object_only=object_only)
         text = _json_module.dumps(structured, ensure_ascii=False, separators=(",", ":"))
         return {"content": [TextContent(text=text)], "structuredContent": structured}
@@ -422,18 +463,7 @@ class Registry:
     async def list_prompts(self) -> list[Prompt]:
         prompts: list[Prompt] = []
         for pd in self._prompts.values():
-            # Extract arguments from function signature
-            sig = inspect.signature(pd.fn)
-            args: list[PromptArgument] = []
-            for param in sig.parameters.values():
-                if pd.context_kwarg and param.name == pd.context_kwarg:
-                    continue
-                args.append(
-                    PromptArgument(
-                        name=param.name,
-                        required=param.default is inspect.Parameter.empty,
-                    )
-                )
+            args = [PromptArgument(name=p.name, required=p.default is p.empty) for p in pd.parameters()]
 
             prompts.append(
                 Prompt(
@@ -449,9 +479,10 @@ class Registry:
     async def get_prompt(self, name: str, arguments: dict[str, Any] | None = None) -> GetPromptResult:
         pd = self._prompts.get(name)
         if pd is None:
-            raise ValueError(f"Unknown prompt: {name}")
+            raise PromptNotFoundError(name)
 
         kwargs = dict(arguments or {})
+        pd.check_arguments(kwargs)
         if pd.context_kwarg:
             try:
                 kwargs[pd.context_kwarg] = get_current_context()
@@ -562,9 +593,10 @@ def _output_schema_at(td: ToolDef, version: str | None) -> dict[str, Any] | None
     2025-03-26 has no ``outputSchema``. Legacy versions up to 2025-11-25 require ``type: "object"`` at the root,
     and clients reject the whole ``tools/list`` otherwise; 2026-07-28 allows any JSON Schema.
     """
-    if td.output_schema is None or version == "2025-03-26":
+    rule = VERSION_RULES[version].structured_output if version is not None else StructuredOutput.OBJECT
+    if td.output_schema is None or rule is StructuredOutput.NONE:
         return None
-    if version in MODERN_PROTOCOL_VERSIONS or td.output_schema.get("type") == "object":
+    if rule is StructuredOutput.ANY or td.output_schema.get("type") == "object":
         return td.output_schema
     return None
 

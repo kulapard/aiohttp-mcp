@@ -15,7 +15,7 @@ An MCP protocol version in which a client opens with the `initialize` handshake:
 _Avoid_: handshake-era version, 2025-xx
 
 **Served version**:
-The protocol version at which the server answers a request it has admitted: for `initialize`, the version it agrees on; in a legacy session, the version agreed at `initialize`; otherwise, the version the request names, or 2025-03-26 if it names none.
+The protocol version at which the server answers a request it has admitted: for `initialize`, the version it agrees on; otherwise, the version the request names, or 2025-03-26 if it names none.
 _Avoid_: negotiated version (only what `initialize` agrees on), request version
 
 **Supported versions**:
@@ -24,14 +24,14 @@ _Avoid_: accepted versions, advertised versions
 
 ### Serving
 
-**Stateless mode**:
-The application setting under which the server keeps no session between requests.
-_Avoid_: using "stateless" for how a single request is served
+**Endpoint**:
+The one HTTP path at which an application serves MCP, the specification's MCP endpoint, and `StreamableHTTPEndpoint`, which serves it: it answers POST, and every other HTTP method with 405.
+_Avoid_: session manager, handler (aiohttp's request handler)
 
-**Stateful mode**:
-The application setting under which the server keeps a session for each client.
-_Avoid_: session mode
+**Subscription**:
+A `subscriptions/listen` request together with the stream of notifications the server sends for it; it lasts until either side closes the stream.
+_Avoid_: listen stream, GET stream
 
 **Admission**:
-The decision, made before the server handles a request, to serve it at its served version or to refuse it with an HTTP status and a JSON-RPC error.
+The decision, made before the server handles a request, to serve it at its served version or to refuse it with an HTTP status and a JSON-RPC error. The Origin check comes before it and is not part of it: a request whose `Origin` is not allowed gets 403 whatever its method, body or version.
 _Avoid_: validation

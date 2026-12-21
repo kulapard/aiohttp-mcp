@@ -1,6 +1,5 @@
 """Progress notifications over HTTP follow the request's params._meta.progressToken (issue #125)."""
 
-import json
 from http import HTTPStatus
 from typing import Any
 
@@ -10,7 +9,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from aiohttp_mcp import AiohttpMCP, build_mcp_app, get_current_context
 
-from .utils import PATH, request_meta, rpc_headers
+from .utils import PATH, request_meta, response_messages, rpc_headers
 
 TOOL_RESULT = {"content": [{"type": "text", "text": "done"}], "isError": False}
 SERVER_INFO_META = {"io.modelcontextprotocol/serverInfo": {"name": "test-server", "version": "1.0.0"}}
@@ -33,13 +32,9 @@ async def call_work(meta: dict[str, Any] | None, protocol_version: str) -> tuple
     if meta is not None:
         params["_meta"] = meta
     async with TestClient(TestServer(build_app())) as http:
-        response = await http.post(
-            PATH,
-            json={"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": params},
-            headers=rpc_headers(protocol_version),
-        )
-        lines = (await response.text()).splitlines()
-    return response.status, [json.loads(line.removeprefix("data:")) for line in lines if line.startswith("data:")]
+        call = {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": params}
+        response = await http.post(PATH, json=call, headers=rpc_headers(protocol_version, call))
+        return response.status, await response_messages(response)
 
 
 def progress(token: str | int) -> dict[str, Any]:

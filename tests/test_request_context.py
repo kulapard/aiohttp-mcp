@@ -153,14 +153,13 @@ class TestRequestContextAccess:
         }
 
         async with client_sse.get("/mcp", headers=headers) as resp:
-            # GET with Accept: text/event-stream should establish SSE connection
-            assert resp.status in (200, 400, 405)  # 400 if no session yet
+            # No standalone GET stream (ADR 0003)
+            assert resp.status == 405
 
     async def test_access_authorization_header_streamable(
         self, client_streamable: TestClient[web.Request, web.Application]
     ) -> None:
         """Test accessing Authorization header via Streamable transport."""
-        # Initialize session with headers
         headers = {
             "Authorization": "Bearer test-token-456",
             "X-User-ID": "bob",

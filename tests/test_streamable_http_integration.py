@@ -1,795 +1,286 @@
 """
-Integration Tests for StreamableHTTP Transport.
+Integration tests for the Streamable HTTP handler over HTTP.
 
-This module provides comprehensive integration tests for the StreamableHTTP transport
-layer using real MCP servers, session managers, and end-to-end scenarios.
-Unlike the unit tests (test_streamable_http_unit.py) which use mocked requests,
-these tests exercise the full stack with real components.
+The server keeps no state between requests (ADR 0003): each POST is served in one handler
+(admission, then MCPServer, then a JSON or SSE response), every other HTTP method gets 405,
+no response carries an Mcp-Session-Id and one on a request is ignored.
 
-The StreamableHTTP transport is an advanced transport mode that supports:
-- Both stateful (session-based) and stateless operation
-- GET/POST/DELETE endpoints for full session lifecycle
-- Event store integration for resumability and reconnection
-- JSON and SSE response modes
-- FastMCP-compatible session management patterns
-
-Test Coverage:
-- StreamableHTTPServerTransport: Integration with real MCP servers
-  - Full request/response lifecycle with message handling
-  - JSON response mode with request/response matching
-  - Session validation and routing
-  - Protocol version negotiation
-  - DELETE endpoint for session termination
-
-- StreamableHTTPSessionManager: Session orchestration and lifecycle
-  - Stateful mode: session creation, reuse, and routing
-  - Stateless mode: fresh transport per request
-  - Concurrent session operations
-  - Session cleanup on termination
-
-- AppBuilder Integration:
-  - Building apps with streamable transport mode
-  - Sub-application setup
-
-- Event Store and Resumability:
-  - Event storage and replay after disconnection
-  - Last-Event-ID header handling
-  - Multiple event streams
-
-- Error Handling:
-  - Connection cleanup on errors
-  - Concurrent operation safety
-  - Resource cleanup on termination
-
-Testing Approach:
-- Uses real MCP Server instances with registered tools
-- Creates actual aiohttp applications and request handlers
-- Tests end-to-end message flow from request to response
-- Uses asyncio task groups for concurrent operation testing
-- Includes MockEventStore for resumability testing
-
-When to Add Tests Here:
-- Testing end-to-end scenarios with real MCP servers
-- Testing SessionManager behavior and session lifecycle
-- Testing AppBuilder integration and app configuration
-- Testing event store integration and resumability
-- Testing concurrent operations and race conditions
-- Testing resource cleanup and error recovery
-
-Related Test Files:
+Related test files:
 - test_admission.py: Admission rules (Accept, Content-Type, size, parse, protocol version, _meta)
-- test_streamable_http_unit.py: Unit tests with mocked requests
+- test_streamable_http_unit.py: Error paths with mocked requests
 - test_mcp_client_interop.py: Official mcp SDK client against the server over HTTP
 """
 
 import asyncio
+import contextlib
 import json
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+import sys
+from collections.abc import Awaitable, Callable
 from http import HTTPStatus
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import patch
 
 import pytest
-from aiohttp import ClientSession, HttpVersion, web
+from aiohttp import ClientPayloadError, ClientSession, web
+from aiohttp.test_utils import TestClient, TestServer
+from aiohttp.typedefs import Middleware
+from aiohttp_sse import EventSourceResponse
 
-from aiohttp_mcp import AiohttpMCP, AppBuilder, InMemoryEventStore, build_mcp_app
+from aiohttp_mcp import AiohttpMCP, AppBuilder, Context, build_mcp_app, get_current_context
 from aiohttp_mcp.admission import CONTENT_TYPE_JSON, CONTENT_TYPE_SSE
-from aiohttp_mcp.protocol.messages import EventMessage, EventStore, SessionMessage
-from aiohttp_mcp.protocol.models import (
-    HANDSHAKE_PROTOCOL_VERSIONS,
-    MCP_PROTOCOL_VERSION_HEADER,
-    SUPPORTED_PROTOCOL_VERSIONS,
-    JSONRPCMessage,
-    JSONRPCNotification,
-    JSONRPCRequest,
-    JSONRPCResponse,
-)
-from aiohttp_mcp.protocol.server import MCPServer
-from aiohttp_mcp.streamable_http import (
-    MCP_SESSION_ID_HEADER,
-    EventType,
-    StreamableHTTPServerTransport,
-)
-from aiohttp_mcp.streamable_http_manager import StreamableHTTPSessionManager
+from aiohttp_mcp.protocol.models import LOG_LEVEL_META_KEY, MCP_PROTOCOL_VERSION_HEADER
 
-from .utils import register_mcp_resources, run_on_default_runner
-
-logger = logging.getLogger(__name__)
+from .utils import (
+    STALE_CANCEL_COUNT_MIDDLEWARES,
+    no_task_left,
+    register_mcp_resources,
+    response_messages,
+    rpc_headers,
+    rpc_params,
+    run_on_default_runner,
+)
 
 TEST_PATH = "/streamable-mcp"
+DONE = {"content": [{"type": "text", "text": "done"}], "isError": False}
 
 
-def create_mock_request(
-    method: str = "GET",
-    headers: dict[str, str] | None = None,
-    body_text: str = "",
-    query_params: dict[str, str] | None = None,
-) -> MagicMock:
-    """Create a mock aiohttp request with proper attributes."""
-    request = MagicMock()
-    request.method = method
-    request.headers = headers or {}
-    request.text = AsyncMock(return_value=body_text)
-    request.query = query_params or {}
-
-    # Add version attribute for aiohttp compatibility
-    request.version = HttpVersion(1, 1)
-
-    # Add transport and other required attributes
-    request.transport = MagicMock()
-    request.url = MagicMock()
-    request.url.path = TEST_PATH
-    request.remote = "127.0.0.1"
-    request.content_type = headers.get("content-type", "") if headers else ""
-
-    return request
+def tools_call(name: str, request_id: int = 1, **params: Any) -> dict[str, Any]:
+    return {
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "method": "tools/call",
+        "params": {"name": name, "arguments": {}, **params},
+    }
 
 
-class MockEventStore(EventStore):
-    """Mock event store for testing resumability."""
-
-    def __init__(self) -> None:
-        self.events: dict[str, list[tuple[str, JSONRPCMessage | None]]] = {}
-        self.event_counter = 0
-
-    async def store_event(self, stream_id: str | int, message: JSONRPCMessage | None) -> str:
-        """Store an event and return its ID."""
-        event_id = f"event-{self.event_counter}"
-        self.event_counter += 1
-
-        key = str(stream_id)
-        if key not in self.events:
-            self.events[key] = []
-        self.events[key].append((event_id, message))
-
-        return event_id
-
-    async def replay_events_after(
-        self, last_event_id: str, callback: Callable[[EventMessage], Awaitable[None]]
-    ) -> str | None:
-        """Replay events after the given event ID."""
-        # Find which stream contains this event
-        target_stream = None
-        start_index = 0
-
-        for stream_id, events in self.events.items():
-            for i, (event_id, _) in enumerate(events):
-                if event_id == last_event_id:
-                    target_stream = stream_id
-                    start_index = i + 1
-                    break
-            if target_stream:
-                break
-
-        if target_stream is None:
-            return None
-
-        for event_id, message in self.events[target_stream][start_index:]:
-            if message is not None:
-                await callback(EventMessage(message, event_id))
-        return target_stream
-
-
-@pytest.fixture
-def mock_event_store() -> MockEventStore:
-    """Provide a mock event store for testing."""
-    return MockEventStore()
-
-
-@pytest.fixture
-def mcp_server() -> MCPServer:
-    """Create an AiohttpMCP server for testing."""
-    mcp = AiohttpMCP("test-server")
+def build_notifying_mcp(finished: asyncio.Event | None = None) -> AiohttpMCP:
+    mcp = AiohttpMCP()
 
     @mcp.tool()
-    def echo_tool(message: str) -> str:
-        """Echo a message back."""
-        return f"Echo: {message}"
-
-    return mcp.server
-
-
-@pytest.fixture
-def transport_stateless(mcp_server: MCPServer) -> StreamableHTTPServerTransport:
-    """Create a stateless StreamableHTTPServerTransport."""
-    return StreamableHTTPServerTransport(
-        mcp_session_id=None,
-        supported_versions=SUPPORTED_PROTOCOL_VERSIONS,
-        is_json_response_enabled=False,
-        event_store=None,
-    )
-
-
-@pytest.fixture
-def transport_stateful(mcp_server: MCPServer, mock_event_store: MockEventStore) -> StreamableHTTPServerTransport:
-    """Create a stateful StreamableHTTPServerTransport with session ID."""
-    return StreamableHTTPServerTransport(
-        mcp_session_id="test-session-123",
-        supported_versions=HANDSHAKE_PROTOCOL_VERSIONS,
-        is_json_response_enabled=False,
-        event_store=mock_event_store,
-    )
-
-
-@pytest.fixture
-def transport_json_mode(mcp_server: MCPServer) -> StreamableHTTPServerTransport:
-    """Create a transport with JSON response mode enabled."""
-    return StreamableHTTPServerTransport(
-        mcp_session_id="json-session-456",
-        supported_versions=HANDSHAKE_PROTOCOL_VERSIONS,
-        is_json_response_enabled=True,
-        event_store=None,
-    )
-
-
-@pytest.fixture
-def session_manager_stateful(mcp_server: MCPServer, mock_event_store: MockEventStore) -> StreamableHTTPSessionManager:
-    """Create a stateful session manager."""
-    return StreamableHTTPSessionManager(
-        server=mcp_server,
-        event_store=mock_event_store,
-        json_response=False,
-        stateless=False,
-    )
-
-
-@pytest.fixture
-def session_manager_stateless(mcp_server: MCPServer) -> StreamableHTTPSessionManager:
-    """Create a stateless session manager."""
-    return StreamableHTTPSessionManager(
-        server=mcp_server,
-        event_store=None,
-        json_response=False,
-        stateless=True,
-    )
-
-
-@pytest.fixture
-def valid_jsonrpc_request() -> JSONRPCRequest:
-    """Create a valid JSON-RPC request."""
-    return JSONRPCRequest(jsonrpc="2.0", id="test-request-1", method="echo_tool", params={"message": "test"})
-
-
-@pytest.fixture
-def valid_jsonrpc_notification() -> JSONRPCNotification:
-    """Create a valid JSON-RPC notification."""
-    return JSONRPCNotification(jsonrpc="2.0", method="test_notification", params={"data": "test"})
-
-
-@pytest.fixture
-def valid_jsonrpc_response() -> JSONRPCResponse:
-    """Create a valid JSON-RPC response."""
-    return JSONRPCResponse(jsonrpc="2.0", id="test-request-1", result={"message": "Echo: test"})
-
-
-@asynccontextmanager
-async def create_test_app(
-    transport_or_manager: Any, is_session_manager: bool = False
-) -> AsyncIterator[web.Application]:
-    """Create a test app with the given transport or session manager."""
-    app = web.Application()
-
-    if is_session_manager:
-        # Session manager setup
-        async def setup_session_manager(_app: web.Application) -> AsyncIterator[None]:
-            async with transport_or_manager.run():
-                yield
-
-        app.cleanup_ctx.append(setup_session_manager)
-        app.router.add_route("*", TEST_PATH, transport_or_manager.handle_request)
-    else:
-        # Direct transport setup
-        async def handler(request: web.Request) -> web.StreamResponse:
-            async with transport_or_manager.connect() as (read_stream, write_stream):
-                # Echo messages back for testing
-                async def echo_handler() -> None:
-                    async for msg in read_stream:
-                        if isinstance(msg, SessionMessage):
-                            await write_stream.send(msg)
-
-                async with asyncio.TaskGroup() as tg:
-                    tg.create_task(echo_handler())
-                    result = await transport_or_manager.handle_request(request)
-                return result  # type: ignore[no-any-return]
-
-        app.router.add_route("*", TEST_PATH, handler)
-
-    yield app
-
-
-class TestStreamableHTTPServerTransport:
-    """Test cases for StreamableHTTPServerTransport."""
-
-    def test_init_with_invalid_session_id(self) -> None:
-        """Test that invalid session IDs raise ValueError."""
-        with pytest.raises(ValueError, match="Session ID must only contain visible ASCII characters"):
-            StreamableHTTPServerTransport(
-                mcp_session_id="invalid\x00session", supported_versions=HANDSHAKE_PROTOCOL_VERSIONS
-            )
-
-    def test_init_with_valid_session_id(self) -> None:
-        """Test initialization with valid session ID."""
-        transport = StreamableHTTPServerTransport(
-            mcp_session_id="valid-session-123", supported_versions=HANDSHAKE_PROTOCOL_VERSIONS
-        )
-        assert transport.mcp_session_id == "valid-session-123"
-
-    async def test_handle_unsupported_method(self, transport_stateless: StreamableHTTPServerTransport) -> None:
-        """Test handling of unsupported HTTP methods."""
-        request = create_mock_request(method="PUT")
-
-        async with transport_stateless.connect():
-            response = await transport_stateless.handle_request(request)
-            assert response.status == HTTPStatus.METHOD_NOT_ALLOWED
-            assert response.headers["Allow"] == "GET, POST, DELETE"
-
-    async def test_terminated_session_returns_404(self, transport_stateful: StreamableHTTPServerTransport) -> None:
-        """Test that terminated sessions return 404."""
-        async with transport_stateful.connect():
-            # Terminate the session
-            await transport_stateful.terminate()
-
-            # Any request should now return 404
-            request = create_mock_request(method="GET", headers={MCP_SESSION_ID_HEADER: "test-session-123"})
-
-            response = await transport_stateful.handle_request(request)
-            assert response.status == HTTPStatus.NOT_FOUND
-
-    async def test_session_validation_missing_session_id(
-        self, transport_stateful: StreamableHTTPServerTransport
-    ) -> None:
-        """Test that requests without session ID are rejected when required."""
-        request = create_mock_request(method="GET", headers={"accept": CONTENT_TYPE_SSE})
-
-        async with transport_stateful.connect():
-            response = await transport_stateful.handle_request(request)
-            assert response.status == HTTPStatus.BAD_REQUEST
-
-    async def test_session_validation_wrong_session_id(self, transport_stateful: StreamableHTTPServerTransport) -> None:
-        """Test that requests with wrong session ID are rejected."""
-        request = create_mock_request(
-            method="GET", headers={"accept": CONTENT_TYPE_SSE, MCP_SESSION_ID_HEADER: "wrong-session"}
-        )
-
-        async with transport_stateful.connect():
-            response = await transport_stateful.handle_request(request)
-            assert response.status == HTTPStatus.NOT_FOUND
-
-    async def test_delete_without_session_id(self, transport_stateless: StreamableHTTPServerTransport) -> None:
-        """Test DELETE request on transport without session management."""
-        request = create_mock_request(method="DELETE")
-
-        async with transport_stateless.connect():
-            response = await transport_stateless.handle_request(request)
-            assert response.status == HTTPStatus.METHOD_NOT_ALLOWED
-
-    async def test_delete_with_valid_session(self, transport_stateful: StreamableHTTPServerTransport) -> None:
-        """Test successful session deletion."""
-        request = create_mock_request(method="DELETE", headers={MCP_SESSION_ID_HEADER: "test-session-123"})
-
-        async with transport_stateful.connect():
-            response = await transport_stateful.handle_request(request)
-            assert response.status == HTTPStatus.OK
-            assert transport_stateful._terminated is True
-
-    # JSON Response Mode Tests
-    async def test_json_mode_post_request_with_response(
-        self, transport_json_mode: StreamableHTTPServerTransport
-    ) -> None:
-        """Test POST request in JSON mode that expects a response."""
-        request = create_mock_request(
-            method="POST",
-            headers={
-                "accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}",
-                "content-type": CONTENT_TYPE_JSON,
-                MCP_SESSION_ID_HEADER: "json-session-456",  # Match the transport's session ID
-            },
-            body_text='{"jsonrpc": "2.0", "method": "echo_tool", "id": "test-1", "params": {"message": "hello"}}',
-        )
-
-        async with transport_json_mode.connect() as (read_stream, write_stream):
-            # Use a task group to run both the mock server and request handling concurrently
-            async def mock_server() -> None:
-                # Wait for the request to arrive
-                session_msg = await read_stream.receive()
-                assert isinstance(session_msg, SessionMessage)
-
-                # Send back a response with matching ID
-                response_msg = JSONRPCMessage(
-                    root=JSONRPCResponse(
-                        jsonrpc="2.0",
-                        id="test-1",  # This ID must match the request ID
-                        result={"message": "Echo: hello"},
-                    )
-                )
-                await write_stream.send(SessionMessage(response_msg))
-
-            async with asyncio.TaskGroup() as tg:
-                # Start the mock server to handle incoming requests
-                tg.create_task(mock_server())
-
-                # Process the request - this should complete when the response arrives
-                response = await transport_json_mode.handle_request(request)
-
-            assert response.status == HTTPStatus.OK
-            assert response.headers["Content-Type"] == CONTENT_TYPE_JSON
-
-    async def test_json_mode_post_notification(self, transport_json_mode: StreamableHTTPServerTransport) -> None:
-        """Test POST notification in JSON mode (should return 202 Accepted)."""
-        request = create_mock_request(
-            method="POST",
-            headers={
-                "accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}",
-                "content-type": CONTENT_TYPE_JSON,
-                MCP_SESSION_ID_HEADER: "json-session-456",  # Match the transport's session ID
-            },
-            body_text='{"jsonrpc": "2.0", "method": "test_notification", "params": {"data": "test"}}',
-        )
-
-        async with transport_json_mode.connect() as (read_stream, _write_stream):
-            # For notifications, we still need to consume the message from the read stream
-            async def consume_message() -> None:
-                session_msg = await read_stream.receive()
-                assert isinstance(session_msg, SessionMessage)
-
-            async with asyncio.TaskGroup() as tg:
-                # Start the message consumer
-                tg.create_task(consume_message())
-
-                # Process the request
-                response = await transport_json_mode.handle_request(request)
-
-            assert response.status == HTTPStatus.ACCEPTED
-
-    # Helper Method Tests
-    def test_create_json_response_with_message(self, transport_stateless: StreamableHTTPServerTransport) -> None:
-        """Test _create_json_response with actual message."""
-        message = JSONRPCMessage(root=JSONRPCResponse(jsonrpc="2.0", id="test", result={"data": "test"}))
-        response = transport_stateless._create_json_response(message)
-        assert response.status == HTTPStatus.OK
-        assert response.headers["Content-Type"] == CONTENT_TYPE_JSON
-
-    def test_create_event_data_with_event_id(self, transport_stateless: StreamableHTTPServerTransport) -> None:
-        """Test _create_event_data with event ID."""
-        message = JSONRPCMessage(root=JSONRPCNotification(jsonrpc="2.0", method="test", params={}))
-        event_message = EventMessage(message, "event-123")
-
-        event = transport_stateless._create_event_data(event_message)
-        assert event.event_type == EventType.MESSAGE
-        assert event.event_id == "event-123"
-
-    def test_create_event_data_without_event_id(self, transport_stateless: StreamableHTTPServerTransport) -> None:
-        """Test _create_event_data without event ID."""
-        message = JSONRPCMessage(root=JSONRPCNotification(jsonrpc="2.0", method="test", params={}))
-        event_message = EventMessage(message, None)
-
-        event = transport_stateless._create_event_data(event_message)
-        assert event.event_type == EventType.MESSAGE
-        assert event.event_id is None
-
-    def test_get_session_id_from_headers(self, transport_stateless: StreamableHTTPServerTransport) -> None:
-        """Test _get_session_id header extraction."""
-        request = create_mock_request(headers={MCP_SESSION_ID_HEADER: "test-session"})
-        session_id = transport_stateless._get_session_id(request)
-        assert session_id == "test-session"
-
-    async def test_clean_up_memory_streams(self, transport_stateless: StreamableHTTPServerTransport) -> None:
-        """Test _clean_up_memory_streams cleanup."""
-        # Add a mock stream to clean up
-        mock_writer = AsyncMock()
-        mock_reader = AsyncMock()
-        transport_stateless._request_streams["test-request"] = (mock_writer, mock_reader)
-
-        await transport_stateless._clean_up_memory_streams("test-request")
-
-        # Stream should be removed from mapping
-        assert "test-request" not in transport_stateless._request_streams
-        # Close methods should have been called
-        mock_writer.aclose.assert_called_once()
-        mock_reader.aclose.assert_called_once()
-
-
-class TestStreamableHTTPSessionManager:
-    """Test cases for StreamableHTTPSessionManager."""
-
-    def test_init_stateful_mode(self, mcp_server: MCPServer, mock_event_store: MockEventStore) -> None:
-        """Test initialization in stateful mode."""
-        manager = StreamableHTTPSessionManager(
-            server=mcp_server,
-            event_store=mock_event_store,
-            json_response=True,
-            stateless=False,
-        )
-        assert manager.server is mcp_server
-        assert manager.event_store is mock_event_store
-        assert manager.json_response is True
-        assert manager.stateless is False
-
-    def test_init_stateless_mode(self, mcp_server: MCPServer) -> None:
-        """Test initialization in stateless mode."""
-        manager = StreamableHTTPSessionManager(
-            server=mcp_server,
-            event_store=None,
-            json_response=False,
-            stateless=True,
-        )
-        assert manager.stateless is True
-        assert manager.event_store is None
-
-    async def test_run_context_manager_single_use(self, session_manager_stateful: StreamableHTTPSessionManager) -> None:
-        """Test that run() can only be called once per instance."""
-        async with session_manager_stateful.run():
-            pass
-
-        # Second call should raise error
-        with pytest.raises(RuntimeError, match="can only be called once"):
-            async with session_manager_stateful.run():
-                pass
-
-    async def test_handle_request_without_run(self, session_manager_stateful: StreamableHTTPSessionManager) -> None:
-        """Test that handle_request fails without calling run() first."""
-        request = create_mock_request()
-
-        with pytest.raises(RuntimeError, match="Task group is not initialized"):
-            await session_manager_stateful.handle_request(request)
-
-    async def test_stateless_request_handling(self, session_manager_stateless: StreamableHTTPSessionManager) -> None:
-        """Test stateless request handling."""
-        request = create_mock_request(
-            method="POST",
-            headers={"accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}", "content-type": CONTENT_TYPE_JSON},
-            body_text='{"jsonrpc": "2.0", "method": "test", "id": 1}',
-        )
-
-        async with session_manager_stateless.run():
-            # This should create a fresh transport for each request
-            response = await session_manager_stateless.handle_request(request)
-            assert isinstance(response, web.StreamResponse)
-
-    async def test_stateful_new_session_creation(self, session_manager_stateful: StreamableHTTPSessionManager) -> None:
-        """Test creation of new session in stateful mode."""
-        request = create_mock_request(
-            method="POST",
-            headers={"accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}", "content-type": CONTENT_TYPE_JSON},
-            body_text='{"jsonrpc": "2.0", "method": "initialize", "id": 1}',
-        )
-
-        async with session_manager_stateful.run():
-            response = await session_manager_stateful.handle_request(request)
-            assert isinstance(response, web.StreamResponse)
-
-    async def test_stateful_existing_session_routing(
-        self, session_manager_stateful: StreamableHTTPSessionManager
-    ) -> None:
-        """Test routing to existing session in stateful mode."""
-        # First request creates a session
-        request1 = create_mock_request(
-            method="POST",
-            headers={"accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}", "content-type": CONTENT_TYPE_JSON},
-            body_text='{"jsonrpc": "2.0", "method": "initialize", "id": 1}',
-        )
-
-        async with session_manager_stateful.run():
-            await session_manager_stateful.handle_request(request1)
-
-            # Extract session ID from first response (would be in headers)
-            session_id = "test-session-id"  # In real scenario, extracted from response
-
-            # Second request with same session ID should route to existing session
-            request2 = create_mock_request(
-                method="POST",
-                headers={
-                    "accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}",
-                    "content-type": CONTENT_TYPE_JSON,
-                    MCP_SESSION_ID_HEADER: session_id,
-                },
-                body_text='{"jsonrpc": "2.0", "method": "test", "id": 2}',
-            )
-
-            # This would route to existing session if it existed
-            response2 = await session_manager_stateful.handle_request(request2)
-            assert isinstance(response2, web.StreamResponse)
-
-    async def test_invalid_session_id_in_stateful_mode(
-        self, session_manager_stateful: StreamableHTTPSessionManager
-    ) -> None:
-        """Test handling of invalid session ID in stateful mode."""
-        request = create_mock_request(
-            method="POST",
-            headers={
-                "accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}",
-                "content-type": CONTENT_TYPE_JSON,
-                MCP_SESSION_ID_HEADER: "non-existent-session",
-            },
-            body_text='{"jsonrpc": "2.0", "method": "test", "id": 1}',
-        )
-
-        async with session_manager_stateful.run():
-            response = await session_manager_stateful.handle_request(request)
-            assert response.status == HTTPStatus.NOT_FOUND
+    async def notifying(ctx: Context) -> str:
+        """Log twice and finish"""
+        await ctx.info("one")
+        await ctx.info("two")
+        if finished is not None:
+            finished.set()
+        return "done"
+
+    return mcp
 
 
 class TestAppBuilderIntegration:
-    """Test integration with AppBuilder and streamable transport mode."""
-
     @pytest.fixture
     def mcp_instance(self) -> AiohttpMCP:
-        """Create an MCP registry for testing."""
         mcp = AiohttpMCP()
         register_mcp_resources(mcp)
         return mcp
 
-    async def test_app_builder_streamable_mode(self, mcp_instance: AiohttpMCP, mcp_server: MCPServer) -> None:
-        """Test AppBuilder with streamable transport mode."""
-        app_builder = AppBuilder(
-            mcp=mcp_instance,
-            path=TEST_PATH,
-            json_response=False,
-            stateless=False,
-        )
+    async def test_app_builder_routes_every_method_to_one_handler(self, mcp_instance: AiohttpMCP) -> None:
+        app = AppBuilder(mcp=mcp_instance, path=TEST_PATH, json_response=False).build()
 
-        app = app_builder.build()
-        assert isinstance(app, web.Application)
-
-        # Check that the correct route is set up
         routes = list(app.router.routes())
-        assert len(routes) == 1
-        assert routes[0].method == "*"  # Streamable uses wildcard route
+        assert [(route.method, route.resource.canonical if route.resource else None) for route in routes] == [
+            ("*", TEST_PATH)
+        ]
 
     async def test_build_mcp_app_streamable_mode(self, mcp_instance: AiohttpMCP) -> None:
-        """Test build_mcp_app with streamable transport mode."""
-        app = build_mcp_app(
-            mcp_instance,
-            path=TEST_PATH,
-            json_response=True,
-            stateless=True,
-        )
+        app = build_mcp_app(mcp_instance, path=TEST_PATH, json_response=True)
 
         assert isinstance(app, web.Application)
 
 
-class TestEventStore:
-    """Test event store functionality and resumability."""
+class TestOneHandlerPerRequest:
+    """Each POST is answered by the handler that admitted it, as JSON or as an SSE stream."""
 
-    async def test_mock_event_store_basic_operations(self, mock_event_store: MockEventStore) -> None:
-        """Test basic event store operations."""
-        message = JSONRPCMessage(root=JSONRPCNotification(jsonrpc="2.0", method="test", params={"data": "test"}))
+    async def test_json_mode_answers_with_the_response_only(self) -> None:
+        app = build_mcp_app(build_notifying_mcp(), path=TEST_PATH, json_response=True)
+        async with TestClient(TestServer(app)) as http:
+            response = await http.post(TEST_PATH, json=tools_call("notifying"), headers=rpc_headers(None))
+            body = await response.json()
 
-        # Store an event
-        event_id = await mock_event_store.store_event("stream-1", message)
-        assert event_id.startswith("event-")
-
-        # Check that event was stored
-        assert "stream-1" in mock_event_store.events
-        assert len(mock_event_store.events["stream-1"]) == 1
-
-    async def test_event_replay_functionality(self, mock_event_store: MockEventStore) -> None:
-        """Test event replay after reconnection."""
-        # Store multiple events
-        messages = []
-        event_ids = []
-
-        for i in range(3):
-            message = JSONRPCMessage(
-                root=JSONRPCNotification(jsonrpc="2.0", method=f"test_{i}", params={"data": f"test_{i}"})
-            )
-            messages.append(message)
-            event_id = await mock_event_store.store_event("stream-1", message)
-            event_ids.append(event_id)
-
-        # Replay events after the first event
-        replayed_events = []
-
-        async def callback(event_message: EventMessage) -> None:
-            replayed_events.append(event_message)
-
-        stream_id = await mock_event_store.replay_events_after(event_ids[0], callback)
-
-        assert stream_id == "stream-1"
-        assert len(replayed_events) == 2  # Should replay events 1 and 2
-        # Check that the right events were replayed
-        assert hasattr(replayed_events[0].message.root, "method")
-        assert hasattr(replayed_events[1].message.root, "method")
-        assert replayed_events[0].message.root.method == "test_1"
-        assert replayed_events[1].message.root.method == "test_2"
-
-    async def test_transport_with_event_store(self, mcp_server: MCPServer, mock_event_store: MockEventStore) -> None:
-        """Test transport integration with event store."""
-        transport = StreamableHTTPServerTransport(
-            mcp_session_id="test-session",
-            supported_versions=HANDSHAKE_PROTOCOL_VERSIONS,
-            is_json_response_enabled=False,
-            event_store=mock_event_store,
+        assert (response.status, response.content_type, body) == (
+            HTTPStatus.OK,
+            CONTENT_TYPE_JSON,
+            {"jsonrpc": "2.0", "id": 1, "result": DONE},
         )
 
-        # Test that event store is properly integrated
-        assert transport._event_store is mock_event_store
+    async def test_sse_mode_sends_the_notifications_then_the_response(self) -> None:
+        app = build_mcp_app(build_notifying_mcp(), path=TEST_PATH)
+        async with TestClient(TestServer(app)) as http:
+            response = await http.post(TEST_PATH, json=tools_call("notifying"), headers=rpc_headers(None))
+            body = await response.text()
 
+        assert (response.status, response.content_type, sse_messages(body)) == (
+            HTTPStatus.OK,
+            CONTENT_TYPE_SSE,
+            [
+                log_message("one"),
+                log_message("two"),
+                {"jsonrpc": "2.0", "id": 1, "result": DONE},
+            ],
+        )
 
-class TestErrorHandling:
-    """Test error handling and edge cases."""
+    @pytest.mark.parametrize("protocol_version", [None, "2025-06-18", "2025-11-25"])
+    async def test_legacy_sse_stream_has_no_priming_event(self, protocol_version: str | None) -> None:
+        """2025-11-25, Streamable HTTP, Sending Messages, item 6: the server SHOULD send an event with an event ID
+        "to prime the client to reconnect". Declined in #175: without resumption the ID resumes nothing."""
+        app = build_mcp_app(build_notifying_mcp(), path=TEST_PATH)
+        async with TestClient(TestServer(app)) as http:
+            call = tools_call("notifying")
+            response = await http.post(TEST_PATH, json=call, headers=rpc_headers(protocol_version, call))
+            body = await response.text()
 
-    async def test_connection_cleanup_on_error(self, transport_stateless: StreamableHTTPServerTransport) -> None:
-        """Test proper cleanup when connection encounters errors."""
-        async with transport_stateless.connect() as (_read_stream, write_stream):
-            # Simulate an error condition by closing the write stream
-            await write_stream.aclose()
+        assert [line for line in body.splitlines() if line.startswith(("id:", "retry:"))] == []
+        assert [line for line in body.splitlines() if line.startswith("event:")] == ["event: message"] * 3
 
-            # The test passes if we can successfully close the connection
-            # without raising exceptions during cleanup
-            pass
+    @pytest.mark.parametrize("protocol_version", [None, "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"])
+    async def test_sse_response_tells_proxies_not_to_buffer(self, protocol_version: str | None) -> None:
+        """2026-07-28, Streamable HTTP, Receiving Messages: "When initiating an SSE stream, servers **SHOULD** include
+        the `X-Accel-Buffering: no` header in the HTTP response." Sent at every version (#186). aiohttp-sse sets the
+        header, not this library: a future aiohttp-sse that drops it fails here."""
+        mcp = AiohttpMCP()
 
-    async def test_concurrent_session_operations(self, session_manager_stateful: StreamableHTTPSessionManager) -> None:
-        """Test concurrent operations on session manager."""
+        @mcp.tool()
+        async def progressing(ctx: Context) -> str:
+            """Report progress and finish"""
+            await ctx.report_progress(1)
+            return "done"
 
-        async def make_request(request_id: str) -> web.StreamResponse:
-            request = create_mock_request(
-                method="POST",
-                headers={"accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}", "content-type": CONTENT_TYPE_JSON},
-                body_text=f'{{"jsonrpc": "2.0", "method": "initialize", "id": "{request_id}"}}',
+        app = build_mcp_app(mcp, path=TEST_PATH)
+        call = tools_call("progressing")
+        call["params"] = rpc_params(protocol_version, call["params"])
+        call["params"].setdefault("_meta", {})["progressToken"] = "progress"
+        async with TestClient(TestServer(app)) as http:
+            response = await http.post(TEST_PATH, json=call, headers=rpc_headers(protocol_version, call))
+            body = await response.text()
+
+        assert (response.status, response.content_type) == (HTTPStatus.OK, CONTENT_TYPE_SSE)
+        # A notification before the result: what makes the response a stream
+        assert sse_messages(body)[0]["method"] == "notifications/progress"
+        assert response.headers.getall("X-Accel-Buffering") == ["no"]
+
+    @pytest.mark.parametrize("json_response", [False, True])
+    async def test_posted_notification_gets_202(self, json_response: bool) -> None:
+        app = build_mcp_app(AiohttpMCP(), path=TEST_PATH, json_response=json_response)
+        async with TestClient(TestServer(app)) as http:
+            response = await http.post(
+                TEST_PATH,
+                json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+                headers=rpc_headers(None),
             )
-            return await session_manager_stateful.handle_request(request)
+            body = await response.read()
 
-        async with session_manager_stateful.run():
-            # Make multiple concurrent requests
-            tasks = [make_request(f"req-{i}") for i in range(5)]
-            responses = await asyncio.gather(*tasks, return_exceptions=True)
+        assert (response.status, body) == (HTTPStatus.ACCEPTED, b"")
 
-            # All requests should complete successfully
-            for response in responses:
-                assert not isinstance(response, Exception)
-                assert isinstance(response, web.StreamResponse)
+    async def test_legacy_cancellation_is_ignored(self) -> None:
+        """Without sessions a request id does not identify a request: the ids of different clients collide.
 
-    async def test_resource_cleanup_on_termination(self, transport_stateful: StreamableHTTPServerTransport) -> None:
-        """Test that resources are properly cleaned up on session termination."""
-        async with transport_stateful.connect():
-            # Terminate session
-            await transport_stateful.terminate()
+        2025-11-25, Cancellation, Behavior Requirements, item 5: "Receivers MAY ignore cancellation
+        notifications if: [...] The request cannot be cancelled".
+        """
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        mcp = AiohttpMCP()
 
-            # All streams should be cleaned up
-            assert len(transport_stateful._request_streams) == 0
-            assert transport_stateful._terminated is True
+        @mcp.tool()
+        async def slow() -> str:
+            """Finish once released"""
+            entered.set()
+            await release.wait()
+            return "done"
 
+        app = build_mcp_app(mcp, path=TEST_PATH, json_response=True)
+        async with TestClient(TestServer(app)) as http:
+            calling = asyncio.create_task(http.post(TEST_PATH, json=tools_call("slow"), headers=rpc_headers(None)))
+            await asyncio.wait_for(entered.wait(), 5)
+            cancel = await http.post(
+                TEST_PATH,
+                json={"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}},
+                headers=rpc_headers("2025-11-25"),
+            )
+            release.set()
+            response = await asyncio.wait_for(calling, 5)
+            body = await response.json()
 
-class TestSessionManagerEdgeCases:
-    """Test edge cases in StreamableHTTPSessionManager."""
+        assert (cancel.status, response.status, body["result"]) == (HTTPStatus.ACCEPTED, HTTPStatus.OK, DONE)
 
-    async def test_handle_request_not_running(self) -> None:
-        """Calling handle_request before run() raises RuntimeError."""
+    @pytest.mark.parametrize("json_response", [False, True])
+    async def test_concurrent_requests_each_get_their_own_response(self, json_response: bool) -> None:
         mcp = AiohttpMCP()
         register_mcp_resources(mcp)
-        manager = StreamableHTTPSessionManager(server=mcp.server)
-        request = create_mock_request(
-            method="POST",
-            headers={
-                "accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}",
-                "content-type": CONTENT_TYPE_JSON,
-            },
-            body_text='{"jsonrpc": "2.0", "method": "initialize", "id": "1"}',
-        )
-        with pytest.raises(RuntimeError, match="Task group is not initialized"):
-            await manager.handle_request(request)
+        app = build_mcp_app(mcp, path=TEST_PATH, json_response=json_response)
 
-    async def test_stateful_invalid_session_id(self) -> None:
-        """Request with an unknown session ID returns 400."""
-        mcp = AiohttpMCP()
-        register_mcp_resources(mcp)
-        manager = StreamableHTTPSessionManager(server=mcp.server, stateless=False)
+        async def echo(http: TestClient[web.Request, web.Application], request_id: int) -> str:
+            response = await http.post(
+                TEST_PATH,
+                json=tools_call("echo_tool", request_id, arguments={"message": str(request_id)}),
+                headers=rpc_headers(None),
+            )
+            [message] = await response_messages(response)
+            assert message["id"] == request_id
+            return str(message["result"]["content"][0]["text"])
 
-        request = create_mock_request(
-            method="POST",
-            headers={
-                "accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}",
-                "content-type": CONTENT_TYPE_JSON,
-                MCP_SESSION_ID_HEADER: "nonexistent-session",
-            },
-            body_text='{"jsonrpc": "2.0", "method": "ping", "id": "1"}',
+        async with TestClient(TestServer(app)) as http:
+            texts = await asyncio.gather(*(echo(http, i) for i in range(5)))
+
+        assert texts == [f"Tool echo: {i}" for i in range(5)]
+
+
+METHOD_NOT_ALLOWED_BODY = {"jsonrpc": "2.0", "error": {"code": -32600, "message": "Method Not Allowed"}}
+
+
+@pytest.mark.parametrize("protocol_version", [None, "2025-11-25", "2026-07-28"])
+@pytest.mark.parametrize("http_method", ["GET", "DELETE", "PUT", "PATCH"])
+async def test_methods_other_than_post_get_405(http_method: str, protocol_version: str | None) -> None:
+    """No standalone GET stream and no session to DELETE at any version (ADR 0003)."""
+    headers = {"Accept": CONTENT_TYPE_SSE, "mcp-session-id": "from-an-earlier-server"}
+    if protocol_version is not None:
+        headers[MCP_PROTOCOL_VERSION_HEADER] = protocol_version
+    async with TestClient(TestServer(build_mcp_app(AiohttpMCP(), path=TEST_PATH))) as http:
+        response = await http.request(http_method, TEST_PATH, headers=headers)
+        body = await response.json()
+
+    assert (response.status, response.headers.get("Allow"), body) == (
+        HTTPStatus.METHOD_NOT_ALLOWED,
+        "POST",
+        METHOD_NOT_ALLOWED_BODY,
+    )
+    assert "mcp-session-id" not in response.headers
+
+
+INITIALIZE_PARAMS = {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}
+
+
+@pytest.mark.parametrize("json_response", [False, True])
+@pytest.mark.parametrize(
+    ("protocol_version", "method", "params"),
+    [
+        pytest.param(None, "initialize", INITIALIZE_PARAMS, id="initialize"),
+        pytest.param("2025-11-25", "tools/list", {}, id="2025-11-25"),
+        pytest.param("2026-07-28", "tools/list", {}, id="2026-07-28"),
+    ],
+)
+async def test_mcp_session_id_is_ignored_and_never_sent(
+    json_response: bool, protocol_version: str | None, method: str, params: dict[str, Any]
+) -> None:
+    """A request with a session ID from an earlier server is served as any other, and no response mints one.
+
+    2026-07-28, Streamable HTTP, Earlier Streamable HTTP Revisions: "An `Mcp-Session-Id` header on a request:
+    ignore it, and do not mint or echo session IDs."
+    """
+    app = build_mcp_app(AiohttpMCP(), path=TEST_PATH, json_response=json_response)
+    async with TestClient(TestServer(app)) as http:
+        message = {"jsonrpc": "2.0", "id": 1, "method": method, "params": rpc_params(protocol_version, params)}
+        response = await http.post(
+            TEST_PATH,
+            json=message,
+            headers={**rpc_headers(protocol_version, message), "mcp-session-id": "from-an-earlier-server"},
         )
-        async with manager.run():
-            response = await manager.handle_request(request)
-            assert response.status == HTTPStatus.NOT_FOUND
+        text = await response.text()
+
+    assert (response.status, "mcp-session-id" in response.headers) == (HTTPStatus.OK, False)
+    assert '"result"' in text
 
 
 async def wait_for_disconnect(request: web.Request) -> None:
@@ -797,25 +288,8 @@ async def wait_for_disconnect(request: web.Request) -> None:
         await asyncio.sleep(0.01)
 
 
-def sse_messages(body: str) -> list[dict[str, Any]]:
-    return [json.loads(line.removeprefix("data: ")) for line in body.splitlines() if line.startswith("data: ")]
-
-
-def log_message(text: str) -> dict[str, Any]:
-    return {"jsonrpc": "2.0", "method": "notifications/message", "params": {"level": "info", "data": text}}
-
-
-@pytest.mark.parametrize("protocol_version", ["2026-07-28", "2025-11-25"])
-async def test_tool_runs_to_completion_after_client_closes_its_sse_stream(
-    protocol_version: str, caplog: pytest.LogCaptureFixture
-) -> None:
-    """A 2026-07-28 client closes the response stream to cancel a request, e.g. on its read timeout."""
-    entered = asyncio.Event()
-    release = asyncio.Event()
-    handled = asyncio.Event()
-    finished = asyncio.Event()
-    requests: list[web.Request] = []
-    mcp = AiohttpMCP()
+def marking_handled(handled: asyncio.Event) -> Middleware:
+    """A middleware that sets ``handled`` once the handler has returned or raised."""
 
     @web.middleware
     async def mark_handled(
@@ -826,6 +300,44 @@ async def test_tool_runs_to_completion_after_client_closes_its_sse_stream(
         finally:
             handled.set()
 
+    return mark_handled
+
+
+def sse_messages(body: str) -> list[dict[str, Any]]:
+    return [json.loads(line.removeprefix("data: ")) for line in body.splitlines() if line.startswith("data: ")]
+
+
+def log_message(text: str) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "method": "notifications/message", "params": {"level": "info", "data": text}}
+
+
+@pytest.fixture
+def short_interval(monkeypatch: pytest.MonkeyPatch) -> float:
+    """Shorten how long a response waits for its first message before the SSE stream opens."""
+    interval = 0.05
+    monkeypatch.setattr(EventSourceResponse, "DEFAULT_PING_INTERVAL", interval)
+    return interval
+
+
+@pytest.mark.usefixtures("short_interval")
+async def test_legacy_tool_runs_to_completion_after_client_closes_its_sse_stream(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """2025-11-25, Streamable HTTP, Sending Messages to the Server, item 6: "Disconnection **SHOULD NOT** be
+    interpreted as the client cancelling its request."
+
+    The request runs to completion, its notifications after the disconnect are dropped, and the handler ends
+    with it. The tool is silent until then: the stream opens once the interval passes. A 2026-07-28 request is
+    cancelled instead (test_disconnect.py).
+    """
+    protocol_version = "2025-11-25"
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    handled = asyncio.Event()
+    finished = asyncio.Event()
+    requests: list[web.Request] = []
+    mcp = AiohttpMCP()
+
     @mcp.tool()
     async def slow() -> str:
         """Notify and finish once released"""
@@ -834,31 +346,19 @@ async def test_tool_runs_to_completion_after_client_closes_its_sse_stream(
         requests.append(ctx.request)
         entered.set()
         await release.wait()
+        # Writing to the closed stream fails; the tool goes on notifying after that
         await ctx.info("still working")
-        # Writing to the closed stream ends the handler; the tool goes on notifying after that
-        await handled.wait()
         await ctx.info("almost done")
         finished.set()
         return "done"
 
-    app_builder = AppBuilder(mcp=mcp, path=TEST_PATH, stateless=True, json_response=False)
-    params: dict[str, Any] = {"name": "slow", "arguments": {}}
-    if protocol_version == "2026-07-28":
-        params["_meta"] = {
-            "io.modelcontextprotocol/protocolVersion": protocol_version,
-            "io.modelcontextprotocol/clientCapabilities": {},
-        }
-    app = app_builder.build()
-    app.middlewares.append(mark_handled)
+    app = AppBuilder(mcp=mcp, path=TEST_PATH, json_response=False).build()
+    app.middlewares.append(marking_handled(handled))
+    params = rpc_params(protocol_version, {"name": "slow", "arguments": {}})
     async with run_on_default_runner(app, TEST_PATH) as url, ClientSession() as session:
-        response = await session.post(
-            url,
-            json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params},
-            headers={
-                "Accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}",
-                MCP_PROTOCOL_VERSION_HEADER: protocol_version,
-            },
-        )
+        call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
+        async with asyncio.timeout(5.0):
+            response = await session.post(url, json=call, headers=rpc_headers(protocol_version, call))
         assert response.status == HTTPStatus.OK
         await entered.wait()
         response.close()
@@ -866,83 +366,537 @@ async def test_tool_runs_to_completion_after_client_closes_its_sse_stream(
         async with asyncio.timeout(5.0):
             await wait_for_disconnect(requests[0])
             release.set()
-            await finished.wait()
-            while app_builder._session_manager._tasks:
-                await asyncio.sleep(0.01)
+            await handled.wait()
 
+    assert finished.is_set()
     assert [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING] == []
 
 
-async def test_resume_after_client_closes_its_sse_stream_continues_live(caplog: pytest.LogCaptureFixture) -> None:
-    """A stateful client that dropped a request stream resumes it with Last-Event-ID and gets the rest live."""
-    sent_second = asyncio.Event()
+async def test_tool_runs_to_completion_when_the_client_leaves_before_the_stream_opens(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The client gives up while the response waits: the stream then fails to open, and the request still ends."""
+    interval = 0.2
+    monkeypatch.setattr(EventSourceResponse, "DEFAULT_PING_INTERVAL", interval)
+    entered = asyncio.Event()
     release = asyncio.Event()
+    handled = asyncio.Event()
+    finished = asyncio.Event()
     requests: list[web.Request] = []
-    mcp = AiohttpMCP(event_store=InMemoryEventStore())
+    mcp = AiohttpMCP()
 
     @mcp.tool()
-    async def chatty() -> str:
-        """Notify in steps"""
+    async def slow() -> str:
+        """Finish once released"""
         ctx = mcp.get_context()
         assert ctx.request is not None
         requests.append(ctx.request)
-        await ctx.info("one")
-        await wait_for_disconnect(requests[0])
-        await ctx.info("two")
-        sent_second.set()
+        entered.set()
         await release.wait()
-        await ctx.info("three")
+        finished.set()
         return "done"
 
-    app_builder = AppBuilder(mcp=mcp, path=TEST_PATH, stateless=False, json_response=False)
-    headers = {"Accept": f"{CONTENT_TYPE_JSON}, {CONTENT_TYPE_SSE}", MCP_PROTOCOL_VERSION_HEADER: "2025-11-25"}
-    async with run_on_default_runner(app_builder.build(), TEST_PATH) as url, ClientSession() as session:
-        init = await session.post(
-            url,
-            json={
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": "2025-11-25",
-                    "capabilities": {},
-                    "clientInfo": {"name": "t", "version": "1"},
-                },
-            },
-            headers=headers,
-        )
-        headers[MCP_SESSION_ID_HEADER] = init.headers[MCP_SESSION_ID_HEADER]
-        await init.read()
-        call = await session.post(
-            url,
-            json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "chatty", "arguments": {}}},
-            headers=headers,
-        )
-        first_event_id = None
-        async for raw_line in call.content:
-            line = raw_line.decode().strip()
-            if line.startswith("id: "):
-                first_event_id = line.removeprefix("id: ")
-                break
-        assert first_event_id is not None
-        call.close()
-
+    app = build_mcp_app(mcp, path=TEST_PATH)
+    app.middlewares.append(marking_handled(handled))
+    async with run_on_default_runner(app, TEST_PATH) as url, ClientSession() as session:
+        posting = asyncio.create_task(session.post(url, json=tools_call("slow"), headers=rpc_headers(None)))
         async with asyncio.timeout(5.0):
-            await sent_second.wait()
-            # The server notices the disconnect only when it writes "two" to the closed stream
-            transport = next(iter(app_builder._session_manager._server_instances.values()))
-            while "2" in transport._request_streams:
-                await asyncio.sleep(0.01)
-            resumed = await session.get(url, headers={**headers, "Last-Event-ID": first_event_id})
-            assert resumed.status == HTTPStatus.OK
+            await entered.wait()
+            posting.cancel()
+            await wait_for_disconnect(requests[0])
+            # The interval passes after the disconnect: the stream fails to open
+            await asyncio.sleep(interval * 2)
             release.set()
-            body = await resumed.text()
+            await handled.wait()
 
-    assert (sse_messages(body), [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]) == (
-        [
-            log_message("two"),
-            log_message("three"),
-            {"jsonrpc": "2.0", "id": 2, "result": {"content": [{"type": "text", "text": "done"}], "isError": False}},
-        ],
-        [],
+    assert finished.is_set()
+    assert [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING] == []
+
+
+async def test_tool_runs_to_completion_when_the_client_stalls(caplog: pytest.LogCaptureFixture) -> None:
+    """aiohttp-sse raises TimeoutError and aborts the connection when a write outlasts its send timeout."""
+    finished = asyncio.Event()
+    mcp = build_notifying_mcp(finished)
+
+    async def stalled(self: EventSourceResponse, *args: Any, **kwargs: Any) -> None:
+        raise TimeoutError
+
+    app = build_mcp_app(mcp, path=TEST_PATH)
+    with patch.object(EventSourceResponse, "send", stalled):
+        async with TestClient(TestServer(app)) as http:
+            response = await http.post(TEST_PATH, json=tools_call("notifying"), headers=rpc_headers(None))
+            body = await response.text()
+
+    assert (finished.is_set(), response.status, sse_messages(body)) == (True, HTTPStatus.OK, [])
+    assert [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING] == []
+
+
+@pytest.mark.parametrize("notify_first", [True, False])
+async def test_nothing_follows_the_response(notify_first: bool) -> None:
+    """A task the tool leaves running sends nothing after the response, and its notifications never raise, whether
+    the response ends an SSE stream or goes out as JSON.
+
+    2026-07-28, Streamable HTTP, Receiving Messages: "The final JSON-RPC _response_ **SHOULD** terminate the
+    stream." 2025-11-25, Streamable HTTP, Sending Messages, item 6: "After the JSON-RPC _response_ has been sent,
+    the server **SHOULD** terminate the SSE stream."
+    """
+    answered = asyncio.Event()
+    outcomes: list[str] = []
+    tasks: list[asyncio.Task[None]] = []
+    mcp = AiohttpMCP()
+
+    async def notify(ctx: Context, wait: asyncio.Event | None) -> None:
+        if wait is not None:
+            await wait.wait()
+        try:
+            await ctx.info("late")
+            outcomes.append("dropped")
+        except Exception as e:
+            outcomes.append(f"raised {type(e).__name__}")
+
+    @mcp.tool()
+    async def spawn(ctx: Context) -> str:
+        """Leave two tasks behind: one notifies at once, one after the client has the response"""
+        if notify_first:
+            await ctx.info("first")
+        tasks.append(asyncio.create_task(notify(ctx, None)))
+        tasks.append(asyncio.create_task(notify(ctx, answered)))
+        return "done"
+
+    send = EventSourceResponse.send
+
+    async def yielding_send(self: EventSourceResponse, *args: Any, **kwargs: Any) -> None:
+        # A write that yields, as one to a slow client does: the task notifying at once runs while the response
+        # is being written
+        await asyncio.sleep(0)
+        await send(self, *args, **kwargs)
+
+    app = build_mcp_app(mcp, path=TEST_PATH)
+    with patch.object(EventSourceResponse, "send", yielding_send):
+        async with run_on_default_runner(app, TEST_PATH) as url, ClientSession() as session:
+            response = await session.post(url, json=tools_call("spawn"), headers=rpc_headers(None))
+            messages = await response_messages(response)
+            answered.set()
+            async with asyncio.timeout(5.0):
+                await asyncio.gather(*tasks)
+
+    result = {"jsonrpc": "2.0", "id": 1, "result": DONE}
+    expected = (CONTENT_TYPE_SSE, [log_message("first"), result]) if notify_first else (CONTENT_TYPE_JSON, [result])
+    assert (response.content_type, messages) == expected
+    assert outcomes == ["dropped", "dropped"]
+
+
+@pytest.mark.parametrize("protocol_version", [None, "2026-07-28"])
+@pytest.mark.parametrize(("text", "last"), [("done", "result"), ("\ud800", "error")])
+async def test_response_follows_a_notification_waiting_for_the_stream(
+    protocol_version: str | None, text: str, last: str
+) -> None:
+    """A task's notification waits for the stream to open, and the tool returns once it has opened: the response,
+    or the error that replaces a result that cannot be serialized, still comes last. A second task's notification,
+    queued behind the first, is dropped once the response is decided.
+
+    2026-07-28, Streamable HTTP, Receiving Messages: "The final JSON-RPC _response_ **SHOULD** terminate the
+    stream." The tool wakes before the waiting sender does, and writes its response at once unless the writes are
+    serialized.
+    """
+    prepared = asyncio.Event()
+    prepare = EventSourceResponse.prepare
+    tasks: list[asyncio.Task[None]] = []
+    mcp = AiohttpMCP()
+
+    async def signalling_prepare(self: EventSourceResponse, request: web.Request) -> Any:
+        writer = await prepare(self, request)
+        prepared.set()
+        return writer
+
+    @mcp.tool()
+    async def race(ctx: Context) -> str:
+        """Notify from two tasks, and return once the stream has opened"""
+        tasks.append(asyncio.create_task(ctx.info("first")))
+        tasks.append(asyncio.create_task(ctx.info("second")))
+        await prepared.wait()
+        return text
+
+    params = rpc_params(protocol_version, {"name": "race", "arguments": {}})
+    if "_meta" in params:
+        params["_meta"][LOG_LEVEL_META_KEY] = "info"
+    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
+    app = build_mcp_app(mcp, path=TEST_PATH)
+    with patch.object(EventSourceResponse, "prepare", signalling_prepare):
+        async with TestClient(TestServer(app)) as http:
+            response = await http.post(TEST_PATH, json=call, headers=rpc_headers(protocol_version, call))
+            messages = await response_messages(response)
+            await asyncio.gather(*tasks)
+
+    # A log message by its text, the response by its kind
+    kinds = [
+        message["params"]["data"] if "method" in message else ("error" if "error" in message else "result")
+        for message in messages
+    ]
+    assert kinds == ["first", last]
+
+
+@pytest.mark.parametrize("protocol_version", [None, "2026-07-28"])
+@pytest.mark.parametrize("from_a_task", [False, True], ids=["awaited", "gathered"])
+@pytest.mark.parametrize(
+    "eager",
+    [
+        False,
+        pytest.param(
+            True,
+            marks=pytest.mark.skipif(sys.version_info < (3, 12), reason="asyncio.eager_task_factory is 3.12+"),
+        ),
+    ],
+    ids=["lazy", "eager"],
+)
+async def test_response_prepare_hook_that_logs_does_not_block_the_stream(
+    protocol_version: str | None, from_a_task: bool, eager: bool
+) -> None:
+    """An ``on_response_prepare`` hook runs while the stream opens, in the request's context: a log message it
+    sends, itself or from a task it starts, is dropped, since the stream it would go on is not open yet, instead
+    of waiting for that stream. With an eager task factory the opening runs before the server holds its task."""
+    hooked: list[str] = []
+
+    async def log_on_prepare(request: web.Request, response: web.StreamResponse) -> None:
+        if isinstance(response, EventSourceResponse):
+            ctx = get_current_context()
+            if from_a_task:
+                await asyncio.gather(ctx.info("preparing"))
+            else:
+                await ctx.info("preparing")
+            hooked.append("preparing")
+
+    params = rpc_params(protocol_version, {"name": "notifying", "arguments": {}})
+    if "_meta" in params:
+        params["_meta"][LOG_LEVEL_META_KEY] = "info"
+    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
+    app = build_mcp_app(build_notifying_mcp(), path=TEST_PATH)
+    app.on_response_prepare.append(log_on_prepare)
+    loop = asyncio.get_running_loop()
+    if eager:
+        loop.set_task_factory(asyncio.eager_task_factory)  # type: ignore[attr-defined,unused-ignore]
+    try:
+        async with TestClient(TestServer(app)) as http, asyncio.timeout(2.0):
+            response = await http.post(TEST_PATH, json=call, headers=rpc_headers(protocol_version, call))
+            messages = await response_messages(response)
+    finally:
+        loop.set_task_factory(None)
+
+    *notifications, result = messages
+    assert (hooked, notifications, result["result"]["content"]) == (
+        ["preparing"],
+        [log_message("one"), log_message("two")],
+        DONE["content"],
     )
+
+
+async def test_cancelled_handler_sends_nothing_after_it() -> None:
+    """A middleware's deadline cancels the handler: a task the tool left running then notifies while the connection
+    is still open, and neither opens a stream nor leaves a task behind."""
+    answered = asyncio.Event()
+    tasks: list[asyncio.Task[None]] = []
+    prepared: list[EventSourceResponse] = []
+    prepare = EventSourceResponse.prepare
+    mcp = AiohttpMCP()
+
+    async def counting_prepare(self: EventSourceResponse, request: web.Request) -> Any:
+        prepared.append(self)
+        return await prepare(self, request)
+
+    async def late(ctx: Context) -> None:
+        await answered.wait()
+        await ctx.info("late")
+
+    @mcp.tool()
+    async def slow(ctx: Context) -> str:
+        """Leave a task behind, then outlast the deadline"""
+        tasks.append(asyncio.create_task(late(ctx)))
+        await asyncio.sleep(10)
+        return "done"
+
+    @web.middleware
+    async def deadline(
+        request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
+    ) -> web.StreamResponse:
+        try:
+            async with asyncio.timeout(0.05):
+                return await handler(request)
+        except TimeoutError:
+            return web.Response(status=HTTPStatus.GATEWAY_TIMEOUT)
+
+    app = build_mcp_app(mcp, path=TEST_PATH)
+    app.middlewares.append(deadline)
+    with patch.object(EventSourceResponse, "prepare", counting_prepare):
+        async with TestClient(TestServer(app)) as http:
+            response = await http.post(TEST_PATH, json=tools_call("slow"), headers=rpc_headers(None))
+            await response.read()
+            before = asyncio.all_tasks()
+            answered.set()
+            await asyncio.gather(*tasks)
+            idle = await no_task_left(before)
+
+    assert (response.status, prepared, idle) == (HTTPStatus.GATEWAY_TIMEOUT, [], True)
+
+
+async def test_handler_cancelled_as_the_tool_returns_stops_the_pings() -> None:
+    """Cancellation that reaches the handler as the tool returns, once a notification has opened the stream, still
+    stops the stream's pings. The tool runs in a task of its own (#180), so the cancel reaches the handler while it
+    waits for that task, before the response is written."""
+    mcp = AiohttpMCP()
+    # The handler's task: the tool runs in a task of its own (#180)
+    handlers: list[asyncio.Task[Any]] = []
+
+    @mcp.tool()
+    async def notify_and_cancel(ctx: Context) -> str:
+        """Open the stream, then have the handler cancelled at its next suspension"""
+        await ctx.info("first")
+        asyncio.get_running_loop().call_soon(handlers[0].cancel)
+        return "done"
+
+    @web.middleware
+    async def record_handler(
+        request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
+    ) -> web.StreamResponse:
+        task = asyncio.current_task()
+        assert task is not None
+        handlers.append(task)
+        return await handler(request)
+
+    app = build_mcp_app(mcp, path=TEST_PATH)
+    app.middlewares.append(record_handler)
+    async with TestClient(TestServer(app)) as http:
+        before = asyncio.all_tasks()
+        with contextlib.suppress(ClientPayloadError):
+            response = await http.post(TEST_PATH, json=tools_call("notify_and_cancel"), headers=rpc_headers(None))
+            await response.read()
+        idle = await no_task_left(before)
+
+    assert idle
+
+
+async def test_notification_that_cannot_be_serialized_fails_the_tool() -> None:
+    """A lone surrogate has no UTF-8 encoding: the error reaches the tool, which fails without opening the stream."""
+    mcp = AiohttpMCP()
+
+    @mcp.tool()
+    async def bad_note(ctx: Context) -> str:
+        """Log a string JSON cannot encode"""
+        await ctx.info("\ud800")
+        return "unreachable"
+
+    app = build_mcp_app(mcp, path=TEST_PATH)
+    async with TestClient(TestServer(app)) as http:
+        response = await http.post(TEST_PATH, json=tools_call("bad_note"), headers=rpc_headers(None))
+        message = await response.json()
+
+    assert (response.status, message["id"], message["result"]["isError"]) == (HTTPStatus.OK, 1, True)
+
+
+def method_not_found(method: str) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": 1, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+
+
+class TestResponseWaitsForHandler:
+    """A response waits for the request's first message, so its status can follow the result (ADR 0002)."""
+
+    @pytest.mark.parametrize("json_response", [False, True])
+    @pytest.mark.parametrize("method", ["no/such/method", "ping", "logging/setLevel"])
+    async def test_modern_unknown_method_gets_404(self, method: str, json_response: bool) -> None:
+        """2026-07-28, Streamable HTTP, Protocol Version Header: "If the server does not implement the requested RPC
+        method, it **MUST** respond with `404 Not Found` and a JSON-RPC error with code `-32601`". Key Changes, Major
+        changes, item 5: "Remove `ping`, `logging/setLevel`, and `notifications/roots/list_changed`"."""
+        app = build_mcp_app(AiohttpMCP(), path=TEST_PATH, json_response=json_response)
+        call = {"jsonrpc": "2.0", "id": 1, "method": method, "params": rpc_params("2026-07-28", {})}
+        async with TestClient(TestServer(app)) as http:
+            response = await http.post(TEST_PATH, json=call, headers=rpc_headers("2026-07-28", call))
+            body = await response.json()
+
+        assert (response.status, response.content_type, body) == (
+            HTTPStatus.NOT_FOUND,
+            CONTENT_TYPE_JSON,
+            method_not_found(method),
+        )
+
+    @pytest.mark.parametrize("json_response", [False, True])
+    @pytest.mark.parametrize("protocol_version", [None, "2025-06-18", "2025-11-25"])
+    async def test_legacy_unknown_method_gets_200(self, protocol_version: str | None, json_response: bool) -> None:
+        """Legacy revisions tie no HTTP status to a JSON-RPC error code."""
+        app = build_mcp_app(AiohttpMCP(), path=TEST_PATH, json_response=json_response)
+        async with TestClient(TestServer(app)) as http:
+            response = await http.post(
+                TEST_PATH,
+                json={"jsonrpc": "2.0", "id": 1, "method": "server/discover"},
+                headers=rpc_headers(protocol_version),
+            )
+            body = await response.json()
+
+        assert (response.status, response.content_type, body) == (
+            HTTPStatus.OK,
+            CONTENT_TYPE_JSON,
+            method_not_found("server/discover"),
+        )
+
+    @pytest.mark.parametrize("json_response", [False, True])
+    @pytest.mark.parametrize("protocol_version", [None, "2025-06-18", "2025-11-25"])
+    async def test_legacy_ping_gets_its_result(self, protocol_version: str | None, json_response: bool) -> None:
+        app = build_mcp_app(AiohttpMCP(), path=TEST_PATH, json_response=json_response)
+        async with TestClient(TestServer(app)) as http:
+            response = await http.post(
+                TEST_PATH, json={"jsonrpc": "2.0", "id": 1, "method": "ping"}, headers=rpc_headers(protocol_version)
+            )
+            body = await response.json()
+
+        assert (response.status, body) == (HTTPStatus.OK, {"jsonrpc": "2.0", "id": 1, "result": {}})
+
+    @pytest.mark.parametrize("protocol_version", [None, "2026-07-28"])
+    async def test_notification_opens_the_stream(self, protocol_version: str | None) -> None:
+        app = build_mcp_app(build_notifying_mcp(), path=TEST_PATH)
+        params = rpc_params(protocol_version, {"name": "notifying", "arguments": {}})
+        if "_meta" in params:
+            # A 2026-07-28 request gets log messages only when it names a level
+            params["_meta"][LOG_LEVEL_META_KEY] = "info"
+        call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
+        async with TestClient(TestServer(app)) as http:
+            response = await http.post(TEST_PATH, json=call, headers=rpc_headers(protocol_version, call))
+            messages = await response_messages(response)
+
+        assert (response.status, response.content_type, [message.get("method") for message in messages]) == (
+            HTTPStatus.OK,
+            CONTENT_TYPE_SSE,
+            ["notifications/message", "notifications/message", None],
+        )
+
+    @pytest.mark.usefixtures("short_interval")
+    async def test_silent_request_opens_the_stream_after_the_interval(self) -> None:
+        """A tool that sends nothing within the interval gets an SSE stream, then its result on it."""
+        release = asyncio.Event()
+        mcp = AiohttpMCP()
+
+        @mcp.tool()
+        async def slow() -> str:
+            """Finish once released, without a notification"""
+            await release.wait()
+            return "done"
+
+        app = build_mcp_app(mcp, path=TEST_PATH)
+        async with TestClient(TestServer(app)) as http:
+            async with asyncio.timeout(5.0):
+                # The headers arrive while the tool still waits
+                response = await http.post(TEST_PATH, json=tools_call("slow"), headers=rpc_headers(None))
+            release.set()
+            messages = await response_messages(response)
+
+        assert (response.status, response.content_type, messages) == (
+            HTTPStatus.OK,
+            CONTENT_TYPE_SSE,
+            [{"jsonrpc": "2.0", "id": 1, "result": DONE}],
+        )
+
+    async def test_cancelled_sender_does_not_cancel_the_stream(self) -> None:
+        """A task that notifies and is cancelled while the stream opens leaves the stream to the other messages."""
+        mcp = AiohttpMCP()
+
+        @mcp.tool()
+        async def racy(ctx: Context) -> str:
+            """Notify from a task cancelled while the stream opens"""
+            side = asyncio.ensure_future(ctx.info("side"))
+            # The task starts opening the stream and waits for it
+            await asyncio.sleep(0)
+            side.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await side
+            return "done"
+
+        app = build_mcp_app(mcp, path=TEST_PATH)
+        async with TestClient(TestServer(app)) as http:
+            response = await http.post(TEST_PATH, json=tools_call("racy"), headers=rpc_headers(None))
+            messages = await response_messages(response)
+
+        assert (response.status, response.content_type, messages[-1]) == (
+            HTTPStatus.OK,
+            CONTENT_TYPE_SSE,
+            {"jsonrpc": "2.0", "id": 1, "result": DONE},
+        )
+
+    async def test_dispatch_delayed_past_the_interval_still_gets_404(self, short_interval: float) -> None:
+        """A busy event loop can delay dispatch: the interval starts only once the dispatcher has found the method."""
+        mcp = AiohttpMCP()
+        handle_request = mcp.server.handle_request
+
+        async def delayed(*args: Any, **kwargs: Any) -> Any:
+            await asyncio.sleep(short_interval * 4)
+            return await handle_request(*args, **kwargs)
+
+        app = build_mcp_app(mcp, path=TEST_PATH)
+        call = {"jsonrpc": "2.0", "id": 1, "method": "ping", "params": rpc_params("2026-07-28", {})}
+        with patch.object(mcp.server, "handle_request", delayed):
+            async with TestClient(TestServer(app)) as http:
+                response = await http.post(TEST_PATH, json=call, headers=rpc_headers("2026-07-28", call))
+                body = await response.json()
+
+        assert (response.status, body) == (HTTPStatus.NOT_FOUND, method_not_found("ping"))
+
+
+class TestResponseThatCannotBeSerialized:
+    """A lone surrogate has no UTF-8 encoding, so a result that carries one cannot be sent as it is."""
+
+    async def test_before_the_response_starts_gets_500(self) -> None:
+        mcp = AiohttpMCP()
+
+        @mcp.tool()
+        async def bad_result() -> str:
+            """Return a string JSON cannot encode"""
+            return "\ud800"
+
+        app = build_mcp_app(mcp, path=TEST_PATH)
+        async with TestClient(TestServer(app)) as http:
+            response = await http.post(TEST_PATH, json=tools_call("bad_result"), headers=rpc_headers(None))
+            body = await response.json()
+
+        assert (response.status, response.content_type, body["id"], body["error"]["code"]) == (
+            HTTPStatus.INTERNAL_SERVER_ERROR,
+            CONTENT_TYPE_JSON,
+            1,
+            -32603,
+        )
+
+    async def test_after_the_stream_opened_ends_it_with_an_error(self) -> None:
+        mcp = AiohttpMCP()
+
+        @mcp.tool()
+        async def bad_result(ctx: Context) -> str:
+            """Notify, then return a string JSON cannot encode"""
+            await ctx.info("one")
+            return "\ud800"
+
+        app = build_mcp_app(mcp, path=TEST_PATH)
+        async with TestClient(TestServer(app)) as http:
+            response = await http.post(TEST_PATH, json=tools_call("bad_result"), headers=rpc_headers(None))
+            *notifications, last = await response_messages(response)
+
+        assert (response.status, response.content_type, notifications) == (
+            HTTPStatus.OK,
+            CONTENT_TYPE_SSE,
+            [log_message("one")],
+        )
+        assert (last["id"], last["error"]["code"]) == (1, -32603)
+
+
+@pytest.mark.parametrize("json_response", [False, True])
+@pytest.mark.parametrize("middleware", STALE_CANCEL_COUNT_MIDDLEWARES)
+async def test_cancel_count_left_by_a_middleware_does_not_change_the_response(
+    middleware: Middleware, json_response: bool
+) -> None:
+    """A middleware may leave the handler's task with a cancel count that is not the handler's, as a TaskGroup that
+    handled a child's failure does on Python 3.11: the request still gets its notifications and its result, and the
+    stream ends cleanly."""
+    app = build_mcp_app(build_notifying_mcp(), path=TEST_PATH, json_response=json_response)
+    app.middlewares.append(middleware)
+    async with TestClient(TestServer(app)) as http, asyncio.timeout(5.0):
+        response = await http.post(TEST_PATH, json=tools_call("notifying"), headers=rpc_headers(None))
+        # Reads to the end: a stream cut short raises here
+        messages = await response_messages(response)
+
+    result = {"jsonrpc": "2.0", "id": 1, "result": DONE}
+    expected = [result] if json_response else [log_message("one"), log_message("two"), result]
+    assert (response.status, messages) == (HTTPStatus.OK, expected)
