@@ -8,7 +8,7 @@ import json
 import logging
 import sys
 from collections.abc import Callable, Iterable, Sequence
-from typing import Annotated, Any, Literal, cast
+from typing import Annotated, Any, Literal, TypedDict, cast
 
 import pytest
 import typing_extensions
@@ -682,11 +682,34 @@ async def test_annotated_metadata_shapes_the_schema_of_a_forward_reference() -> 
     registry.register_tool(own_typed_dict_tool("OnlyHere", annotation))
 
     tools = await registry.list_tools("2026-07-28")
-    only_here = own_typed_dict_tool("OnlyHere", annotation).__globals__["OnlyHere"]
-    resolved: Any = Annotated[only_here, Field(description="A note")]
-    expected = TypeAdapter(resolved).json_schema(mode="serialization")
-    assert tools[0].outputSchema == expected
-    assert expected["description"] == "A note"
+    assert tools[0].outputSchema == {
+        "$defs": {"OnlyHere": text_schema("OnlyHere")},
+        "$ref": "#/$defs/OnlyHere",
+        "description": "A note",
+    }
+
+
+@pytest.mark.skipif(sys.version_info >= (3, 12), reason="pydantic takes typing.TypedDict from Python 3.12")
+@pytest.mark.parametrize("version", ["2025-11-25", "2026-07-28"])
+async def test_forward_reference_to_a_typing_typed_dict_before_python_3_12_has_no_output_schema(
+    version: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    namespace: dict[str, Any] = {"Annotated": Annotated, "TypedDict": TypedDict}
+    exec(
+        "class TextContent(TypedDict):\n"
+        "    text: str\n"
+        "\n"
+        "async def own() -> Annotated['TextContent', 'note']:\n"
+        "    return {'text': 'hi'}\n",
+        namespace,
+    )
+    registry = Registry()
+    registry.register_tool(namespace["own"])
+
+    tools = await registry.list_tools(version)
+    assert tools[0].outputSchema is None
+    assert await registry.call_tool_result("own", {}, version) == {"content": [TextContent(text='{"text": "hi"}')]}
+    assert "typing_extensions.TypedDict" in caplog.text
 
 
 @pytest.mark.parametrize("version", ["2025-11-25", "2026-07-28"])

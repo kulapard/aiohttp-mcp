@@ -618,10 +618,9 @@ def _returns_content_blocks(return_type: Any, core_schema: Mapping[str, Any]) ->
     """Whether a tool's return type is a content block, or a list, sequence or union that holds one, however spelled.
 
     The resolved return type decides where it can be read, and a class always decides: that holds
-    when a validator or a pydantic release before 2.4 wraps the model in its core schema, and when
-    the tool's own class shares a content block's name, which pydantic may resolve in this module
-    instead. Anything else, such as a generic type alias or a forward reference inside an alias,
-    is settled by pydantic's core schema.
+    when a validator or a pydantic release before 2.4 wraps the model in its core schema. Anything
+    else, such as a generic type alias or a forward reference inside an alias, is settled by
+    pydantic's core schema.
     """
     if _holds_content_block(return_type, set()):
         return True
