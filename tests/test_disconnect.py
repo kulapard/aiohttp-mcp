@@ -23,9 +23,9 @@ import pytest
 from aiohttp import ClientSession, web
 from yarl import URL
 
-from aiohttp_mcp import AiohttpMCP, AppBuilder, Context, build_mcp_app, streamable_http_manager
+from aiohttp_mcp import AiohttpMCP, AppBuilder, Context, build_mcp_app, setup_mcp_subapp, streamable_http_manager
 
-from .utils import rpc_headers, rpc_params, run_on_default_runner
+from .utils import no_task_left, rpc_headers, rpc_params, run_on_default_runner
 
 TEST_PATH = "/mcp"
 MODERN = "2026-07-28"
@@ -42,7 +42,7 @@ class Tool:
         self.finished = asyncio.Event()
 
 
-def build_app(tool: Tool, handled: asyncio.Event, *, json_response: bool) -> web.Application:
+def waiting_mcp(tool: Tool) -> AiohttpMCP:
     mcp = AiohttpMCP()
 
     @mcp.tool()
@@ -59,6 +59,10 @@ def build_app(tool: Tool, handled: asyncio.Event, *, json_response: bool) -> web
         tool.finished.set()
         return "done"
 
+    return mcp
+
+
+def build_app(tool: Tool, handled: asyncio.Event, *, json_response: bool) -> web.Application:
     @web.middleware
     async def mark_handled(
         request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
@@ -68,7 +72,7 @@ def build_app(tool: Tool, handled: asyncio.Event, *, json_response: bool) -> web
         finally:
             handled.set()
 
-    app = AppBuilder(mcp=mcp, path=TEST_PATH, json_response=json_response).build()
+    app = AppBuilder(mcp=waiting_mcp(tool), path=TEST_PATH, json_response=json_response).build()
     app.middlewares.append(mark_handled)
     return app
 
@@ -93,6 +97,12 @@ async def calling_the_tool(url: str, protocol_version: str) -> AsyncIterator[Non
         await writer.wait_closed()
 
 
+async def wait_until_entered(tool: Tool) -> None:
+    """A request refused before the tool runs fails the test instead of hanging it."""
+    async with asyncio.timeout(5.0):
+        await tool.entered.wait()
+
+
 @pytest.fixture(autouse=True)
 def check_often(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(streamable_http_manager, "CONNECTION_CHECK_INTERVAL", 0.05)
@@ -102,7 +112,7 @@ async def disconnect_during_tool(url: str, protocol_version: str, tool: Tool) ->
     """Call the tool, and close the connection once it runs: before the response starts in JSON mode, mid-stream
     in SSE mode."""
     async with calling_the_tool(url, protocol_version):
-        await tool.entered.wait()
+        await wait_until_entered(tool)
 
 
 def warnings_logged(caplog: pytest.LogCaptureFixture) -> list[str]:
@@ -119,11 +129,13 @@ async def test_modern_request_is_cancelled_when_the_client_disconnects(
     app = build_app(tool, handled, json_response=json_response)
 
     async with run_on_default_runner(app, TEST_PATH, handler_cancellation=handler_cancellation) as url:
+        before = asyncio.all_tasks()
         await disconnect_during_tool(url, MODERN, tool)
         async with asyncio.timeout(5.0):
             await handled.wait()
         # The handler ends only once the tool has stopped, so nothing of the request runs on
         assert tool.cancelled.is_set()
+        assert await no_task_left(before)
 
     assert warnings_logged(caplog) == []
 
@@ -142,7 +154,7 @@ async def test_modern_request_runs_while_its_client_is_connected(json_response: 
                 headers=rpc_headers(MODERN),
             )
         )
-        await tool.entered.wait()
+        await wait_until_entered(tool)
         await asyncio.sleep(0.2)  # Several connection checks
         tool.release.set()
         async with asyncio.timeout(5.0):
@@ -161,12 +173,15 @@ async def test_legacy_request_runs_on_after_the_client_disconnects(
     app = build_app(tool, handled, json_response=json_response)
 
     async with run_on_default_runner(app, TEST_PATH, handler_cancellation=handler_cancellation) as url:
+        before = asyncio.all_tasks()
         await disconnect_during_tool(url, LEGACY, tool)
         await asyncio.sleep(0.2)  # Several connection checks
         tool.release.set()
         async with asyncio.timeout(5.0):
             await tool.finished.wait()
             await handled.wait()
+        # Including the task of a request that ran on after aiohttp cancelled its handler
+        assert await no_task_left(before)
 
     assert not tool.cancelled.is_set()
     assert warnings_logged(caplog) == []
@@ -174,18 +189,19 @@ async def test_legacy_request_runs_on_after_the_client_disconnects(
 
 @pytest.mark.parametrize("handler_cancellation", [False, True])
 @pytest.mark.parametrize("json_response", [False, True])
-async def test_shutdown_cancels_a_legacy_request_whose_client_is_connected(
-    json_response: bool, handler_cancellation: bool, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize("protocol_version", [MODERN, LEGACY])
+async def test_shutdown_cancels_a_request_whose_client_is_connected(
+    protocol_version: str, json_response: bool, handler_cancellation: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Only a disconnect lets a legacy request run on: a server that shuts down cancels it, as aiohttp cancels the
-    handler after the runner's shutdown_timeout, and no tool outlives the application."""
+    """A server that shuts down cancels a request at every version, as aiohttp cancels the handler after the
+    runner's shutdown_timeout: only a disconnect lets a legacy request run on."""
     tool, handled = Tool(), asyncio.Event()
     app = build_app(tool, handled, json_response=json_response)
 
     async with AsyncExitStack() as client:
         async with run_on_default_runner(app, TEST_PATH, handler_cancellation=handler_cancellation) as url:
-            await client.enter_async_context(calling_the_tool(url, LEGACY))
-            await tool.entered.wait()
+            await client.enter_async_context(calling_the_tool(url, protocol_version))
+            await wait_until_entered(tool)
         # The client is still connected. aiohttp cancels the handler without waiting for it
         async with asyncio.timeout(5.0):
             await tool.cancelled.wait()
@@ -198,21 +214,27 @@ async def test_shielded_work_of_a_cancelled_request_finishes(caplog: pytest.LogC
     """The README's pattern for work that must finish: the tool is cancelled, the shielded work is not."""
     tool, saved = Tool(), asyncio.Event()
     mcp = AiohttpMCP()
+    background_tasks: set[asyncio.Task[str]] = set()
 
-    async def save() -> None:
+    async def save_order(item: str) -> str:
         await tool.release.wait()
         saved.set()
+        return "1"
 
     @mcp.tool()
     async def waiting() -> str:
         """Save, even if the client goes away"""
         tool.entered.set()
         try:
-            await asyncio.shield(save())
+            # README, Cancellation
+            save = asyncio.create_task(save_order("book"))
+            background_tasks.add(save)
+            save.add_done_callback(background_tasks.discard)
+            order_id = await asyncio.shield(save)
         except asyncio.CancelledError:
             tool.cancelled.set()
             raise
-        return "saved"
+        return f"Order {order_id} placed"
 
     app = build_mcp_app(mcp, path=TEST_PATH)
     async with run_on_default_runner(app, TEST_PATH) as url:
@@ -222,5 +244,68 @@ async def test_shielded_work_of_a_cancelled_request_finishes(caplog: pytest.LogC
         tool.release.set()
         async with asyncio.timeout(5.0):
             await saved.wait()
+        await asyncio.sleep(0)  # The done callback
+        assert background_tasks == set()
 
+    assert warnings_logged(caplog) == []
+
+
+@pytest.mark.parametrize("json_response", [False, True])
+async def test_application_cancels_a_legacy_request_whose_client_has_gone(json_response: bool) -> None:
+    """On the default runner a disconnect cancels no handler, so a later cancel comes from the application, such
+    as a middleware's timeout, and reaches the tool, as it does while the client is connected."""
+    tool, handled = Tool(), asyncio.Event()
+    app = build_app(tool, handled, json_response=json_response)
+    deadlines: list[asyncio.Timeout] = []
+
+    @web.middleware
+    async def deadline(
+        request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
+    ) -> web.StreamResponse:
+        async with asyncio.timeout(None) as timeout:
+            deadlines.append(timeout)
+            return await handler(request)
+
+    app.middlewares.append(deadline)
+
+    async with run_on_default_runner(app, TEST_PATH) as url:
+        await disconnect_during_tool(url, LEGACY, tool)
+        await asyncio.sleep(0.2)  # Several connection checks: the server has seen the client go
+        deadlines[0].reschedule(asyncio.get_running_loop().time())
+        async with asyncio.timeout(5.0):
+            await tool.cancelled.wait()
+            await handled.wait()
+
+
+@pytest.mark.parametrize("handler_cancellation", [False, True])
+@pytest.mark.parametrize("subapp", [False, True])
+async def test_shutdown_cancels_a_legacy_request_left_running_before_the_application_cleans_up(
+    subapp: bool, handler_cancellation: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A legacy request runs on after a disconnect, but not past shutdown: it is cancelled before the
+    application's own clean-up runs, so its tool never uses a resource that clean-up has closed."""
+    tool = Tool()
+    mcp = waiting_mcp(tool)
+    cancelled_before_cleanup: list[bool] = []
+
+    async def resource(app: web.Application) -> AsyncIterator[None]:
+        yield
+        cancelled_before_cleanup.append(tool.cancelled.is_set())
+
+    if subapp:
+        app = web.Application()
+        setup_mcp_subapp(app, mcp, prefix=TEST_PATH)
+    else:
+        app = build_mcp_app(mcp, path=TEST_PATH)
+    app.cleanup_ctx.append(resource)
+    before = asyncio.all_tasks()
+
+    async with run_on_default_runner(app, TEST_PATH, handler_cancellation=handler_cancellation) as url:
+        await disconnect_during_tool(url, LEGACY, tool)
+        await asyncio.sleep(0.2)  # Several connection checks
+        assert not tool.cancelled.is_set()
+
+    assert cancelled_before_cleanup == [True]
+    # A handler aiohttp no longer tracks ends shortly after, once its request has stopped
+    assert await no_task_left(before)
     assert warnings_logged(caplog) == []

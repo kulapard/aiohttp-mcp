@@ -161,7 +161,11 @@ async def place_order(item: str) -> str:
 
 A sync tool (`def` instead of `async def`) cannot be interrupted: it runs in the event loop until it returns, and its result is dropped.
 
-A request at an earlier version (2025-11-25, 2025-06-18, 2025-03-26) runs to completion after its client disconnects, since those revisions say a disconnect is not a cancellation; what it sends after the disconnect is dropped. Both hold under aiohttp's `handler_cancellation=True`, which cancels the handler when the client disconnects: a 2026-07-28 request is cancelled with it, an earlier one runs on. When the server shuts down while a client is still connected, aiohttp cancels the handler and the request with it, at every version.
+A request at an earlier version (2025-11-25, 2025-06-18, 2025-03-26) runs to completion after its client disconnects, since those revisions say a disconnect is not a cancellation; what it sends after the disconnect is dropped. Both hold under aiohttp's `handler_cancellation=True`, which cancels the handler when the client disconnects: a 2026-07-28 request is cancelled with it, an earlier one runs on. Any other cancel of the handler, such as a timeout in the application's middleware, cancels the request at every version; one that comes less than a second after the client has gone is taken for the disconnect.
+
+A shutdown cancels every request still running, at every version: aiohttp cancels the handlers whose clients are still connected, and the application's clean-up then cancels the requests that ran on after their client had gone, before the application's own `on_cleanup` and `cleanup_ctx` run, so a tool never uses a resource they have closed. `build_mcp_app()`, `setup_mcp_subapp()` and `AppBuilder.build()` set this up; an application that routes to `AppBuilder.streamable_http_handler` from its own handler calls `app_builder.cancel_requests_on_cleanup(app)` itself.
+
+A client is gone once its connection is closed, by either side's FIN or RST: a client that half-closes its side and keeps reading counts as gone too. One that vanishes without closing it, such as when its network drops, is noticed only when the operating system reports the connection lost: in SSE mode the stream's pings make that happen sooner than in JSON mode, where nothing is written until the response and only TCP keepalive ends the connection.
 
 ### Context Access
 
