@@ -91,6 +91,7 @@ async def test_streamable_handler_without_initialization() -> None:
     app_builder = AppBuilder(mcp=mcp, path=TEST_PATH)
 
     mock_request = MagicMock(spec=web.Request)
+    mock_request.headers = {}  # no Origin: past the Origin check
 
     with pytest.raises(RuntimeError, match="Task group is not initialized"):
         await app_builder.streamable_http_handler(mock_request)

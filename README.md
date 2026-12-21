@@ -109,6 +109,26 @@ The server keeps no state between requests, at every protocol version: it serves
 
 > **Upgrading from 0.7.x:** 1.0 removes stateful mode, with no deprecation period. Drop `stateless` from `build_mcp_app()`, `setup_mcp_subapp()` and `AppBuilder`, and `event_store` from `AiohttpMCP`, and stop importing `EventStore`; the 1.0 release candidates' `session_idle_timeout` and `InMemoryEventStore` are gone too. In 0.7.x the Streamable HTTP transport was stateful unless given `stateless=True`, so an application that chose it without that argument loses its sessions as well. An application that needs sessions stays on 0.7.x, which gets security fixes only, for six months after 1.0.0.
 
+### Allowed Origins
+
+The server checks the `Origin` header of every request before anything else, as MCP's Streamable HTTP transport requires against DNS rebinding: a web page that rebinds its own domain to `127.0.0.1` could otherwise call a server on your machine. A request whose `Origin` is not allowed gets `403 Forbidden` with a JSON-RPC error without an `id`. A request without `Origin`, as non-browser clients such as the official `mcp` client send it, always passes.
+
+`allowed_origins`, on `build_mcp_app()`, `setup_mcp_subapp()` and `AppBuilder`, decides which origins pass:
+
+| Value | Allowed origins |
+|---|---|
+| `None` (default) | `http` or `https` on `localhost`, `127.0.0.1` and `[::1]`, any port |
+| a list | exactly those origins, such as `["https://app.example.com"]` |
+| a list with `"*"` | any origin, for a server whose proxy already checks it |
+
+A browser app on another domain, or served by the same application, must be listed: its pages send `Origin` on a `POST`, and the server does not accept an origin because it equals the `Host` header, since under DNS rebinding both name the attacker's domain. Write each origin as the browser sends it, `scheme://host` with a port only when it is not the default, and no trailing slash. `Origin: null`, which sandboxed pages and `file://` documents send, passes only with `"*"`.
+
+```python
+app = build_mcp_app(mcp, path="/mcp", allowed_origins=["https://app.example.com"])
+```
+
+The check does not add CORS headers: a browser app on another origin needs the application to answer CORS preflight and set `Access-Control-Allow-Origin`, for example with [aiohttp-cors](https://github.com/aio-libs/aiohttp-cors).
+
 ### Protocol 2026-07-28
 
 The official `mcp` client in its default `auto` mode asks the server for `server/discover` and, when it answers, uses 2026-07-28 for the whole connection. This affects deployments in three ways:
