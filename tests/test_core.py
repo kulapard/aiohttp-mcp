@@ -366,20 +366,33 @@ def test_version_that_is_not_a_string_raises_at_construction() -> None:
         AiohttpMCP(version=version)
 
 
-async def test_three_positionals_and_every_keyword(caplog: pytest.LogCaptureFixture) -> None:
+@pytest.mark.parametrize(
+    ("resources", "tools", "prompts", "warning"),
+    [
+        (True, False, False, "Resource 'weather://forecast' is already registered, overwriting"),
+        (False, True, False, "Tool 'forecast' is already registered, overwriting"),
+        (False, False, True, "Prompt 'forecast' is already registered, overwriting"),
+    ],
+    ids=["resources", "tools", "prompts"],
+)
+async def test_three_positionals_and_every_keyword(
+    caplog: pytest.LogCaptureFixture, resources: bool, tools: bool, prompts: bool, warning: str
+) -> None:
     """name, instructions and debug stay positional, at the places 0.7.x had them; the rest are keywords.
 
-    The flags differ from each other and debug from its default, so each one shows where it went."""
+    One flag at a time is on, and debug differs from its default, so each one shows where it went."""
     package_logger = logging.getLogger("aiohttp_mcp")
     previous_level = package_logger.level
+    # An earlier test may have left the logger at DEBUG, which would hide a debug that does nothing
+    package_logger.setLevel(logging.WARNING)
     try:
         mcp = AiohttpMCP(
             "weather",
             "Use the tools",
             True,
-            warn_on_duplicate_resources=False,
-            warn_on_duplicate_tools=True,
-            warn_on_duplicate_prompts=False,
+            warn_on_duplicate_resources=resources,
+            warn_on_duplicate_tools=tools,
+            warn_on_duplicate_prompts=prompts,
             version="2.3.4",
         )
         assert package_logger.level == logging.DEBUG
@@ -394,7 +407,7 @@ async def test_three_positionals_and_every_keyword(caplog: pytest.LogCaptureFixt
             mcp.add_tool(forecast)
             mcp.add_resource(forecast, "weather://forecast")
             mcp.add_prompt(forecast)
-    assert [record.getMessage() for record in caplog.records] == ["Tool 'forecast' is already registered, overwriting"]
+    assert [record.getMessage() for record in caplog.records] == [warning]
     assert (mcp.server.name, mcp.server.version) == ("weather", "2.3.4")
 
     response = await mcp.server.handle_request(JSONRPCRequest(id=1, method="server/discover"), "2026-07-28")
