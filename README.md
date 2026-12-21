@@ -121,7 +121,7 @@ The server checks the `Origin` header of every request before anything else, as 
 | a list | exactly those origins, such as `["https://app.example.com"]` |
 | a list with `"*"` | any origin, for a server whose proxy already checks it |
 
-A browser app on another domain, or served by the same application, must be listed: its pages send `Origin` on a `POST`, and the server does not accept an origin because it equals the `Host` header, since under DNS rebinding both name the attacker's domain. Write each origin as the browser sends it, `scheme://host` with a port only when it is not the default, in lowercase and with no trailing slash: the list is matched exactly. Pass a list or tuple, not a single string, which raises `TypeError`. `Origin: null`, which sandboxed pages and `file://` documents send, passes only with `"*"`.
+A browser app on another domain, or served by the same application, must be listed: its pages send `Origin` on a `POST`, and the server does not accept an origin because it equals the `Host` header, since under DNS rebinding both name the attacker's domain. Write each origin as the browser sends it, `scheme://host` with a port only when it is not the default, in lowercase and with no trailing slash: the list is matched exactly. Pass a list or tuple, not a single string, which raises `TypeError`. `Origin: null`, which sandboxed pages and `file://` documents send, passes only with `"*"`: any web page can send it from a sandboxed frame, so listing `"null"` does not allow it. A request with more than one `Origin` header gets 403, since an origin is one value (RFC 6454, section 7.3).
 
 ```python
 app = build_mcp_app(mcp, path="/mcp", allowed_origins=["https://app.example.com"])

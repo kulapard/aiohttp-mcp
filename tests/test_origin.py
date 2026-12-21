@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
+from multidict import CIMultiDict
 
 from aiohttp_mcp import AiohttpMCP, AppBuilder, build_mcp_app, setup_mcp_subapp
 from aiohttp_mcp.origin import OriginCheck
@@ -76,6 +77,7 @@ async def post(app: web.Application, headers: dict[str, str], body: str = PING) 
         pytest.param([], {"Origin": "http://localhost"}, False, id="empty-list"),
         pytest.param(["*"], {"Origin": FOREIGN}, True, id="any"),
         pytest.param(["*"], {"Origin": "null"}, True, id="any-null"),
+        pytest.param(["null"], {"Origin": "null"}, False, id="listed-null"),
     ],
 )
 async def test_origin_check_at_every_entry_point(
@@ -92,6 +94,23 @@ async def test_origin_check_at_every_entry_point(
         )
     else:
         assert (status, json.loads(text)) == (HTTPStatus.FORBIDDEN, FORBIDDEN_BODY)
+
+
+@ENTRY_POINTS
+@pytest.mark.parametrize("allowed_origins", [None, [LISTED], ["*"]], ids=["default", "list", "any"])
+@pytest.mark.parametrize("first_allowed", [True, False], ids=["allowed-first", "allowed-last"])
+async def test_several_origin_headers_get_403(
+    build: Callable[..., web.Application], allowed_origins: Sequence[str] | None, first_allowed: bool
+) -> None:
+    """RFC 6454, 7.3 allows one Origin field: several are malformed and refused, whichever comes first."""
+    allowed = "http://localhost" if allowed_origins is None else LISTED
+    origins = [allowed, FOREIGN] if first_allowed else [FOREIGN, allowed]
+    headers = CIMultiDict(rpc_headers(None))
+    for origin in origins:
+        headers.add("Origin", origin)
+    async with TestClient(TestServer(build(allowed_origins))) as http:
+        response = await http.post(PATH, data=PING, headers=headers)
+        assert (response.status, await response.json()) == (HTTPStatus.FORBIDDEN, FORBIDDEN_BODY)
 
 
 async def test_refused_origin_gets_403_before_the_405_for_other_methods() -> None:

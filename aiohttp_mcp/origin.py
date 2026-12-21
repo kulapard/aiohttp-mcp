@@ -17,6 +17,7 @@ from .protocol.models import INVALID_REQUEST, ErrorData, JSONRPCError
 __all__ = ["OriginCheck"]
 
 _ANY_ORIGIN = "*"
+_NULL_ORIGIN = "null"
 _LOCAL_SCHEMES = frozenset({"http", "https"})
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
@@ -54,12 +55,19 @@ class OriginCheck:
         self._allowed = None if allowed_origins is None else frozenset(allowed_origins)
 
     def allows(self, request: web.Request) -> bool:
-        origin = request.headers.get("Origin")
-        if origin is None:
+        origins = request.headers.getall("Origin", ())
+        if not origins:
             return True
+        if len(origins) > 1:
+            # RFC 6454, 7.3 allows one Origin field; reading only the first would let a later one through
+            return False
+        origin = origins[0]
         if self._allowed is None:
             return _is_local_origin(origin)
-        return _ANY_ORIGIN in self._allowed or origin in self._allowed
+        if _ANY_ORIGIN in self._allowed:
+            return True
+        # "null" is the origin of sandboxed and file:// documents, which any page can produce: only "*" allows it
+        return origin != _NULL_ORIGIN and origin in self._allowed
 
     @staticmethod
     def forbidden() -> web.Response:
