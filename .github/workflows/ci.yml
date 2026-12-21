@@ -99,7 +99,7 @@ jobs:
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
 
-  # The suite on the lowest runtime dependency versions pyproject.toml allows.
+  # The suite on the lowest versions of the direct runtime dependencies that pyproject.toml allows.
   # The dev dependency mcp needs a newer pydantic, so it and its interop tests stay out.
   test-floors:
     runs-on: ubuntu-latest
@@ -112,18 +112,43 @@ jobs:
       - name: Install the latest version of uv
         uses: astral-sh/setup-uv@v10.4.1
         with:
-          enable-cache: true
-          cache-dependency-glob: "pyproject.toml"
+          enable-cache: false
           python-version: ${{ env.MIN_PYTHON_VERSION }}
-          # The 3.11 jobs above share the key without the suffix, and their cache lacks these versions
-          cache-suffix: floors
           activate-environment: true
-      - name: Install the lowest allowed runtime dependencies
-        # -c pins every runtime dependency to floors.txt, so no test tool can lift one. The test tools are those of
-        # [dependency-groups] dev without mcp: add a new test plugin here too
+      - name: Install the lowest direct runtime dependencies
+        # -c pins every runtime dependency to floors.txt, so no test tool can lift one. The test tools are pytest and
+        # the two plugins [tool.pytest.ini_options] needs (pytest-asyncio for asyncio_mode, pytest-cov for --cov):
+        # add a plugin the suite needs here too
         run: |
           uv pip compile pyproject.toml --resolution lowest-direct -o "$RUNNER_TEMP/floors.txt"
           uv pip install -e . -c "$RUNNER_TEMP/floors.txt" pytest pytest-asyncio pytest-cov
+      - name: Check that the resolved versions are the declared lower bounds
+        # The resolver silently takes the next release when the lower bound is yanked or another direct dependency
+        # needs more, and the job would then pass above the bound that pyproject.toml declares
+        run: |
+          python - "$RUNNER_TEMP/floors.txt" <<'EOF'
+          import re, sys, tomllib
+
+          def name(text):
+              return re.sub(r"[-_.]+", "-", text).lower()
+
+          def release(version):  # 3.0 and 3.0.0 are the same release
+              return re.sub(r"(\.0)+$", "", version)
+
+          pinned = {}
+          for line in open(sys.argv[1]):
+              if pin := re.match(r"([A-Za-z0-9][A-Za-z0-9._-]*)==(\S+)", line):
+                  pinned[name(pin[1])] = pin[2]
+          errors = []
+          for dependency in tomllib.load(open("pyproject.toml", "rb"))["project"]["dependencies"]:
+              package = name(re.match(r"[A-Za-z0-9][A-Za-z0-9._-]*", dependency)[0])
+              lower = re.search(r">=\s*([^,;\s]+)", dependency)
+              if lower is None:
+                  errors.append(f"{package}: no lower bound in pyproject.toml")
+              elif release(pinned.get(package, "")) != release(lower[1]):
+                  errors.append(f"{package}: declared >={lower[1]}, resolved {pinned.get(package, 'nothing')}")
+          sys.exit("\n".join(errors) or None)
+          EOF
       - name: Run test
         run: pytest --ignore=tests/test_mcp_client_interop.py
 

@@ -376,7 +376,7 @@ For more examples, check the [examples](examples) directory.
 - **Custom handlers:** an application that routes to `AppBuilder.streamable_http_handler` from its own handler calls `app_builder.end_requests_on_shutdown(app)` (see [Cancellation](#cancellation)).
 - **2026-07-28 clients:** the official `mcp` client uses 2026-07-28 by default. Replace every instance of a multi-instance deployment at once, and create the client with a `log_level` to get `ctx.info()` and the other log messages. Such a client cancels a request by closing its stream, for example on its read timeout, and the tool then gets `asyncio.CancelledError`: work that must finish goes into `asyncio.shield()` (see [Cancellation](#cancellation) and [Protocol 2026-07-28](#protocol-2026-07-28)).
 - **Responses:** in SSE mode a request that sends no notification and answers within 15 s, such as `tools/list`, gets `Content-Type: application/json` instead of an SSE stream with one event; MCP clients accept both. At legacy versions a tool that returns a scalar or a list no longer sends `structuredContent` wrapped as `{"result": ...}`, as FastMCP did: a client that read it parses the text instead.
-- **Requirements:** Python 3.11 or later, `aiohttp` 3.11.0 or later, `pydantic` 2.11.0 or later and `aiohttp-sse` 3.x: lift a pin below them. `mcp` and `anyio` are no longer installed with aiohttp-mcp: install them yourself if your code imports them.
+- **Requirements:** Python 3.11 or later, `aiohttp` 3.11.0 or later and `aiohttp-sse` 3.x: lift a pin below them. `pydantic` stays at 2.11.0 or later, which 0.7.x already needed through `mcp`. `mcp` and `anyio` are no longer installed with aiohttp-mcp: install them yourself if your code imports them.
 
 ## Development
 
