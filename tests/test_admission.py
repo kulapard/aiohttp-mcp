@@ -56,6 +56,12 @@ RESOURCES_READ: dict[str, Any] = {
     "method": "resources/read",
     "params": {"uri": NOTES, **request_meta(MODERN)},
 }
+PROMPTS_GET: dict[str, Any] = {
+    "jsonrpc": "2.0",
+    "id": 7,
+    "method": "prompts/get",
+    "params": {"name": WEATHER, **request_meta(MODERN)},
+}
 TOOLS_CALL: dict[str, Any] = {
     "jsonrpc": "2.0",
     "id": 7,
@@ -228,6 +234,29 @@ class StartsWith:
             ),
             id="post-version-the-application-does-not-serve",
         ),
+        *[
+            pytest.param(
+                Case(
+                    headers=[
+                        *rpc_headers(first).items(),
+                        ("MCP-Protocol-Version", MODERN),
+                        ("Mcp-Method", "tools/list"),
+                        ("Mcp-Name", "get_time"),
+                    ],
+                    body=TOOLS_CALL,
+                ),
+                refused(
+                    HTTPStatus.BAD_REQUEST,
+                    UNSUPPORTED_PROTOCOL_VERSION,
+                    "Bad Request: MCP-Protocol-Version header is repeated",
+                    data={"supported": SUPPORTED_PROTOCOL_VERSIONS, "requested": f"{first}, {MODERN}"},
+                    request_id=7,
+                ),
+                id=f"post-protocol-version-repeated-{first}",
+            )
+            # A gateway that reads the last header sees a 2026-07-28 request, whose Mcp-Method and Mcp-Name it trusts
+            for first in ["2025-11-25", MODERN]
+        ],
         pytest.param(
             Case(headers=rpc_headers("2099-01-01"), body=INITIALIZED),
             unsupported_version(),
@@ -357,26 +386,23 @@ class StartsWith:
         pytest.param(
             Case(
                 headers=mirrored("resources/read", NOTES),
-                body={
-                    **TOOLS_CALL,
-                    "method": "resources/read",
-                    "params": {"uri": "file:///notes.txt", **request_meta(MODERN)},
-                },
+                body=RESOURCES_READ,
             ),
             admitted(
                 MODERN,
-                {
-                    **TOOLS_CALL,
-                    "method": "resources/read",
-                    "params": {"uri": "file:///notes.txt", **request_meta(MODERN)},
-                },
+                RESOURCES_READ,
             ),
             id="post-resources-read-name-is-the-uri",
         ),
         pytest.param(
-            Case(headers=mirrored("prompts/get", WEATHER), body={**TOOLS_CALL, "method": "prompts/get"}),
-            admitted(MODERN, {**TOOLS_CALL, "method": "prompts/get"}),
+            Case(headers=mirrored("prompts/get", WEATHER), body=PROMPTS_GET),
+            admitted(MODERN, PROMPTS_GET),
             id="post-prompts-get-name",
+        ),
+        pytest.param(
+            Case(headers=mirrored("prompts/get", "get_time"), body=PROMPTS_GET),
+            header_mismatch(name_differs("name")),
+            id="post-prompts-get-mcp-name-differs",
         ),
         pytest.param(
             Case(headers=[(k.lower(), v) for k, v in mirrored()], body=TOOLS_CALL),
@@ -441,11 +467,7 @@ class StartsWith:
         pytest.param(
             Case(
                 headers=mirrored("resources/read", "file:///other.txt"),
-                body={
-                    **TOOLS_CALL,
-                    "method": "resources/read",
-                    "params": {"uri": "file:///notes.txt", **request_meta(MODERN)},
-                },
+                body=RESOURCES_READ,
             ),
             header_mismatch(name_differs("uri")),
             id="post-mcp-name-differs-from-the-uri",
@@ -533,12 +555,30 @@ class StartsWith:
                 id=f"post-mcp-name-base64-{case_id}",
             )
             for case_id, value in [
-                ("not-in-the-alphabet", "=?base64?Z2V0X3dlYXRoZXI*?="),
+                # Without strict decoding the "-" is dropped and the rest decodes to get_weather
+                ("not-in-the-alphabet", "=?base64?Z2V0-X3dlYXRoZXI=?="),
                 ("bad-padding", "=?base64?Z2V0X3dlYXRoZXI?="),
                 ("not-utf-8", "=?base64?/w==?="),
                 ("overlapping-markers", "=?base64?="),
             ]
         ],
+        pytest.param(
+            Case(
+                headers=mirrored(name="=?base64?Z2V0X3dlYXRoZXI="),
+                body=with_params(TOOLS_CALL, {**TOOLS_CALL["params"], "name": "=?base64?Z2V0X3dlYXRoZXI="}),
+            ),
+            admitted(MODERN, with_params(TOOLS_CALL, {**TOOLS_CALL["params"], "name": "=?base64?Z2V0X3dlYXRoZXI="})),
+            id="post-mcp-name-without-the-suffix-marker-is-plain",
+        ),
+        pytest.param(
+            Case(
+                headers=mirrored(name="get\tweather"),
+                body=with_params(TOOLS_CALL, {**TOOLS_CALL["params"], "name": "get\tweather"}),
+            ),
+            admitted(MODERN, with_params(TOOLS_CALL, {**TOOLS_CALL["params"], "name": "get\tweather"})),
+            # RFC 9110 field values allow a tab, which 2026-07-28, Value Encoding names among the allowed characters
+            id="post-mcp-name-inner-tab-is-plain",
+        ),
         pytest.param(
             Case(headers=mirrored(name=WEATHER), body={**TOOLS_CALL, "params": request_meta(MODERN)}),
             admitted(MODERN, {**TOOLS_CALL, "params": request_meta(MODERN)}),

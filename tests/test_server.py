@@ -241,6 +241,17 @@ class TestResources:
             }
         }
 
+    @pytest.mark.parametrize("params", [{}, {"name": None}, {"name": 5}, {"name": True}, {"name": ["echo"]}])
+    async def test_tools_call_without_string_name_is_invalid_params(
+        self, server: MCPServer, params: dict[str, Any]
+    ) -> None:
+        """Admission leaves such a request's Mcp-Name unchecked (#183) and relies on the method to reject it."""
+        result = await _run_request(server, JSONRPCRequest(id=1, method="tools/call", params=params))
+
+        assert result == {
+            "_error": {"code": INVALID_PARAMS, "message": "Invalid params: name must be a string", "data": None}
+        }
+
     @pytest.mark.parametrize("params", [{}, {"uri": None}, {"uri": 1}, {"uri": ["test://resource"]}])
     async def test_resources_read_without_string_uri_is_invalid_params(
         self, server: MCPServer, params: dict[str, Any]

@@ -4,7 +4,7 @@ from collections.abc import Callable
 from typing import Annotated, Any
 
 import pytest
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from aiohttp_mcp import AiohttpMCP
 from aiohttp_mcp.protocol.func_metadata import InvalidSignature, func_metadata
@@ -192,6 +192,15 @@ async def test_clean_schema_strips_title_and_description() -> None:
     assert "description" not in schema
 
 
+class RegionByPattern(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={"patternProperties": {"^region": {"type": "string", "x-mcp-header": "Region"}}}
+    )
+
+
+def region_in_pattern_properties(placement: RegionByPattern) -> None: ...
+
+
 def region_in_signature(region: Annotated[str, REGION], query: str) -> None: ...
 
 
@@ -215,6 +224,7 @@ def region_in_optional_model(placement: Placement | None = None) -> None: ...
         pytest.param(region_in_nested_model, "deployment", id="model-inside-a-model"),
         pytest.param(region_in_list_of_models, "placements", id="list-of-models"),
         pytest.param(region_in_optional_model, "placement", id="optional-model"),
+        pytest.param(region_in_pattern_properties, "placement", id="pattern-properties"),
     ],
 )
 async def test_x_mcp_header_is_refused_until_it_is_supported(fn: Callable[..., None], parameter: str) -> None:
@@ -257,7 +267,28 @@ def key_in_default(options: dict[str, int] = {"x-mcp-header": 1}) -> None: ...  
 def key_in_examples(region: Annotated[str, Field(examples=[{"x-mcp-header": "Region"}])]) -> None: ...
 
 
-@pytest.mark.parametrize("fn", [key_in_property_name, key_in_default, key_in_examples])
+class NamedByPattern(BaseModel):
+    model_config = ConfigDict(json_schema_extra={"patternProperties": {"x-mcp-header": {"type": "string"}}})
+
+
+class NamedByDependency(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "dependentRequired": {"x-mcp-header": ["a"]},
+            "dependentSchemas": {"x-mcp-header": {"type": "object"}},
+        }
+    )
+
+
+def key_in_pattern_properties(item: NamedByPattern) -> None: ...
+
+
+def key_in_dependencies(item: NamedByDependency) -> None: ...
+
+
+@pytest.mark.parametrize(
+    "fn", [key_in_property_name, key_in_default, key_in_examples, key_in_pattern_properties, key_in_dependencies]
+)
 async def test_x_mcp_header_as_data_is_accepted(fn: Callable[..., None]) -> None:
     """Only the ``x-mcp-header`` keyword of a schema asks for a header, not a property or a value of that name."""
     func_metadata(fn)

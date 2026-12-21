@@ -181,6 +181,7 @@ def _refuse_x_mcp_header(arguments_model: type[ArgModelBase], fn_name: str) -> N
 
 # Schema keywords whose values are instance data, not schemas: an x-mcp-header key in them asks for no header
 _DATA_KEYWORDS = frozenset({"default", "examples", "const", "enum"})
+_NAME_KEYWORDS = frozenset({"properties", "patternProperties", "dependentSchemas", "dependentRequired"})
 
 
 def _has_x_mcp_header(node: Any, definitions: dict[str, Any], seen: set[str]) -> bool:
@@ -199,8 +200,8 @@ def _has_x_mcp_header(node: Any, definitions: dict[str, Any], seen: set[str]) ->
     for keyword, value in node.items():
         if keyword in _DATA_KEYWORDS:
             continue
-        # The keys of properties are property names: only their values are schemas
-        if keyword == "properties" and isinstance(value, dict):
+        # The keys of these keywords are property names or patterns: only their values are schemas or name lists
+        if keyword in _NAME_KEYWORDS and isinstance(value, dict):
             value = list(value.values())
         if _has_x_mcp_header(value, definitions, seen):
             return True

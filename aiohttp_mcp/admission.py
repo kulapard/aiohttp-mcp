@@ -132,12 +132,24 @@ def _has_invalid_request_id(raw: Any) -> bool:
 
 
 def _served_version(request: web.Request, supported_versions: list[str], request_id: RequestId | None) -> str | Refused:
-    """The version the request names, or 2025-03-26 if it names none; refused unless the application serves it.
+    """The version the request names, or 2025-03-26 if it names none; refused unless the application serves it,
+    or if the request names more than one.
 
     2026-07-28, Streamable HTTP, Protocol Version Header: a server that supports clients
     earlier than 2025-06-18 "MAY treat a request that omits the header as protocol version 2025-03-26".
     """
-    protocol_version = request.headers.get(MCP_PROTOCOL_VERSION_HEADER, DEFAULT_NEGOTIATED_VERSION)
+    values = request.headers.getall(MCP_PROTOCOL_VERSION_HEADER, [DEFAULT_NEGOTIATED_VERSION])
+    if len(values) > 1:
+        # Admission would serve the first and a gateway may read the last: a 2026-07-28 request whose Mcp-Method and
+        # Mcp-Name it trusts would then be served at a legacy version that does not check them
+        return _refused(
+            HTTPStatus.BAD_REQUEST,
+            "Bad Request: MCP-Protocol-Version header is repeated",
+            UNSUPPORTED_PROTOCOL_VERSION,
+            request_id=request_id,
+            data={"supported": supported_versions, "requested": ", ".join(values)},
+        )
+    protocol_version: str = values[0]
     if protocol_version in supported_versions:
         return protocol_version
     return _refused(
