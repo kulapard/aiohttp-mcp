@@ -16,7 +16,7 @@ import sys
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TypedDict
 
 # Every function must score below this (#220): a complexity of 7 at most, and more coverage the more complex
 CEILING = 8.0
@@ -32,6 +32,46 @@ RUFF = [
 _COMPLEXITY = re.compile(r"is too complex \((\d+) > 0\)$")
 # Before 7.17.3, coverage.py kept one entry for a repeated name, such as a property's getter and setter: the last
 MINIMUM_COVERAGE = (7, 17, 3)
+
+
+# The JSON this check reads, with only the keys it reads, for the type checkers: nothing checks them at run time
+
+
+class RuffLocation(TypedDict):
+    row: int
+
+
+class RuffDiagnostic(TypedDict):
+    """A diagnostic of ``ruff check --output-format json``."""
+
+    code: str | None  # None for a syntax error
+    filename: str
+    location: RuffLocation
+    message: str
+
+
+class CoverageSummary(TypedDict):
+    percent_covered: float
+
+
+class CoverageFunction(TypedDict):
+    start_line: int
+    summary: CoverageSummary
+
+
+class CoverageFile(TypedDict):
+    functions: dict[str, CoverageFunction]
+
+
+class CoverageMeta(TypedDict):
+    version: str
+
+
+class CoverageReport(TypedDict):
+    """A coverage.py JSON report."""
+
+    meta: CoverageMeta
+    files: dict[str, CoverageFile]
 
 
 @dataclass(frozen=True)
@@ -53,7 +93,7 @@ class Score:
         )
 
 
-def complexities(diagnostics: list[dict[str, Any]], root: Path) -> dict[tuple[str, int], int]:
+def complexities(diagnostics: list[RuffDiagnostic], root: Path) -> dict[tuple[str, int], int]:
     """The complexity of each function in ruff's JSON output, by its file (relative to ``root``) and ``def`` line."""
     found: dict[tuple[str, int], int] = {}
     for diagnostic in diagnostics:
@@ -65,13 +105,13 @@ def complexities(diagnostics: list[dict[str, Any]], root: Path) -> dict[tuple[st
     return found
 
 
-def _check_version(report: dict[str, Any]) -> None:
+def _check_version(report: CoverageReport) -> None:
     version = report["meta"]["version"]
     if tuple(int(part) for part in re.findall(r"\d+", version)[:3]) < MINIMUM_COVERAGE:
         raise SystemExit(f"coverage.py {version} wrote the report; this check needs 7.17.3 or later (uv sync)")
 
 
-def _functions(report: dict[str, Any]) -> Iterator[tuple[str, int, str, float]]:
+def _functions(report: CoverageReport) -> Iterator[tuple[str, int, str, float]]:
     """The file, ``def`` line, name and coverage (0 to 1) of each function of a coverage.py JSON report."""
     for path, file in report["files"].items():
         for name, function in file["functions"].items():
@@ -79,7 +119,7 @@ def _functions(report: dict[str, Any]) -> Iterator[tuple[str, int, str, float]]:
                 yield path, function["start_line"], name, function["summary"]["percent_covered"] / 100
 
 
-def scores(report: dict[str, Any], complexity: dict[tuple[str, int], int]) -> list[Score]:
+def scores(report: CoverageReport, complexity: dict[tuple[str, int], int]) -> list[Score]:
     """A score for each function of a coverage.py JSON report, highest first.
 
     Every function of the report must have a complexity, and every function with a complexity must be in the report.
@@ -117,9 +157,10 @@ def verdict(found: list[Score], ceiling: float) -> tuple[bool, str]:
 def main(argv: list[str]) -> int:
     if len(argv) != 1:
         raise SystemExit("Usage: uv run scripts/crap.py coverage.json")
-    report = json.loads(Path(argv[0]).read_text())
+    report: CoverageReport = json.loads(Path(argv[0]).read_text())
     ruff = subprocess.run(RUFF, cwd=ROOT, check=True, stdout=subprocess.PIPE, text=True)
-    passed, message = verdict(scores(report, complexities(json.loads(ruff.stdout), ROOT)), CEILING)
+    diagnostics: list[RuffDiagnostic] = json.loads(ruff.stdout)
+    passed, message = verdict(scores(report, complexities(diagnostics, ROOT)), CEILING)
     (sys.stdout if passed else sys.stderr).write(message + "\n")
     return 0 if passed else 1
 
