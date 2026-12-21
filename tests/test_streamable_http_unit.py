@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from aiohttp import HttpVersion, web
+from multidict import CIMultiDict, CIMultiDictProxy
 
 from aiohttp_mcp import AiohttpMCP
 from aiohttp_mcp.admission import CONTENT_TYPE_JSON, CONTENT_TYPE_SSE
@@ -36,7 +37,7 @@ def create_mock_request(headers: dict[str, str], body_text: str = "") -> MagicMo
     """A mock POST aiohttp request."""
     request = MagicMock()
     request.method = "POST"
-    request.headers = headers
+    request.headers = CIMultiDictProxy(CIMultiDict(headers))
     request.text = AsyncMock(return_value=body_text)
     request.version = HttpVersion(1, 1)
     request.content_type = headers.get("content-type", "")

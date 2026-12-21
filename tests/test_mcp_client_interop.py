@@ -304,21 +304,15 @@ async def test_response_shape_follows_protocol_version_header(
     app_builder = build_app_builder(json_response=True)
 
     async with TestClient(TestServer(app_builder.build())) as http:
-        list_response = await http.post(
-            PATH,
-            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": rpc_params(protocol_version, {})},
-            headers=rpc_headers(protocol_version),
-        )
-        call_response = await http.post(
-            PATH,
-            json={
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/call",
-                "params": rpc_params(protocol_version, {"name": "get_user", "arguments": {"name": "Ann"}}),
-            },
-            headers=rpc_headers(protocol_version),
-        )
+        list_tools = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": rpc_params(protocol_version, {})}
+        list_response = await http.post(PATH, json=list_tools, headers=rpc_headers(protocol_version, list_tools))
+        call = {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": rpc_params(protocol_version, {"name": "get_user", "arguments": {"name": "Ann"}}),
+        }
+        call_response = await http.post(PATH, json=call, headers=rpc_headers(protocol_version, call))
         tool = (await list_response.json())["result"]["tools"][1]
         call_result = (await call_response.json())["result"]
 
@@ -422,6 +416,29 @@ async def test_official_client_gets_method_not_found_from_the_body(mode: str, js
     assert (error.value.code, error.value.error.message) == (-32601, "Method not found: completion/complete")
 
 
+async def test_official_client_mcp_name_is_decoded() -> None:
+    """2026-07-28, Streamable HTTP, Value Encoding: a client sends a name that is not plain ASCII as
+    ``=?base64?...?=``, and "servers **MUST** decode an encoded `Mcp-Name` [...] before comparing it"."""
+    mcp = AiohttpMCP()
+
+    @mcp.tool(name="погода")
+    async def weather() -> str:
+        return "sunny"
+
+    @mcp.resource("notes://мой-файл")
+    async def notes() -> str:
+        return "notes"
+
+    async with run_server(AppBuilder(mcp=mcp, path=PATH)) as url, Client(url) as client:
+        version = client.protocol_version
+        result = await client.call_tool("погода", {})
+        resource = await client.read_resource("notes://мой-файл")
+
+    assert version == "2026-07-28"
+    assert (result.content, result.is_error) == ([TextContent(type="text", text="sunny")], False)
+    assert [c.text for c in resource.contents if isinstance(c, TextResourceContents)] == ["notes"]
+
+
 async def test_output_made_invalid_after_construction_is_a_tool_error() -> None:
     app_builder = build_app_builder(json_response=True)
 
@@ -491,24 +508,18 @@ async def test_non_object_return_is_structured_over_http_only_at_2026_07_28(prot
     modern = protocol_version == "2026-07-28"
 
     async with TestClient(TestServer(app)) as http:
-        list_response = await http.post(
-            PATH,
-            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": rpc_params(protocol_version, {})},
-            headers=rpc_headers(protocol_version),
-        )
+        list_tools = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": rpc_params(protocol_version, {})}
+        list_response = await http.post(PATH, json=list_tools, headers=rpc_headers(protocol_version, list_tools))
         schemas = {t["name"]: t.get("outputSchema") for t in (await list_response.json())["result"]["tools"]}
         results = []
         for name, arguments, *_ in [*STRUCTURED_CALLS, ("wrong_count", {})]:
-            call_response = await http.post(
-                PATH,
-                json={
-                    "jsonrpc": "2.0",
-                    "id": 2,
-                    "method": "tools/call",
-                    "params": rpc_params(protocol_version, {"name": name, "arguments": arguments}),
-                },
-                headers=rpc_headers(protocol_version),
-            )
+            call = {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": rpc_params(protocol_version, {"name": name, "arguments": arguments}),
+            }
+            call_response = await http.post(PATH, json=call, headers=rpc_headers(protocol_version, call))
             result = (await call_response.json())["result"]
             results.append({k: result[k] for k in ("content", "structuredContent", "isError") if k in result})
 
@@ -580,24 +591,18 @@ def build_content_block_app() -> web.Application:
 @pytest.mark.parametrize("protocol_version", [None, "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"])
 async def test_content_block_tool_returns_the_block_over_http(protocol_version: str | None) -> None:
     async with TestClient(TestServer(build_content_block_app())) as http:
-        list_response = await http.post(
-            PATH,
-            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": rpc_params(protocol_version, {})},
-            headers=rpc_headers(protocol_version),
-        )
+        list_tools = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": rpc_params(protocol_version, {})}
+        list_response = await http.post(PATH, json=list_tools, headers=rpc_headers(protocol_version, list_tools))
         tools = (await list_response.json())["result"]["tools"]
         results = []
         for name in CONTENT_BLOCKS:
-            call_response = await http.post(
-                PATH,
-                json={
-                    "jsonrpc": "2.0",
-                    "id": 2,
-                    "method": "tools/call",
-                    "params": rpc_params(protocol_version, {"name": name, "arguments": {}}),
-                },
-                headers=rpc_headers(protocol_version),
-            )
+            call = {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": rpc_params(protocol_version, {"name": name, "arguments": {}}),
+            }
+            call_response = await http.post(PATH, json=call, headers=rpc_headers(protocol_version, call))
             result = (await call_response.json())["result"]
             results.append((result["content"], result["isError"], "structuredContent" in result))
 

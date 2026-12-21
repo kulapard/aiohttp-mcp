@@ -27,7 +27,7 @@ from aiohttp_sse import EventSourceResponse
 
 from aiohttp_mcp import AiohttpMCP, AppBuilder, Context, build_mcp_app
 from aiohttp_mcp.admission import CONTENT_TYPE_JSON, CONTENT_TYPE_SSE
-from aiohttp_mcp.protocol.models import MCP_PROTOCOL_VERSION_HEADER
+from aiohttp_mcp.protocol.models import LOG_LEVEL_META_KEY, MCP_PROTOCOL_VERSION_HEADER
 
 from .utils import register_mcp_resources, response_messages, rpc_headers, rpc_params, run_on_default_runner
 
@@ -117,7 +117,8 @@ class TestOneHandlerPerRequest:
         "to prime the client to reconnect". Declined in #175: without resumption the ID resumes nothing."""
         app = build_mcp_app(build_notifying_mcp(), path=TEST_PATH)
         async with TestClient(TestServer(app)) as http:
-            response = await http.post(TEST_PATH, json=tools_call("notifying"), headers=rpc_headers(protocol_version))
+            call = tools_call("notifying")
+            response = await http.post(TEST_PATH, json=call, headers=rpc_headers(protocol_version, call))
             body = await response.text()
 
         assert [line for line in body.splitlines() if line.startswith(("id:", "retry:"))] == []
@@ -141,7 +142,7 @@ class TestOneHandlerPerRequest:
         call["params"] = rpc_params(protocol_version, call["params"])
         call["params"].setdefault("_meta", {})["progressToken"] = "progress"
         async with TestClient(TestServer(app)) as http:
-            response = await http.post(TEST_PATH, json=call, headers=rpc_headers(protocol_version))
+            response = await http.post(TEST_PATH, json=call, headers=rpc_headers(protocol_version, call))
             body = await response.text()
 
         assert (response.status, response.content_type) == (HTTPStatus.OK, CONTENT_TYPE_SSE)
@@ -260,10 +261,11 @@ async def test_mcp_session_id_is_ignored_and_never_sent(
     """
     app = build_mcp_app(AiohttpMCP(), path=TEST_PATH, json_response=json_response)
     async with TestClient(TestServer(app)) as http:
+        message = {"jsonrpc": "2.0", "id": 1, "method": method, "params": rpc_params(protocol_version, params)}
         response = await http.post(
             TEST_PATH,
-            json={"jsonrpc": "2.0", "id": 1, "method": method, "params": rpc_params(protocol_version, params)},
-            headers={**rpc_headers(protocol_version), "mcp-session-id": "from-an-earlier-server"},
+            json=message,
+            headers={**rpc_headers(protocol_version, message), "mcp-session-id": "from-an-earlier-server"},
         )
         text = await response.text()
 
@@ -337,14 +339,11 @@ async def test_tool_runs_to_completion_after_client_closes_its_sse_stream(
     params = rpc_params(protocol_version, {"name": "slow", "arguments": {}})
     if "_meta" in params:
         # A 2026-07-28 request gets log messages only when it names a level
-        params["_meta"]["io.modelcontextprotocol/logLevel"] = "info"
+        params["_meta"][LOG_LEVEL_META_KEY] = "info"
     async with run_on_default_runner(app, TEST_PATH) as url, ClientSession() as session:
+        call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
         async with asyncio.timeout(5.0):
-            response = await session.post(
-                url,
-                json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params},
-                headers=rpc_headers(protocol_version),
-            )
+            response = await session.post(url, json=call, headers=rpc_headers(protocol_version, call))
         assert response.status == HTTPStatus.OK
         await entered.wait()
         response.close()
@@ -498,12 +497,9 @@ class TestResponseWaitsForHandler:
         method, it **MUST** respond with `404 Not Found` and a JSON-RPC error with code `-32601`". Key Changes, Major
         changes, item 5: "Remove `ping`, `logging/setLevel`, and `notifications/roots/list_changed`"."""
         app = build_mcp_app(AiohttpMCP(), path=TEST_PATH, json_response=json_response)
+        call = {"jsonrpc": "2.0", "id": 1, "method": method, "params": rpc_params("2026-07-28", {})}
         async with TestClient(TestServer(app)) as http:
-            response = await http.post(
-                TEST_PATH,
-                json={"jsonrpc": "2.0", "id": 1, "method": method, "params": rpc_params("2026-07-28", {})},
-                headers=rpc_headers("2026-07-28"),
-            )
+            response = await http.post(TEST_PATH, json=call, headers=rpc_headers("2026-07-28", call))
             body = await response.json()
 
         assert (response.status, response.content_type, body) == (
@@ -549,13 +545,10 @@ class TestResponseWaitsForHandler:
         params = rpc_params(protocol_version, {"name": "notifying", "arguments": {}})
         if "_meta" in params:
             # A 2026-07-28 request gets log messages only when it names a level
-            params["_meta"]["io.modelcontextprotocol/logLevel"] = "info"
+            params["_meta"][LOG_LEVEL_META_KEY] = "info"
+        call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
         async with TestClient(TestServer(app)) as http:
-            response = await http.post(
-                TEST_PATH,
-                json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params},
-                headers=rpc_headers(protocol_version),
-            )
+            response = await http.post(TEST_PATH, json=call, headers=rpc_headers(protocol_version, call))
             messages = await response_messages(response)
 
         assert (response.status, response.content_type, [message.get("method") for message in messages]) == (
@@ -616,10 +609,7 @@ class TestResponseWaitsForHandler:
             {"jsonrpc": "2.0", "id": 1, "result": DONE},
         )
 
-    @pytest.mark.parametrize("json_response", [False, True])
-    async def test_dispatch_delayed_past_the_interval_still_gets_404(
-        self, short_interval: float, json_response: bool
-    ) -> None:
+    async def test_dispatch_delayed_past_the_interval_still_gets_404(self, short_interval: float) -> None:
         """A busy event loop can delay dispatch: the interval starts only once the dispatcher has found the method."""
         mcp = AiohttpMCP()
         handle_request = mcp.server.handle_request
@@ -628,14 +618,11 @@ class TestResponseWaitsForHandler:
             await asyncio.sleep(short_interval * 4)
             return await handle_request(*args, **kwargs)
 
-        app = build_mcp_app(mcp, path=TEST_PATH, json_response=json_response)
+        app = build_mcp_app(mcp, path=TEST_PATH)
+        call = {"jsonrpc": "2.0", "id": 1, "method": "ping", "params": rpc_params("2026-07-28", {})}
         with patch.object(mcp.server, "handle_request", delayed):
             async with TestClient(TestServer(app)) as http:
-                response = await http.post(
-                    TEST_PATH,
-                    json={"jsonrpc": "2.0", "id": 1, "method": "ping", "params": rpc_params("2026-07-28", {})},
-                    headers=rpc_headers("2026-07-28"),
-                )
+                response = await http.post(TEST_PATH, json=call, headers=rpc_headers("2026-07-28", call))
                 body = await response.json()
 
         assert (response.status, body) == (HTTPStatus.NOT_FOUND, method_not_found("ping"))

@@ -303,7 +303,9 @@ class MCPServer:
         }
 
     async def _call_tool(self, params: dict[str, Any], version: str) -> dict[str, Any]:
-        name = params.get("name", "")
+        name = params.get("name")
+        if not isinstance(name, str):
+            raise _InvalidParamsError("Invalid params: name must be a string")
         arguments = params.get("arguments", {})
 
         try:

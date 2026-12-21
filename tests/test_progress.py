@@ -32,11 +32,8 @@ async def call_work(meta: dict[str, Any] | None, protocol_version: str) -> tuple
     if meta is not None:
         params["_meta"] = meta
     async with TestClient(TestServer(build_app())) as http:
-        response = await http.post(
-            PATH,
-            json={"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": params},
-            headers=rpc_headers(protocol_version),
-        )
+        call = {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": params}
+        response = await http.post(PATH, json=call, headers=rpc_headers(protocol_version, call))
         return response.status, await response_messages(response)
 
 

@@ -80,11 +80,8 @@ async def post(
     params: dict[str, Any],
     protocol_version: str | None,
 ) -> tuple[int, dict[str, Any]]:
-    response = await http.post(
-        PATH,
-        json={"jsonrpc": "2.0", "id": 7, "method": method, "params": params},
-        headers=rpc_headers(protocol_version),
-    )
+    message = {"jsonrpc": "2.0", "id": 7, "method": method, "params": params}
+    response = await http.post(PATH, json=message, headers=rpc_headers(protocol_version, message))
     if response.content_type == "text/event-stream":
         data = [
             line.removeprefix("data:").strip()
