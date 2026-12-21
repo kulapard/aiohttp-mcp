@@ -103,11 +103,11 @@ jobs:
         with:
           report_type: test_results
           flags: >-
-              Py-${{
-                matrix.python-version
+            Py-${{
+              matrix.python-version
             }}
-        use_oidc: true
-        fail_ci_if_error: true
+          use_oidc: true
+          fail_ci_if_error: true
 
   # The suite on the lowest versions of the direct runtime dependencies that pyproject.toml allows.
   # The dev dependency mcp needs a newer pydantic, so it and its interop tests stay out.
