@@ -31,6 +31,7 @@ from aiohttp_mcp.streamable_http import respond_batch
 
 from .utils import (
     CONTENT_BLOCKS,
+    RESOURCE_LINK_AS_TEXT,
     STALE_CANCEL_COUNT_MIDDLEWARES,
     no_task_left,
     response_messages,
@@ -238,10 +239,9 @@ async def test_resource_link_goes_out_as_text_in_a_batch(json_response: bool) ->
         )
         messages = await response.json() if json_response else await response_messages(response)
 
-    as_text = {"type": "text", "text": "notes: file:///notes.txt"}
     assert sorted(messages, key=lambda message: message["id"]) == [
-        {"jsonrpc": "2.0", "id": 1, "result": {"content": [as_text], "isError": False}},
-        {"jsonrpc": "2.0", "id": 2, "result": {"messages": [{"role": "user", "content": as_text}]}},
+        {"jsonrpc": "2.0", "id": 1, "result": {"content": [RESOURCE_LINK_AS_TEXT], "isError": False}},
+        {"jsonrpc": "2.0", "id": 2, "result": {"messages": [{"role": "user", "content": RESOURCE_LINK_AS_TEXT}]}},
     ]
 
 

@@ -288,7 +288,7 @@ class Registry:
         _check_version(version)
         td, result = await self._call_tool(name, arguments)
         if td.structured_adapter is None or _output_schema_at(td, version) is None:
-            return {"content": content_at(_build_content(td, result), version)}
+            return {"content": _content_at(_build_content(td, result), version)}
 
         object_only = VERSION_RULES[version].structured_output is StructuredOutput.OBJECT
         structured = _build_structured_content(td.structured_adapter, result, object_only=object_only)
@@ -709,33 +709,24 @@ def _core_followed(
             return schema, definitions
 
 
-def content_at(content: list[Content], version: str) -> list[Content]:
-    """``content`` as a client at ``version`` gets it: at a version without resource_link blocks, a new list with
-    each ``ResourceLink`` replaced by text (``VersionRules.resource_links``).
-    """
-    if VERSION_RULES[version].resource_links:
-        return content
-    return [_resource_link_as_text(block) if isinstance(block, ResourceLink) else block for block in content]
-
-
 def prompt_at(result: GetPromptResult, version: str) -> GetPromptResult:
-    """``result`` as a client at ``version`` gets it: at a version without resource_link blocks, a copy with each
-    message's ``ResourceLink`` replaced by text (``VersionRules.resource_links``).
-    """
-    if VERSION_RULES[version].resource_links:
-        return result
-    messages = [
-        m.model_copy(update={"content": _resource_link_as_text(m.content)})
-        if isinstance(m.content, ResourceLink)
-        else m
-        for m in result.messages
-    ]
+    """``result`` as a client at ``version`` gets it, as a copy (``_block_at``)."""
+    messages = [m.model_copy(update={"content": _block_at(m.content, version)}) for m in result.messages]
     return result.model_copy(update={"messages": messages})
 
 
-def _resource_link_as_text(link: ResourceLink) -> TextContent:
-    """The text block a client at a version without resource_link blocks gets in place of ``link``."""
-    return TextContent(text=f"{link.name}: {link.uri}")
+def _content_at(content: list[Content], version: str) -> list[Content]:
+    """``content`` as a client at ``version`` gets it, in a new list (``_block_at``)."""
+    return [_block_at(block, version) for block in content]
+
+
+def _block_at(block: Content, version: str) -> Content:
+    """``block`` as a client at ``version`` gets it: a ``ResourceLink`` becomes a text block ``<name>: <uri>`` at a
+    version without resource_link blocks (``VersionRules.resource_links``), and every other block stays.
+    """
+    if isinstance(block, ResourceLink) and not VERSION_RULES[version].resource_links:
+        return TextContent(text=f"{block.name}: {block.uri}")
+    return block
 
 
 def _build_content(td: ToolDef, result: Any) -> list[Content]:

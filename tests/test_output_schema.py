@@ -17,7 +17,7 @@ from aiohttp_mcp import AiohttpMCP, CallToolResult
 from aiohttp_mcp.protocol.models import Content, TextContent
 from aiohttp_mcp.protocol.registry import Registry, ToolError, _build_output_adapter, _build_structured_content
 
-from .utils import CONTENT_BLOCKS, MAYBE_COUNT_SCHEMA, NODE_SCHEMA, Node, content_block_tool
+from .utils import CONTENT_BLOCKS, MAYBE_COUNT_SCHEMA, NODE_SCHEMA, RESOURCE_LINK_AS_TEXT, Node, content_block_tool
 
 if sys.version_info >= (3, 12):
     from typing import TypeAliasType, TypeVar
@@ -491,26 +491,32 @@ async def test_content_block_return_goes_to_content_unchanged(block: Content) ->
     assert await registry.call_tool("block", {}) == [block]
 
 
-@pytest.mark.parametrize("version", [None, "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"])
-async def test_call_tool_at_2025_03_26_returns_a_resource_link_as_the_text_a_client_gets(version: str | None) -> None:
-    """2025-03-26 has no resource_link block (issue #152); without a version, call_tool returns the blocks as before."""
-    link, _ = CONTENT_BLOCKS["resource-link"]
-    blocks: list[Content] = [TextContent(text="hi"), link]
+LINK, _ = CONTENT_BLOCKS["resource-link"]
+
+
+@pytest.mark.parametrize(
+    ("version", "expected"),
+    [
+        (None, [TextContent(text="hi"), LINK]),
+        # 2025-03-26 has no resource_link block (issue #152)
+        ("2025-03-26", {"content": [TextContent(text="hi"), TextContent.model_validate(RESOURCE_LINK_AS_TEXT)]}),
+        ("2025-06-18", {"content": [TextContent(text="hi"), LINK]}),
+        ("2025-11-25", {"content": [TextContent(text="hi"), LINK]}),
+        ("2026-07-28", {"content": [TextContent(text="hi"), LINK]}),
+    ],
+)
+async def test_call_tool_returns_a_resource_link_as_a_client_at_the_version_gets_it(
+    version: str | None, expected: Sequence[Content] | CallToolResult
+) -> None:
+    blocks: list[Content] = [TextContent(text="hi"), LINK]
     mcp = AiohttpMCP()
 
     @mcp.tool()
     async def notes() -> list[Content]:
         return blocks
 
-    result = await mcp.call_tool("notes", {}, version=version)
-
-    if version is None:
-        assert result == [TextContent(text="hi"), link]
-    elif version == "2025-03-26":
-        assert result == {"content": [TextContent(text="hi"), TextContent(text="notes: file:///notes.txt")]}
-    else:
-        assert result == {"content": [TextContent(text="hi"), link]}
-    assert blocks == [TextContent(text="hi"), link]
+    assert await mcp.call_tool("notes", {}, version=version) == expected
+    assert blocks == [TextContent(text="hi"), LINK]
 
 
 class CheckedText(TextContent):
