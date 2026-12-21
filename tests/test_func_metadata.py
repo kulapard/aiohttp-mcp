@@ -306,7 +306,6 @@ async def test_pre_parse_json_aliased_parameter() -> None:
     meta = func_metadata(f)
     result = await meta.call_fn_with_arg_validation(
         fn=f,
-        fn_is_async=False,
         arguments_to_validate={"json": '["a", "b"]'},
         arguments_to_pass_directly=None,
     )
@@ -322,7 +321,6 @@ async def test_pre_parse_json_ignores_text_that_is_not_json() -> None:
     meta = func_metadata(f)
     result = await meta.call_fn_with_arg_validation(
         fn=f,
-        fn_is_async=False,
         arguments_to_validate={"name": "hello"},
         arguments_to_pass_directly=None,
     )
