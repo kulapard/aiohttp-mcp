@@ -234,12 +234,12 @@ async def test_get_unknown_prompt_raises(registry: Registry) -> None:
         await registry.get_prompt("nonexistent")
 
 
-def _all_kinds(a: str, /, b: str, *args: str, c: str = "c", d: str, ctx: Context, **kwargs: str) -> str:
+def _all_kinds(b: str, *args: str, c: str = "c", d: str, ctx: Context, **kwargs: str) -> str:
     return "ok"
 
 
 async def test_list_prompts_advertises_only_arguments_a_client_can_pass(registry: Registry) -> None:
-    # Positional-only, *args, **kwargs and the context parameter cannot be passed by name
+    # *args, **kwargs and the context parameter cannot be passed by name; positional-only ones are refused (#226)
     registry.register_prompt(_all_kinds)
     (prompt,) = await registry.list_prompts()
     assert prompt.arguments is not None

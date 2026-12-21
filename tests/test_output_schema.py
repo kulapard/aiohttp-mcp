@@ -1450,17 +1450,19 @@ async def test_string_argument_another_module_wrote_resolves_in_the_tool_module_
     assert tools[0].outputSchema["$defs"]["Payload"] == OWN_PAYLOAD_SCHEMA
 
 
+@pytest.mark.parametrize("decorator", ["", "    @classmethod\n"], ids=["method", "classmethod"])
 @pytest.mark.parametrize("version", ["2025-11-25", "2026-07-28"])
-async def test_forward_reference_of_a_partialmethod_call_resolves_in_the_module_of_its_function(version: str) -> None:
-    # The function partialmethod puts in place of the method is defined in functools
+async def test_forward_reference_of_a_partialmethod_call_resolves_in_the_module_of_its_function(
+    version: str, decorator: str
+) -> None:
+    # What partialmethod puts in place of the method is a function defined in functools, or a partial
     source = (
         "import functools\n"
         "\n"
         "class Payload(TypedDict):\n"
         "    text: str\n"
         "\n"
-        "class Own:\n"
-        "    def result(self, n: int) -> Annotated['Payload', 'note']:\n"
+        "class Own:\n" + decorator + "    def result(self, n: int) -> Annotated['Payload', 'note']:\n"
         "        return {'text': 'hi'}\n"
         "\n"
         "    __call__ = functools.partialmethod(result, 1)\n"
@@ -1547,7 +1549,7 @@ def test_adapter_still_incomplete_after_its_rebuild_is_not_asked_for_a_schema(ca
     Registry().register_tool(tool_module("def own() -> list[Dangling]:\n    return [3]\n")["own"])
 
     [record] = [r for r in caplog.records if r.levelno >= logging.WARNING]
-    assert record.exc_info is not None
+    assert isinstance(record.exc_info, tuple)
     assert str(record.exc_info[1]).startswith("pydantic could not build a schema for list[")
 
 

@@ -23,7 +23,7 @@ from typing import Annotated, Any, ForwardRef, Literal, Union, get_args, get_ori
 from pydantic import AnyUrl, BaseModel, PydanticUndefinedAnnotation, TypeAdapter
 
 from .context import Context, find_context_kwarg, get_current_context
-from .func_metadata import FuncMetadata, InvalidSignature, func_metadata
+from .func_metadata import FuncMetadata, InvalidSignature, call_awaiting, func_metadata
 from .models import (
     SUPPORTED_PROTOCOL_VERSIONS,
     VERSION_RULES,
@@ -92,7 +92,6 @@ class ToolDef:
     title: str | None
     description: str
     fn_metadata: FuncMetadata
-    is_async: bool
     context_kwarg: str | None
     annotations: ToolAnnotations | None = None
     icons: list[Icon] | None = None
@@ -110,7 +109,6 @@ class ResourceDef:
     description: str | None
     mime_type: str | None
     is_template: bool
-    is_async: bool
     context_kwarg: str | None
     icons: list[Icon] | None = None
     annotations: Annotations | None = None
@@ -123,12 +121,14 @@ class PromptDef:
     name: str
     title: str | None
     description: str | None
-    is_async: bool
     context_kwarg: str | None
     icons: list[Icon] | None = None
 
     def parameters(self) -> list[inspect.Parameter]:
-        """The parameters a client passes by name: not positional-only ones, ``*args``, ``**kwargs`` or the context."""
+        """The parameters a client passes by name: not ``*args``, ``**kwargs`` or the context.
+
+        Registration refuses a positional-only parameter (``_check_callable``).
+        """
         return [
             p
             for p in inspect.signature(self.fn).parameters.values()
@@ -220,6 +220,7 @@ class Registry:
         icons: list[Icon] | None = None,
     ) -> None:
         tool_name = name or get_fn_name(fn)
+        _check_callable(fn, f"Tool {tool_name!r}", variadic=False)
         tool_description = description or fn.__doc__ or ""
 
         if tool_name in self._tools and self._warn_on_duplicate_tools:
@@ -229,7 +230,6 @@ class Registry:
         skip_names = (ctx_kwarg,) if ctx_kwarg else ()
 
         meta_obj = func_metadata(fn, skip_names=skip_names)
-        is_async = inspect.iscoroutinefunction(fn)
 
         output_schema, output_adapter, structured_adapter = _build_output_adapter(fn, tool_name)
 
@@ -239,7 +239,6 @@ class Registry:
             title=title,
             description=tool_description,
             fn_metadata=meta_obj,
-            is_async=is_async,
             context_kwarg=ctx_kwarg,
             annotations=annotations,
             icons=icons,
@@ -312,7 +311,6 @@ class Registry:
         try:
             result = await td.fn_metadata.call_fn_with_arg_validation(
                 fn=td.fn,
-                fn_is_async=td.is_async,
                 arguments_to_validate=arguments,
                 arguments_to_pass_directly=extra_args,
             )
@@ -336,15 +334,15 @@ class Registry:
         icons: list[Icon] | None = None,
         annotations: Annotations | None = None,
     ) -> None:
+        _check_callable(fn, f"Resource {uri!r}", variadic=True)
         resource_name = name or get_fn_name(fn)
         is_template = _is_uri_template(uri)
         uri_params = _extract_uri_params(uri) if is_template else []
+        ctx_kwarg = find_context_kwarg(fn)
+        _check_uri_parameters(fn, f"Resource {uri!r}", uri_params, ctx_kwarg)
 
         if uri in self._resources and self._warn_on_duplicate_resources:
             logger.warning("Resource '%s' is already registered, overwriting", uri)
-
-        ctx_kwarg = find_context_kwarg(fn)
-        is_async = inspect.iscoroutinefunction(fn)
 
         self._resources[uri] = ResourceDef(
             fn=fn,
@@ -354,7 +352,6 @@ class Registry:
             description=description or fn.__doc__ or "",
             mime_type=mime_type,
             is_template=is_template,
-            is_async=is_async,
             context_kwarg=ctx_kwarg,
             icons=icons,
             annotations=annotations,
@@ -420,10 +417,7 @@ class Registry:
             except ValueError:
                 kwargs[rd.context_kwarg] = Context()
 
-        if rd.is_async:
-            result = await rd.fn(**kwargs)
-        else:
-            result = rd.fn(**kwargs)
+        result = await call_awaiting(rd.fn, kwargs)
 
         content = str(result)
         return [
@@ -445,18 +439,17 @@ class Registry:
         icons: list[Icon] | None = None,
     ) -> None:
         prompt_name = name or get_fn_name(fn)
+        _check_callable(fn, f"Prompt {prompt_name!r}", variadic=True)
         if prompt_name in self._prompts and self._warn_on_duplicate_prompts:
             logger.warning("Prompt '%s' is already registered, overwriting", prompt_name)
 
         ctx_kwarg = find_context_kwarg(fn)
-        is_async = inspect.iscoroutinefunction(fn)
 
         self._prompts[prompt_name] = PromptDef(
             fn=fn,
             name=prompt_name,
             title=title,
             description=description or fn.__doc__ or "",
-            is_async=is_async,
             context_kwarg=ctx_kwarg,
             icons=icons,
         )
@@ -490,10 +483,7 @@ class Registry:
             except ValueError:
                 kwargs[pd.context_kwarg] = Context()
 
-        if pd.is_async:
-            result = await pd.fn(**kwargs)
-        else:
-            result = pd.fn(**kwargs)
+        result = await call_awaiting(pd.fn, kwargs)
 
         # Convert result to PromptMessage
         if isinstance(result, GetPromptResult):
@@ -516,6 +506,58 @@ class Registry:
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _check_callable(fn: Callable[..., Any], label: str, *, variadic: bool) -> None:
+    """Raise ``InvalidSignature`` for a callable that would register and then fail or answer wrongly.
+
+    A positional-only parameter has a name the call cannot take: a tool's input schema or a resource template's
+    URI names it, and a call that sets it fails. Unless ``variadic``, as for a tool, whose input schema cannot
+    describe them, ``*args`` and ``**kwargs`` are refused too. A resource or a prompt takes them: ``*args`` stays
+    empty, a URI template's parameters fill a resource's ``**kwargs``, and a prompt with ``**kwargs`` takes any
+    argument (#173). ``label`` names what is registered in the error (#226).
+    """
+    try:
+        parameters = inspect.signature(fn).parameters.values()
+    except (ValueError, TypeError) as e:
+        raise InvalidSignature(f"{label} has no signature: {e}") from e
+    for parameter in parameters:
+        if reason := _unpassable(parameter, variadic=variadic):
+            raise InvalidSignature(f"{label} {reason}")
+
+
+def _check_uri_parameters(fn: Callable[..., Any], label: str, uri_params: list[str], context_kwarg: str | None) -> None:
+    """Raise ``InvalidSignature`` for a resource whose URI and function signature do not match.
+
+    The URI names each parameter once, and not the injected ``Context`` parameter, whose value would replace the
+    URI's. Each parameter without a default must be in the URI, and each URI parameter must be a parameter of the
+    function, unless it takes ``**kwargs``. The parameters are those of ``inspect.signature``, which a
+    ``functools.wraps`` wrapper takes from the function it wraps unless it sets ``__signature__`` (#226).
+    """
+    if repeated := next((p for i, p in enumerate(uri_params) if p in uri_params[:i]), None):
+        raise InvalidSignature(f"{label} names URI parameter {repeated} more than once")
+    if context_kwarg in uri_params:
+        raise InvalidSignature(f"{label} URI parameter {context_kwarg} is the injected Context parameter")
+    parameters = inspect.signature(fn).parameters.values()
+    named = {p.name for p in parameters if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)} - {context_kwarg}
+    if missing := [p.name for p in parameters if p.name in named and p.default is p.empty and p.name not in uri_params]:
+        raise InvalidSignature(f"{label} parameter {missing[0]} is not in its URI")
+    takes_any = any(p.kind is p.VAR_KEYWORD for p in parameters)
+    if extra := [p for p in uri_params if p not in named and not takes_any]:
+        raise InvalidSignature(f"{label} URI parameter {extra[0]} is not a parameter of its function")
+
+
+def _unpassable(parameter: inspect.Parameter, *, variadic: bool) -> str | None:
+    """Why ``parameter`` cannot be registered, or None if it can."""
+    if parameter.kind is parameter.POSITIONAL_ONLY:
+        return f"parameter {parameter.name} is positional-only, which a client cannot pass by name"
+    if variadic:
+        return None
+    if parameter.kind is parameter.VAR_POSITIONAL:
+        return f"takes *{parameter.name}, which a tool's input schema cannot describe"
+    if parameter.kind is parameter.VAR_KEYWORD:
+        return f"takes **{parameter.name}, which a tool's input schema cannot describe"
+    return None
 
 
 def _build_output_adapter(
@@ -784,10 +826,10 @@ def _signature_owner(fn: Callable[..., Any]) -> Any:
             owner = owner.func
         elif isinstance(method := _partialmethod(owner), functools.partialmethod):
             owner = method.func
-        elif inspect.isfunction(call := type(owner).__call__):
+        elif isinstance(call := type(owner).__call__, types.FunctionType | types.MethodType | functools.partial):
+            # A method is a classmethod __call__ bound to the class, a partial the partialmethod of one:
+            # both lead to the function, and a method has the function's globals
             owner = call
-        elif inspect.ismethod(call):  # a classmethod __call__, bound to the class
-            owner = call.__func__
         else:
             break
     return owner

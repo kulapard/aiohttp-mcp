@@ -198,17 +198,18 @@ def find_context_kwarg(fn: Callable[..., Any]) -> str | None:
         return None
 
     for param in sig.parameters.values():
-        annotation = param.annotation
-        if annotation is inspect.Parameter.empty:
-            continue
-        if annotation is Context:
+        if _names_context(param.annotation):
             return param.name
-        origin = get_origin(annotation)
-        if origin is Context:
-            return param.name
-        args = get_args(annotation)
-        if args:
-            for arg in args:
-                if arg is Context or get_origin(arg) is Context:
-                    return param.name
     return None
+
+
+def _names_context(annotation: Any) -> bool:
+    """True if ``annotation`` is Context or a generic alias of it, or has one among its type arguments.
+
+    ``Context | None`` and ``Annotated[Context, ...]`` match, and so does ``list[Context]``.
+    """
+    if annotation is inspect.Parameter.empty:
+        return False
+    if annotation is Context or get_origin(annotation) is Context:
+        return True
+    return any(arg is Context or get_origin(arg) is Context for arg in get_args(annotation))
