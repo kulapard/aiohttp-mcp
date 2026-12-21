@@ -3,7 +3,8 @@
 CRAP = complexity² · (1 - coverage)³ + complexity, per function. The complexity is the one ruff's ``C901`` caps
 (mccabe), and the coverage is ``summary.percent_covered`` of coverage.py's JSON report (lines and branches
 together, as ``branch = true``). Each function of the report is matched with its complexity on its file and the
-line of its ``def``.
+line of its ``def``, both ways: a function ruff counts that the report lacks (a module never imported, say) fails
+the check, as does one of the report that ruff does not count.
 
 Usage: ``uv run scripts/crap.py coverage.json``; ``make crap-check`` writes the report from ``.coverage`` and runs it.
 """
@@ -28,6 +29,8 @@ RUFF = [
     *["--ignore-noqa", "--output-format", "json", "--exit-zero"],
 ]
 _COMPLEXITY = re.compile(r"is too complex \((\d+) > 0\)$")
+# Before 7.17.3, coverage.py kept one entry for a repeated name, such as a property's getter and setter: the last
+MINIMUM_COVERAGE = (7, 17, 3)
 
 
 @dataclass(frozen=True)
@@ -62,23 +65,33 @@ def complexities(diagnostics: list[dict[str, Any]], root: Path) -> dict[tuple[st
 
 
 def scores(report: dict[str, Any], complexity: dict[tuple[str, int], int]) -> list[Score]:
-    """A score for each function of a coverage.py JSON report, highest first."""
+    """A score for each function of a coverage.py JSON report, highest first.
+
+    Every function of the report must have a complexity, and every function with a complexity must be in the report.
+    """
+    version = report["meta"]["version"]
+    if tuple(int(part) for part in re.findall(r"\d+", version)[:3]) < MINIMUM_COVERAGE:
+        raise SystemExit(f"coverage.py {version} wrote the report; this check needs 7.17.3 or later (uv sync)")
     found: list[Score] = []
     unmatched: list[str] = []
     for path, file in report["files"].items():
         for name, function in file["functions"].items():
             if not name:  # the code outside any function
                 continue
-            if "start_line" not in function:
-                raise SystemExit("The coverage report has no start_line: it needs coverage.py 7.13.1 or later")
             line = function["start_line"]
             if (path, line) not in complexity:
                 unmatched.append(f"{path}:{line} {name}")
                 continue
             coverage = function["summary"]["percent_covered"] / 100
             found.append(Score(path, line, name, complexity[path, line], coverage))
+    missing = sorted(complexity.keys() - {(score.path, score.line) for score in found})
+    errors = []
     if unmatched:
-        raise SystemExit("No complexity from ruff for:\n" + "\n".join(f"  {u}" for u in unmatched))
+        errors.append("No complexity from ruff for:\n" + "\n".join(f"  {u}" for u in unmatched))
+    if missing:
+        errors.append("Not in the coverage report:\n" + "\n".join(f"  {path}:{line}" for path, line in missing))
+    if errors:
+        raise SystemExit("\n".join(errors))
     return sorted(found, key=lambda score: score.crap, reverse=True)
 
 

@@ -61,6 +61,7 @@ include = [
 
 [dependency-groups]
 dev = [
+    "coverage>=7.17.3",  # scripts/crap.py: one entry per function, a property's getter and setter included
     "mcp>=2.3.0,<3.0.0",
     "mypy>=1.15.0",
     "python-dotenv>=1.1.0",

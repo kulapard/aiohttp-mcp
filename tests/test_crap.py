@@ -38,7 +38,7 @@ def diagnostic(path: str, row: int, complexity: int) -> dict[str, Any]:
 
 def report(functions: dict[str, dict[str, Any]]) -> dict[str, Any]:
     """A coverage.py JSON report with one file."""
-    return {"files": {"aiohttp_mcp/a.py": {"functions": functions}}}
+    return {"meta": {"version": "7.18.0"}, "files": {"aiohttp_mcp/a.py": {"functions": functions}}}
 
 
 def function(start_line: int, percent_covered: float) -> dict[str, Any]:
@@ -74,9 +74,27 @@ def test_scores_highest_first_without_module_level_code() -> None:
     assert [(s.name, s.line, s.complexity, s.coverage) for s in found] == [("C.g", 7, 5, 0.5), ("f", 3, 2, 1.0)]
 
 
-def test_scores_refuse_a_report_without_start_line() -> None:
-    with pytest.raises(SystemExit, match=r"coverage\.py 7\.13\.1 or later"):
-        crap.scores(report({"f": {"summary": {"percent_covered": 100.0}}}), {})
+@pytest.mark.parametrize("version", ["7.13.5", "7.17.2"])
+def test_scores_refuse_a_report_of_an_older_coverage(version: str) -> None:
+    old = {**report({"f": function(3, 100.0)}), "meta": {"version": version}}
+
+    with pytest.raises(SystemExit, match=rf"coverage\.py {version} wrote the report; this check needs 7\.17\.3"):
+        crap.scores(old, {("aiohttp_mcp/a.py", 3): 2})
+
+
+def test_scores_of_a_report_from_a_prerelease() -> None:
+    newer = {**report({"f": function(3, 100.0)}), "meta": {"version": "7.18.1a0"}}
+
+    assert [s.name for s in crap.scores(newer, {("aiohttp_mcp/a.py", 3): 2})] == ["f"]
+
+
+def test_scores_refuse_a_function_missing_from_the_report() -> None:
+    """A property's getter, which coverage.py before 7.17.3 left out, or a function of a module never imported."""
+    with pytest.raises(SystemExit, match=r"Not in the coverage report:\n  aiohttp_mcp/a\.py:3\n  aiohttp_mcp/b\.py:1$"):
+        crap.scores(
+            report({"C.prop": function(10, 100.0)}),
+            {("aiohttp_mcp/a.py", 3): 5, ("aiohttp_mcp/a.py", 10): 1, ("aiohttp_mcp/b.py", 1): 5},
+        )
 
 
 def test_scores_refuse_a_function_without_complexity() -> None:

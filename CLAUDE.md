@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 - **Run tests**: `uv run pytest` (with coverage reporting configured)
 - **Lint code**: `make lint` (runs pre-commit hooks, mypy, and ty)
-- **Check CRAP score**: `make crap` runs the tests, then `make crap-check`, which writes `coverage.json` from the last run's `.coverage` and runs `uv run scripts/crap.py coverage.json`: every function of `aiohttp_mcp/` must score below 20 (#219; #220 lowers it to 8). CRAP is complexity² · (1 − coverage)³ + complexity, with the complexity ruff's `C901` counts and coverage.py's `percent_covered` (lines and branches) of the function. CI runs `make crap-check` in each leg of `test`, so every Python version must pass
+- **Check CRAP score**: `make crap` runs the tests, then `make crap-check`, which writes `coverage.json` from the last run's `.coverage` and runs `uv run scripts/crap.py coverage.json`: every function of `aiohttp_mcp/` must score below 20 (#219; #220 lowers it to 8). CRAP is complexity² · (1 − coverage)³ + complexity, with the complexity ruff's `C901` counts and coverage.py's `percent_covered` (lines and branches) of the function, matched on file and `def` line both ways: a function missing from either side fails the check. It needs coverage.py 7.17.3 or later (dev group), the first to keep both of a property's getter and setter. CI runs `make crap-check` in each leg of `test`, so every Python version must pass
 - **Type checking**: `uv run mypy .`
 - **Build package**: `uv build`
 - **Clean artifacts**: `make clean`
