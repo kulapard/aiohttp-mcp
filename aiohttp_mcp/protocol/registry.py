@@ -4,8 +4,8 @@ Manages registration, listing, and execution of MCP primitives.
 Replaces FastMCP's internal tool/resource/prompt management.
 """
 
-import contextlib
 import dataclasses
+import functools
 import inspect
 import json as _json_module
 import logging
@@ -229,7 +229,7 @@ class Registry:
         meta_obj = func_metadata(fn, skip_names=skip_names)
         is_async = inspect.iscoroutinefunction(fn)
 
-        output_schema, output_adapter, structured_adapter = _build_output_adapter(fn)
+        output_schema, output_adapter, structured_adapter = _build_output_adapter(fn, tool_name)
 
         self._tools[tool_name] = ToolDef(
             fn=fn,
@@ -518,6 +518,7 @@ class Registry:
 
 def _build_output_adapter(
     fn: Callable[..., Any],
+    name: str,
 ) -> tuple[dict[str, Any] | None, TypeAdapter[Any] | None, TypeAdapter[Any] | None]:
     """Inspect a function's return annotation and build outputSchema + TypeAdapters.
 
@@ -545,7 +546,16 @@ def _build_output_adapter(
         return None, None, None
 
     # Before TypeAdapter, which would resolve a forward reference in this module instead of the tool's
-    annotation = _resolved_return_annotation(fn, sig.return_annotation)
+    try:
+        annotation = _resolved_return_annotation(fn, sig.return_annotation)
+    except NameError as exc:
+        logger.warning(
+            "Tool '%s' gets no outputSchema: its return annotation %r names what its module does not define (%s)",
+            name,
+            sig.return_annotation,
+            exc,
+        )
+        return None, None, None
     return_type = get_args(annotation)[0] if get_origin(annotation) is Annotated else annotation
     # structuredContent would only repeat the text the tool returns
     if _read_through(return_type, set()) in _TEXT_LIKE_TYPES:
@@ -603,18 +613,38 @@ def _output_schema_at(td: ToolDef, version: str | None) -> dict[str, Any] | None
 def _resolved_return_annotation(fn: Callable[..., Any], annotation: Any) -> Any:
     """``annotation``, the return annotation of the tool's signature, with forward references resolved, metadata kept.
 
-    They resolve in the module of the function the signature comes from: ``fn``, or the function its
-    ``__wrapped__`` chain reaches, stopping as ``inspect.signature`` does at an explicit ``__signature__``.
-    ``annotation`` itself where ``get_type_hints`` cannot resolve it. Up to Python 3.13 equal
-    ``Annotated[...]`` expressions in different modules share one ``ForwardRef``, which keeps the
-    value it was first evaluated to. A ``localns`` that is not the module's globals makes
-    ``get_type_hints`` evaluate it again, in that module.
+    They resolve in the module of the function the signature comes from (``_signature_owner``).
+    ``NameError`` for a forward reference that names nothing there; ``annotation`` itself where
+    ``get_type_hints`` cannot read it otherwise, such as a parameter that is not an expression, for
+    pydantic may still build it. Up to Python 3.13 equal ``Annotated[...]`` expressions in different
+    modules share one ``ForwardRef``, which keeps the value it was first evaluated to. A ``localns``
+    that is not the module's globals makes ``get_type_hints`` evaluate it again, in that module.
     """
-    owner = inspect.unwrap(fn, stop=lambda f: hasattr(f, "__signature__"))
+    owner = _signature_owner(fn)
     return_only = types.SimpleNamespace(__annotations__={"return": annotation})
-    with contextlib.suppress(Exception):  # a name get_type_hints cannot resolve
-        annotation = get_type_hints(return_only, getattr(owner, "__globals__", {}), {}, include_extras=True)["return"]
-    return annotation
+    try:
+        return get_type_hints(return_only, getattr(owner, "__globals__", {}), {}, include_extras=True)["return"]
+    except NameError:
+        raise
+    except Exception:
+        return annotation
+
+
+def _signature_owner(fn: Callable[..., Any]) -> Any:
+    """The function whose signature ``inspect.signature(fn)`` gives, so its module is where the annotations resolve.
+
+    It follows what ``inspect.signature`` follows: a ``__wrapped__`` chain, stopping at an explicit
+    ``__signature__``, the ``func`` of a ``functools.partial``, and the ``__call__`` of a callable instance's class.
+    """
+    owner: Any = fn
+    while True:
+        owner = inspect.unwrap(owner, stop=lambda f: hasattr(f, "__signature__"))
+        if isinstance(owner, functools.partial):
+            owner = owner.func
+        elif inspect.isfunction(call := type(owner).__call__):
+            owner = call
+        else:
+            return owner
 
 
 def _returns_content_blocks(return_type: Any, core_schema: Mapping[str, Any]) -> bool:
