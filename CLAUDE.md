@@ -6,6 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 - **Run tests**: `uv run pytest` (with coverage reporting configured)
 - **Lint code**: `make lint` (runs pre-commit hooks, mypy, and ty)
+- **Check CRAP score**: `make crap` runs the tests, then `make crap-check`, which writes `coverage.json` from the last run's `.coverage` and runs `uv run scripts/crap.py coverage.json`: every function of `aiohttp_mcp/` must score below 20 (#219; #220 lowers it to 8). CRAP is complexity² · (1 − coverage)³ + complexity, with the complexity ruff's `C901` counts and coverage.py's `percent_covered` (lines and branches) of the function, matched on file and `def` line both ways: a function missing from either side fails the check. It needs coverage.py 7.17.3 or later (dev group), the first to keep both of a property's getter and setter. CI runs `make crap-check` in each leg of `test`, so every Python version must pass
 - **Type checking**: `uv run mypy .`
 - **Build package**: `uv build`
 - **Clean artifacts**: `make clean`
@@ -292,6 +293,7 @@ See `examples/server_context.py` for a complete example showing shared state via
 - Test utilities are in `tests/utils.py`
 - Admission rules are tested in-process through `admit` in `tests/test_admission.py`, one table row per rule on a real `web.Request`; add a rule there as a row, not as a transport test. Batches are tested through `StreamableHTTPEndpoint` in `tests/test_batch.py`. Transport and HTTP tests keep one test per kind of decision (admitted, refused before parse, refused after parse) to check the wiring
 - Run individual test files: `uv run pytest tests/test_<module>.py`
+- `tests/test_crap.py` tests `scripts/crap.py` on small inputs without running ruff, which `test-floors` does not install
 - The CI job `test-floors` runs the suite on Python 3.11 with the lowest `aiohttp`, `aiohttp-sse` and `pydantic` that `pyproject.toml` allows (`uv pip compile --resolution lowest-direct`), leaving out `mcp` and `tests/test_mcp_client_interop.py`, and fails if a resolved version is not the declared lower bound (a yanked release, say). A change that needs a newer release raises that lower bound. Reproduce it in a separate venv with `uv pip`, as the job does, compiling into a new file, since `uv pip compile -o` keeps the pins of an existing one: `uv sync` and a plain `uv run` resolve the dev group, and its `mcp` lifts pydantic above the floor
 - `mcp` package (>= 2.3) is a dev dependency used only as a client: `tests/test_mcp_client_interop.py` drives the server with `mcp.Client` over real HTTP, and `examples/client.py` uses it
 - Disconnect tests (`tests/test_disconnect.py`) run on `web.AppRunner` defaults and with `handler_cancellation=True`, and close a raw socket

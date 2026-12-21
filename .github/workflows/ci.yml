@@ -109,6 +109,12 @@ jobs:
           use_oidc: true
           fail_ci_if_error: true
 
+      # After the uploads, so that a failure here still reports coverage. It writes coverage.json from .coverage here,
+      # since the upload would also send a coverage.json written before it (codecov-cli matches *coverage*.*). On this
+      # Python's coverage: each version must pass, since version-dependent code is covered on some only
+      - name: Check the CRAP score of every function
+        run: make crap-check
+
   # The suite on the lowest versions of the direct runtime dependencies that pyproject.toml allows.
   # The dev dependency mcp needs a newer pydantic, so it and its interop tests stay out.
   test-floors:
