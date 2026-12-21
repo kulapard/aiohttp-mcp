@@ -98,8 +98,8 @@ class Refused:
 async def admit(request: web.Request, supported_versions: list[str]) -> Admitted | AdmittedBatch | Refused:
     """Decide whether the server handles the POST ``request``, and at which served version.
 
-    Checks, in order: Accept, Content-Type, size, parse, request id, version, ``_meta``, ``Mcp-Method``,
-    ``Mcp-Name``. A JSON array is a batch (``_admit_batch``).
+    Checks, in order: Accept, Content-Type, size, parse, request id, then version, ``_meta``, ``Mcp-Method``,
+    ``Mcp-Name`` (``_admit_message``). A JSON array is a batch (``_admit_batch``).
     """
     refused = _check_media_types(request)
     if refused is not None:
@@ -120,10 +120,22 @@ async def admit(request: web.Request, supported_versions: list[str]) -> Admitted
             return _refused(HTTPStatus.BAD_REQUEST, _INVALID_ID)
         message = JSONRPCMessage.model_validate(raw)
     except ValidationError as e:
-        if any(err["type"] == "json_invalid" for err in e.errors()):
-            return _refused(HTTPStatus.BAD_REQUEST, f"Parse error: {e!s}", PARSE_ERROR)
-        return _refused(HTTPStatus.BAD_REQUEST, f"Validation error: {e!s}", INVALID_PARAMS)
+        return _invalid_body(e)
+    return _admit_message(request, message, supported_versions)
 
+
+def _invalid_body(error: ValidationError) -> Refused:
+    """Refuse a body that is not JSON (``PARSE_ERROR``) or not a JSON-RPC message (``INVALID_PARAMS``)."""
+    if any(err["type"] == "json_invalid" for err in error.errors()):
+        return _refused(HTTPStatus.BAD_REQUEST, f"Parse error: {error!s}", PARSE_ERROR)
+    return _refused(HTTPStatus.BAD_REQUEST, f"Validation error: {error!s}", INVALID_PARAMS)
+
+
+def _admit_message(request: web.Request, message: JSONRPCMessage, supported_versions: list[str]) -> Admitted | Refused:
+    """Admit a single message.
+
+    Checks, in order: version, then for a request ``_meta``, ``Mcp-Method``, ``Mcp-Name``.
+    """
     # A refused notification or response answers no request of the client: its error has no id
     request_id = message.root.id if isinstance(message.root, JSONRPCRequest) else None
     served_version = _served_version(request, supported_versions, request_id)
@@ -181,14 +193,23 @@ def _admit_batch(request: web.Request, raw: list[Any], supported_versions: list[
         return _refused(
             HTTPStatus.BAD_REQUEST, "Invalid Request: a batch cannot mix responses with requests or notifications"
         )
+    return AdmittedBatch(served_version=served_version, elements=_batch_elements(request, messages, served_version))
 
+
+def _batch_elements(
+    request: web.Request, messages: list[JSONRPCMessage | ErrorData], served_version: str
+) -> list[JSONRPCRequest | JSONRPCError]:
+    """The elements of an admitted batch, in order: each request to handle, or the error that answers an element.
+
+    Notifications and responses are left out.
+    """
     elements: list[JSONRPCRequest | JSONRPCError] = []
     for message in messages:
         if isinstance(message, ErrorData):
             elements.append(JSONRPCError(error=message))
         elif isinstance(message.root, JSONRPCRequest):
             elements.append(_batch_request(request, message.root, served_version))
-    return AdmittedBatch(served_version=served_version, elements=elements)
+    return elements
 
 
 def _batch_element(raw: Any) -> JSONRPCMessage | ErrorData:
