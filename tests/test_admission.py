@@ -7,6 +7,7 @@ transport answers a refusal. The terms follow GLOSSARY.md.
 
 import asyncio
 import json
+import sys
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from typing import Any
@@ -301,6 +302,19 @@ class StartsWith:
 )
 async def test_admit(case: Case, decision: Admitted | Refused) -> None:
     assert await admit(build_request(case), case.supported_versions) == decision
+
+
+async def test_request_id_is_checked_whatever_python_s_integer_digit_limit() -> None:
+    # json.loads raises ValueError on an integer literal longer than this limit, which pydantic's parser reads
+    previous_limit = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(640)
+    try:
+        body = b'{"jsonrpc":"2.0","method":"tools/list","id":null,"params":{"n":1' + b"0" * 1000 + b"}}"
+        decision = await admit(build_request(Case(body=body)), SUPPORTED_PROTOCOL_VERSIONS)
+    finally:
+        sys.set_int_max_str_digits(previous_limit)
+
+    assert decision == refused(HTTPStatus.BAD_REQUEST, INVALID_REQUEST, INVALID_REQUEST_ID_MESSAGE)
 
 
 async def test_refusal_before_parse_is_a_json_rpc_error() -> None:

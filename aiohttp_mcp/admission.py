@@ -7,12 +7,12 @@ Admission reads HTTP; nothing in ``protocol/`` does. Only a POST reaches it:
 the server answers every other HTTP method with 405 (ADR 0003).
 """
 
-import json
 from dataclasses import dataclass
 from http import HTTPStatus
+from typing import Any
 
 from aiohttp import web
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from .protocol.models import (
     CLIENT_CAPABILITIES_META_KEY,
@@ -37,6 +37,9 @@ MAXIMUM_MESSAGE_SIZE = 4 * 1024 * 1024  # 4MB
 # Content types
 CONTENT_TYPE_JSON = "application/json"
 CONTENT_TYPE_SSE = "text/event-stream"
+
+# Reads a body once, so that the id check and the message models see the same value
+_JSON: TypeAdapter[Any] = TypeAdapter(Any)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -79,13 +82,14 @@ async def admit(request: web.Request, supported_versions: list[str]) -> Admitted
     if len(body) > MAXIMUM_MESSAGE_SIZE:
         return _refused(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Payload Too Large: Message exceeds maximum size")
 
-    # Basic, Requests: "Requests MUST include a string or integer ID. Unlike base JSON-RPC, the ID MUST NOT be null."
-    # Read the id before the message models do: they coerce a bool to 1 and match an invalid request to another model
-    if _has_invalid_request_id(body):
-        return _refused(HTTPStatus.BAD_REQUEST, "Invalid Request: id must be a string or an integer")
-
     try:
-        message = JSONRPCMessage.model_validate_json(body)
+        raw = _JSON.validate_json(body)
+        # Basic, Requests: "Requests MUST include a string or integer ID.
+        # Unlike base JSON-RPC, the ID MUST NOT be null." Read it before the message models do: they coerce a bool
+        # to 1 and match an invalid request to another model
+        if _has_invalid_request_id(raw):
+            return _refused(HTTPStatus.BAD_REQUEST, "Invalid Request: id must be a string or an integer")
+        message = JSONRPCMessage.model_validate(raw)
     except ValidationError as e:
         if any(err["type"] == "json_invalid" for err in e.errors()):
             return _refused(HTTPStatus.BAD_REQUEST, f"Parse error: {e!s}", PARSE_ERROR)
@@ -103,15 +107,11 @@ async def admit(request: web.Request, supported_versions: list[str]) -> Admitted
     return Admitted(served_version=served_version, message=message)
 
 
-def _has_invalid_request_id(body: str) -> bool:
-    """True if the body is a JSON object with a ``method`` and an ``id`` that is not a string or an integer.
+def _has_invalid_request_id(raw: Any) -> bool:
+    """True if ``raw`` is a JSON object with a ``method`` and an ``id`` that is not a string or an integer.
 
-    A body that is not JSON is left to the parse step, and an object without a ``method`` is not a request.
+    An object without a ``method`` is not a request.
     """
-    try:
-        raw = json.loads(body)
-    except (ValueError, RecursionError):
-        return False
     if not isinstance(raw, dict) or "method" not in raw or "id" not in raw:
         return False
     request_id = raw["id"]
