@@ -347,6 +347,17 @@ At every version, `str`, `bytes`, `None` and `Any` get no schema, since `structu
 
 `mcp.list_tools(version=...)` and `mcp.call_tool(name, arguments, version=...)` show what a client at a given protocol version gets: the tools with that version's `outputSchema`, and a `CallToolResult` dict with `content` and, when the tool sends it, `structuredContent`. Without a version they return what they did before.
 
+### Callable Forms
+
+A tool, resource or prompt can be any callable whose parameters a client can pass by name: a function or `async def`, a lambda, a bound method, a `staticmethod` or `classmethod`, a `functools.partial`, an instance with a `__call__` (sync or `async def`), a class, or a wrapper made with `functools.wraps`. Whatever it returns that is awaitable, such as the coroutine of a sync wrapper around an `async def`, is awaited before its value is sent.
+
+Registration raises `InvalidSignature` (`aiohttp_mcp.protocol.func_metadata`), with the tool name, resource URI or prompt name and the reason, for a callable that would fail or send something wrong on every call, so the decorator fails when its module is imported:
+
+- **A generator or async generator function**, also as a bound method, a `functools.partial` or a `__call__`: return a list instead of yielding values. A sync wrapper that returns a generator cannot be told apart from one that returns a list, and is not refused.
+- **A positional-only parameter** (`def f(x, /)`), also in built-ins such as `abs`: a client passes every argument by name. Drop the `/`, or wrap the built-in in a function with named parameters.
+- **`*args` or `**kwargs` in a tool**, which its input schema cannot describe, as in a decorator's `def wrapper(*args, **kwargs)`: name the parameters, or apply `functools.wraps(fn)` to the wrapper so that the tool gets the signature of `fn`. A resource or prompt may take them: `*args` stays empty, a resource template's URI parameters fill `**kwargs`, and a prompt with `**kwargs` takes any argument.
+- **A callable without a signature**, such as `int`.
+
 ### Client Example
 
 Here's how to create a client that interacts with the MCP server using the `mcp` client library:
@@ -389,6 +400,7 @@ For more examples, check the [examples](examples) directory.
 - **Custom handlers:** an application that routes to `AppBuilder.streamable_http_handler` from its own handler calls `app_builder.end_requests_on_shutdown(app)` (see [Cancellation](#cancellation)).
 - **2026-07-28 clients:** the official `mcp` client uses 2026-07-28 by default. Replace every instance of a multi-instance deployment at once, and create the client with a `log_level` to get `ctx.info()` and the other log messages. Such a client cancels a request by closing its stream, for example on its read timeout, and the tool then gets `asyncio.CancelledError`: work that must finish goes into `asyncio.shield()` (see [Cancellation](#cancellation) and [Protocol 2026-07-28](#protocol-2026-07-28)).
 - **Responses:** in SSE mode a request that sends no notification and answers within 15 s, such as `tools/list`, gets `Content-Type: application/json` instead of an SSE stream with one event; MCP clients accept both. At legacy versions a tool that returns a scalar or a list no longer sends `structuredContent` wrapped as `{"result": ...}`, as FastMCP did: a client that read it parses the text instead.
+- **Registration:** a tool, resource or prompt that is a generator function or has a positional-only parameter, and a tool with `*args` or `**kwargs`, now raises `InvalidSignature` when it is registered. Each failed on every call, or sent its generator object as text (see [Callable Forms](#callable-forms)).
 - **Requirements:** Python 3.11 or later, `aiohttp` 3.11.0 or later and `aiohttp-sse` 3.x: lift a pin below them. `pydantic` stays at 2.11.0 or later, which 0.7.x already needed through `mcp`. `mcp` and `anyio` are no longer installed with aiohttp-mcp: install them yourself if your code imports them.
 
 ## Development
