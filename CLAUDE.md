@@ -169,11 +169,11 @@ async def get_config(service: str) -> str:
 
 
 @mcp.tool()
-async def deploy(service: str) -> str:
-    """Deploy a service using its registered config."""
+async def deploy_config(service: str) -> str:
+    """Return the config a deployment of the service would use, read from its resource."""
     ctx = get_current_context()
-    config = await ctx.read_resource(f"config://{service}")
-    return f"Deployed {service} with {config}"
+    [config] = await ctx.read_resource(f"config://{service}")  # the resource's contents: one text item here
+    return f"{service} deploys with {config.text}"
 ```
 
 **Why not just call the function directly?** Because resource functions may be registered dynamically, discovered at import time, or live in separate modules. `read_resource` decouples tools from resource implementations — tools only need the URI, not a reference to the function. It also supports URI template matching (e.g., `config://{service}`), which plain function calls cannot leverage.

@@ -166,7 +166,7 @@ def review_code(code: str, language: str = "Python") -> str:
 web.run_app(build_mcp_app(mcp, path="/mcp"))
 ```
 
-A tool's parameters, from their type hints, become its input schema. A resource URI with `{name}` in it is a template, whose parts fill the parameters of the same name. A prompt's parameters become its arguments, required when they have no default; a prompt that returns a string answers `prompts/get` with it as one user message, and one that returns a list of `PromptMessage` (`aiohttp_mcp.protocol.models`) with those messages.
+A tool's parameters, except an injected `Context` (see [Context Access](#context-access)), become its input schema, from their type hints. A resource URI with `{name}` in it is a template, whose parts fill the parameters of the same name. A prompt's parameters that a client passes by name, which leaves out positional-only ones, `*args`, `**kwargs` and an injected `Context`, become its arguments, required when they have no default; a prompt that returns a string answers `prompts/get` with it as one user message, and one that returns a list of `PromptMessage` (`aiohttp_mcp.protocol.models`) with those messages.
 
 ### Server Name and Version
 
@@ -223,7 +223,7 @@ async def my_tool(query: str, ctx: Context) -> str:
 **Context capabilities:**
 
 - `ctx.request` — aiohttp `Request` (headers, cookies, client IP)
-- `ctx.app` — aiohttp `Application` for shared state (`ctx.app["db_pool"]`; see [Tools with Shared Resources](#tools-with-shared-resources))
+- `ctx.app` — aiohttp `Application` for shared state (`ctx.app[db_pool]`, with the key the application stored it under; see [Tools with Shared Resources](#tools-with-shared-resources))
 - `ctx.request_id` — JSON-RPC request ID
 - `ctx.protocol_version` — MCP protocol version the request is served at
 - `await ctx.log(level, msg)` / `info(msg)` / `debug()` / `warning()` / `error()` — send log to client; `log()` takes any of the eight log levels (`debug` to `emergency`) and raises `ValueError` for another; for the messages a 2026-07-28 request gets, see [Protocol 2026-07-28](#protocol-2026-07-28)
@@ -282,8 +282,8 @@ class UserResult(BaseModel):
 
 
 @mcp.tool()
-async def create_user(data: UserData) -> UserResult:
-    """Create a new user."""
+async def build_user(data: UserData) -> UserResult:
+    """Build a user record from the input, with a fixed example ID."""
     # Input: dataclass validated from dict/JSON automatically
     # Output: BaseModel serialized to JSON, outputSchema auto-generated
     return UserResult(id="123", name=data.name, email=data.email)
