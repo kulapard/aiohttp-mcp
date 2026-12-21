@@ -105,7 +105,10 @@ async def admit(request: web.Request, supported_versions: list[str]) -> Admitted
     if refused is not None:
         return refused
 
-    body = await _read_body(request)
+    try:
+        body = await _read_body(request)
+    except UnicodeDecodeError:
+        return _refused(HTTPStatus.BAD_REQUEST, "Parse error: Invalid character encoding", code=PARSE_ERROR)
     if body is None:
         return _refused(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Payload Too Large: Message exceeds maximum size")
 

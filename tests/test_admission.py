@@ -262,6 +262,11 @@ class StartsWith:
             id="post-not-json-text",
         ),
         pytest.param(
+            Case(body=b"\xff"),
+            refused(HTTPStatus.BAD_REQUEST, PARSE_ERROR, StartsWith("Parse error: ")),
+            id="post-invalid-utf-8",
+        ),
+        pytest.param(
             Case(body={"jsonrpc": "2.0", "id": 7}),
             refused(HTTPStatus.BAD_REQUEST, INVALID_PARAMS, StartsWith("Validation error: ")),
             id="post-not-a-json-rpc-message",
