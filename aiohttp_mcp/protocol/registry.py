@@ -522,6 +522,7 @@ def _build_output_adapter(
 ) -> tuple[dict[str, Any] | None, TypeAdapter[Any] | None, TypeAdapter[Any] | None]:
     """Inspect a function's return annotation and build outputSchema + TypeAdapters.
 
+    ``name`` is the tool's registered name, which the log messages give.
     Returns (output_schema, output_adapter, structured_adapter) where:
     - output_schema is the JSON Schema of the serialized return value, whatever its root;
       ``_output_schema_at`` decides which protocol versions see it. ``str``, ``bytes``, ``None``
@@ -537,7 +538,7 @@ def _build_output_adapter(
     except (ValueError, TypeError):
         logger.debug(
             "Could not inspect signature of '%s' for outputSchema generation",
-            getattr(fn, "__qualname__", fn),
+            name,
             exc_info=True,
         )
         return None, None, None
@@ -548,11 +549,13 @@ def _build_output_adapter(
     # Before TypeAdapter, which would resolve a forward reference in this module instead of the tool's
     try:
         annotation = _resolved_return_annotation(fn, sig.return_annotation)
-    except NameError as exc:
+    except Exception as exc:
         logger.warning(
-            "Tool '%s' gets no outputSchema: its return annotation %r names what its module does not define (%s)",
+            "Tool '%s' gets no outputSchema: a forward reference in its return annotation %r does not resolve"
+            " where the tool is defined (%s: %s)",
             name,
             sig.return_annotation,
+            type(exc).__name__,
             exc,
         )
         return None, None, None
@@ -567,7 +570,7 @@ def _build_output_adapter(
     except Exception:
         logger.warning(
             "Could not generate outputSchema for '%s' with return annotation %r",
-            getattr(fn, "__qualname__", fn),
+            name,
             annotation,
             exc_info=True,
         )
@@ -613,20 +616,19 @@ def _output_schema_at(td: ToolDef, version: str | None) -> dict[str, Any] | None
 def _resolved_return_annotation(fn: Callable[..., Any], annotation: Any) -> Any:
     """``annotation``, the return annotation of the tool's signature, with forward references resolved, metadata kept.
 
-    They resolve in the module of the function the signature comes from (``_signature_owner``).
-    ``NameError`` for a forward reference that names nothing there; ``annotation`` itself where
-    ``get_type_hints`` cannot read it otherwise, such as a parameter that is not an expression, for
-    pydantic may still build it. Up to Python 3.13 equal ``Annotated[...]`` expressions in different
-    modules share one ``ForwardRef``, which keeps the value it was first evaluated to. A ``localns``
-    that is not the module's globals makes ``get_type_hints`` evaluate it again, in that module.
+    They resolve in the module of the function the signature comes from (``_signature_owner``), and
+    a forward reference that does not resolve there raises what ``get_type_hints`` raised, never to
+    resolve in this module instead. A string parameter that is not an expression, such as a tag,
+    is no forward reference: there ``annotation`` itself, which pydantic may still build. Up to
+    Python 3.13 equal ``Annotated[...]`` expressions in different modules share one ``ForwardRef``,
+    which keeps the value it was first evaluated to. A ``localns`` that is not the module's globals
+    makes ``get_type_hints`` evaluate it again, in that module.
     """
     owner = _signature_owner(fn)
     return_only = types.SimpleNamespace(__annotations__={"return": annotation})
     try:
         return get_type_hints(return_only, getattr(owner, "__globals__", {}), {}, include_extras=True)["return"]
-    except NameError:
-        raise
-    except Exception:
+    except SyntaxError:
         return annotation
 
 
@@ -634,7 +636,9 @@ def _signature_owner(fn: Callable[..., Any]) -> Any:
     """The function whose signature ``inspect.signature(fn)`` gives, so its module is where the annotations resolve.
 
     It follows what ``inspect.signature`` follows: a ``__wrapped__`` chain, stopping at an explicit
-    ``__signature__``, the ``func`` of a ``functools.partial``, and the ``__call__`` of a callable instance's class.
+    ``__signature__``, the ``func`` of a ``functools.partial``, and the ``__call__`` of a callable instance's class,
+    in any order. A callable instance or partial with a ``__signature__`` of its own still goes on to the function
+    that implements it, for it has no module of its own to resolve in.
     """
     owner: Any = fn
     while True:

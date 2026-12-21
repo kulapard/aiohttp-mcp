@@ -771,13 +771,24 @@ async def test_forward_reference_to_a_name_defined_nowhere_registers_without_out
 # -- Tests: a forward reference get_type_hints cannot resolve does not resolve in registry.py (issue #217) --
 
 
-@pytest.mark.parametrize("version", ["2025-11-25", "2026-07-28"])
-async def test_forward_reference_to_a_name_only_the_registry_imports_has_no_output_schema(
-    version: str, caplog: pytest.LogCaptureFixture
-) -> None:
+# A forward reference that get_type_hints cannot resolve in the tool's module, but registry.py would
+UNRESOLVED_REFERENCES = [
     # registry.py imports the MCP Icon; the tool's module defines no Icon
-    namespace: dict[str, Any] = {"Annotated": Annotated}
-    exec("async def own() -> Annotated['Icon', 'note']:\n    return {'text': 'hi'}\n", namespace)
+    pytest.param("Icon", {}, id="name-not-defined"),
+    # registry.py imports typing; the tool's module binds typing to an object without Dict
+    pytest.param("typing.Dict[str, int]", {"typing": types.SimpleNamespace()}, id="attribute-not-defined"),
+    # Not a type: get_type_hints refuses it on Python 3.11, pydantic on every version
+    pytest.param("Icon", {"Icon": 3}, id="not-a-type"),
+]
+
+
+@pytest.mark.parametrize("version", ["2025-11-25", "2026-07-28"])
+@pytest.mark.parametrize(("reference", "module_names"), UNRESOLVED_REFERENCES)
+async def test_forward_reference_unresolved_in_the_tool_module_has_no_output_schema(
+    reference: str, module_names: dict[str, Any], version: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    namespace: dict[str, Any] = {"Annotated": Annotated, **module_names}
+    exec(f"async def own() -> Annotated['{reference}', 'note']:\n    return {{'text': 'hi'}}\n", namespace)
     registry = Registry()
     registry.register_tool(namespace["own"], name="icon_tool")
 
@@ -789,7 +800,6 @@ async def test_forward_reference_to_a_name_only_the_registry_imports_has_no_outp
     warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
     assert len(warnings) == 1
     assert "'icon_tool'" in warnings[0]
-    assert "Icon" in warnings[0]
 
 
 def own_icon_partial() -> Callable[..., Any]:
@@ -810,9 +820,15 @@ def own_icon_callable_instance() -> Callable[..., Any]:
     return cast("Callable[..., Any]", namespace["Own"]())
 
 
+def own_icon_partial_of_a_callable_instance() -> Callable[..., Any]:
+    return functools.partial(own_icon_callable_instance())
+
+
 @pytest.mark.parametrize("version", ["2025-11-25", "2026-07-28"])
 @pytest.mark.parametrize(
-    "make_tool", [own_icon_partial, own_icon_callable_instance], ids=["partial", "callable-instance"]
+    "make_tool",
+    [own_icon_partial, own_icon_callable_instance, own_icon_partial_of_a_callable_instance],
+    ids=["partial", "callable-instance", "partial-of-a-callable-instance"],
 )
 async def test_forward_reference_resolves_in_the_module_a_partial_or_callable_instance_comes_from(
     make_tool: Callable[[], Callable[..., Any]], version: str, caplog: pytest.LogCaptureFixture
