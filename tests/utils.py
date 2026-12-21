@@ -1,13 +1,11 @@
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from pathlib import Path
 from typing import Any
 
 from aiohttp import web
 from pydantic import AnyUrl, BaseModel
 
-import aiohttp_mcp
 from aiohttp_mcp import AiohttpMCP
 from aiohttp_mcp.protocol.models import (
     CLIENT_CAPABILITIES_META_KEY,
@@ -146,12 +144,12 @@ def register_mcp_resources(mcp: AiohttpMCP) -> None:
         return f"Please process this message: {message}"
 
 
-def library_tasks() -> list[asyncio.Task[Any]]:
-    """The running tasks whose coroutine is library code: the library starts none of its own."""
-    package = Path(aiohttp_mcp.__file__).parent
-    return [
-        task
-        for task in asyncio.all_tasks()
-        if (code := getattr(task.get_coro(), "cr_code", None)) is not None
-        and Path(code.co_filename).is_relative_to(package)
-    ]
+async def no_task_left(before: set[asyncio.Task[Any]]) -> bool:
+    """Every task started since ``before`` was taken has ended, within 2 s: a request leaves nothing running once
+    it is answered (GHSA-2xrh-jj4r-4wmm), whatever the coroutine of a leaked task would be."""
+    current = asyncio.current_task()
+    for _ in range(40):
+        if not [task for task in asyncio.all_tasks() if task not in before and task is not current]:
+            return True
+        await asyncio.sleep(0.05)
+    return False

@@ -37,7 +37,7 @@ from .utils import (
     PATH,
     Node,
     add_content_block_tools,
-    library_tasks,
+    no_task_left,
     rpc_headers,
     rpc_params,
 )
@@ -114,15 +114,6 @@ def build_app_builder(*, json_response: bool) -> AppBuilder:
         return f"Greet {name}"
 
     return AppBuilder(mcp=mcp, path=PATH, json_response=json_response)
-
-
-async def wait_until_idle() -> bool:
-    """No task runs library code: a request leaves nothing behind once it is answered (GHSA-2xrh-jj4r-4wmm)."""
-    for _ in range(40):
-        if not library_tasks():
-            return True
-        await asyncio.sleep(0.05)
-    return False
 
 
 @asynccontextmanager
@@ -224,12 +215,13 @@ async def test_official_client_receives_tool_notifications_over_sse(mode: str) -
 @pytest.mark.parametrize("json_response", RESPONSE_MODES)
 async def test_official_client_leaves_no_server_tasks(json_response: bool, mode: str) -> None:
     app_builder = build_app_builder(json_response=json_response)
+    before = asyncio.all_tasks()
 
     async with run_server(app_builder) as url:
         async with Client(url, mode=mode) as client:
             await client.call_tool("add", {"a": 1, "b": 2})
 
-        assert await wait_until_idle()
+    assert await no_task_left(before)
 
 
 @pytest.mark.parametrize(
@@ -285,6 +277,8 @@ async def test_unsupported_protocol_version_header_is_rejected(method: str) -> N
     supported = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"]
     app_builder = build_app_builder(json_response=True)
 
+    before = asyncio.all_tasks()
+
     async with TestClient(TestServer(app_builder.build())) as http:
         response = await http.post(
             PATH,
@@ -292,7 +286,7 @@ async def test_unsupported_protocol_version_header_is_rejected(method: str) -> N
             headers=rpc_headers("2099-01-01"),
         )
         body = await response.json()
-        idle = await wait_until_idle()
+    idle = await no_task_left(before)
 
     assert (response.status, body) == (
         HTTPStatus.BAD_REQUEST,
@@ -572,9 +566,11 @@ async def test_client_without_output_schema_gets_plain_content_for_mismatched_ou
 async def test_standalone_get_is_not_allowed() -> None:
     app_builder = build_app_builder(json_response=False)
 
+    before = asyncio.all_tasks()
+
     async with TestClient(TestServer(app_builder.build())) as http:
         response = await http.get(PATH, headers={"Accept": "text/event-stream"})
-        idle = await wait_until_idle()
+    idle = await no_task_left(before)
 
     assert (response.status, idle) == (HTTPStatus.METHOD_NOT_ALLOWED, True)
 
@@ -594,9 +590,10 @@ async def test_cancelled_request_leaves_no_task() -> None:
     request.headers = CIMultiDict({"accept": "application/json, text/event-stream", "content-type": "application/json"})
     request.text = blocked_body
 
+    before = asyncio.all_tasks()
     handler = asyncio.create_task(app_builder.streamable_http_handler(request))
     await asyncio.wait_for(body_requested.wait(), 5)
     handler.cancel()
     await asyncio.wait([handler])
 
-    assert await wait_until_idle()
+    assert await no_task_left(before)

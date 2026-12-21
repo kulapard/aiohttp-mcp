@@ -334,3 +334,43 @@ async def test_tool_runs_to_completion_when_the_client_stalls(caplog: pytest.Log
 
     assert (finished.is_set(), response.status, sse_messages(body)) == (True, HTTPStatus.OK, [])
     assert [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING] == []
+
+
+async def test_nothing_follows_the_response_on_the_sse_stream() -> None:
+    """A task the tool leaves running sends nothing after the response, and its notifications never raise.
+
+    2026-07-28, Streamable HTTP, Receiving Messages: "The final JSON-RPC _response_ **SHOULD** terminate the
+    stream." 2025-11-25, Streamable HTTP, Sending Messages, item 6: "After the JSON-RPC _response_ has been sent,
+    the server **SHOULD** terminate the SSE stream."
+    """
+    answered = asyncio.Event()
+    outcomes: list[str] = []
+    tasks: list[asyncio.Task[None]] = []
+    mcp = AiohttpMCP()
+
+    async def notify(ctx: Context, wait: asyncio.Event | None) -> None:
+        if wait is not None:
+            await wait.wait()
+        try:
+            await ctx.info("late")
+            outcomes.append("dropped")
+        except Exception as e:
+            outcomes.append(f"raised {type(e).__name__}")
+
+    @mcp.tool()
+    async def spawn(ctx: Context) -> str:
+        """Leave two tasks behind: one notifies at once, one after the client has the response"""
+        tasks.append(asyncio.create_task(notify(ctx, None)))
+        tasks.append(asyncio.create_task(notify(ctx, answered)))
+        return "done"
+
+    app = build_mcp_app(mcp, path=TEST_PATH)
+    async with run_on_default_runner(app, TEST_PATH) as url, ClientSession() as session:
+        response = await session.post(url, json=tools_call("spawn"), headers=rpc_headers(None))
+        body = await response.text()
+        answered.set()
+        async with asyncio.timeout(5.0):
+            await asyncio.gather(*tasks)
+
+    assert sse_messages(body) == [{"jsonrpc": "2.0", "id": 1, "result": DONE}]
+    assert outcomes == ["dropped", "dropped"]

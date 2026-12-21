@@ -59,23 +59,33 @@ async def sse_stream(
 ) -> web.StreamResponse:
     """Open an SSE stream, then send the notifications ``handle`` produces and its response, each as an event.
 
-    A client that closes the stream gets nothing more for the request, but the request runs to completion:
-    a write that fails drops it and every later message, and never raises into the tool.
+    The response ends the stream: a message sent after it, such as one from a task the tool left running, is
+    dropped. A client that closes the stream gets nothing more for the request, but the request runs to
+    completion: a write that fails drops that message and every later one. Neither case raises into the tool;
+    a notification that cannot be serialized does, such as a log message with a lone surrogate, so the tool
+    fails with it instead of leaving the client without a response.
     """
     async with sse_response(request, headers=SSE_HEADERS, allow_all_methods=True) as sse:
-        connected = True
+        open_ = True
 
-        async def send(message: JSONRPCNotification | JSONRPCResponse | JSONRPCError) -> None:
-            nonlocal connected
-            if not connected:
-                return
+        async def write(message: JSONRPCNotification | JSONRPCResponse | JSONRPCError) -> None:
+            nonlocal open_
+            data = message.model_dump_json(by_alias=True, exclude_none=True)
             try:
-                await sse.send(data=message.model_dump_json(by_alias=True, exclude_none=True), event="message")
+                await sse.send(data=data, event="message")
             except (ConnectionResetError, TimeoutError):
                 # ConnectionResetError: the client closed the stream. TimeoutError: aiohttp-sse found the client
                 # stalled past its send timeout and aborted the connection
                 logger.debug("Client is gone: dropping the messages of this request from now on")
-                connected = False
+                open_ = False
 
-        await send(await handle(send))
+        async def send(notification: JSONRPCNotification) -> None:
+            if open_:
+                await write(notification)
+
+        response = await handle(send)
+        if open_:
+            # Closed before the write, so that nothing a still running task sends can follow the response
+            open_ = False
+            await write(response)
     return sse
