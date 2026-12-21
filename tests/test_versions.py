@@ -4,10 +4,14 @@ Verifies that responses to older MCP clients exclude fields
 that didn't exist in their protocol version.
 """
 
+from collections.abc import Awaitable, Callable
+from typing import Annotated, Any
+
 import pytest
 from pydantic import AnyUrl
 
 from aiohttp_mcp.protocol.models import (
+    LEGACY_PROTOCOL_VERSIONS,
     Annotations,
     Icon,
     Implementation,
@@ -20,8 +24,11 @@ from aiohttp_mcp.protocol.models import (
     ToolAnnotations,
     ToolExecution,
 )
+from aiohttp_mcp.protocol.registry import Registry
 from aiohttp_mcp.protocol.server import MCPServer
 from aiohttp_mcp.protocol.versions import dump_for_version
+
+from .utils import CONTENT_BLOCKS, MAYBE_COUNT_SCHEMA, NODE_SCHEMA, Node, content_block_tool
 
 ALL_VERSIONS = ["2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"]
 
@@ -293,6 +300,118 @@ class TestPassthroughModels:
 
 
 # ---------------------------------------------------------------------------
+# Tools that return a content block (issue #144)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def content_block_server() -> MCPServer:
+    registry = Registry()
+    for name, (block, _) in CONTENT_BLOCKS.items():
+        registry.register_tool(content_block_tool(block), name=name)
+    return MCPServer(registry=registry)
+
+
+@pytest.mark.parametrize("version", ALL_VERSIONS)
+async def test_content_block_tools_have_no_output_schema(content_block_server: MCPServer, version: str) -> None:
+    result = await content_block_server._dispatch("tools/list", {}, version)
+
+    assert [(t["name"], "outputSchema" in t) for t in result["tools"]] == [(name, False) for name in CONTENT_BLOCKS]
+
+
+@pytest.mark.parametrize("version", ALL_VERSIONS)
+@pytest.mark.parametrize(
+    ("name", "wire"), [(name, wire) for name, (_, wire) in CONTENT_BLOCKS.items()], ids=list(CONTENT_BLOCKS)
+)
+async def test_content_block_tool_returns_the_block_as_content(
+    content_block_server: MCPServer, name: str, wire: dict[str, Any], version: str
+) -> None:
+    result = await content_block_server._dispatch("tools/call", {"name": name, "arguments": {}}, version)
+
+    assert result == {"content": [wire], "isError": False}
+
+
+@pytest.mark.parametrize("version", ALL_VERSIONS)
+async def test_annotated_content_block_tool_returns_the_block_as_content(version: str) -> None:
+    async def block() -> Annotated[TextContent, "note"]:
+        return TextContent(text="hi")
+
+    registry = Registry()
+    registry.register_tool(block)
+    server = MCPServer(registry=registry)
+
+    tools = await server._dispatch("tools/list", {}, version)
+    result = await server._dispatch("tools/call", {"name": "block", "arguments": {}}, version)
+
+    assert "outputSchema" not in tools["tools"][0]
+    assert result == {"content": [{"type": "text", "text": "hi"}], "isError": False}
+
+
+# ---------------------------------------------------------------------------
+# Structured results for any return type at 2026-07-28 (issue #101)
+# ---------------------------------------------------------------------------
+
+
+async def maybe_count() -> int | None:
+    return None
+
+
+async def count() -> int:
+    return 3
+
+
+async def tags() -> list[str]:
+    return ["a", "b"]
+
+
+async def tree() -> Node:
+    return Node(value=1)
+
+
+# Tool, outputSchema at 2026-07-28, legacy text, and the text and structuredContent at 2026-07-28
+NON_OBJECT_TOOLS = [
+    pytest.param(maybe_count, MAYBE_COUNT_SCHEMA, ["None"], ["null"], None, id="none"),
+    pytest.param(count, {"type": "integer"}, ["3"], ["3"], 3, id="int"),
+    pytest.param(
+        tags, {"items": {"type": "string"}, "type": "array"}, ["a", "b"], ['["a","b"]'], ["a", "b"], id="list"
+    ),
+    pytest.param(
+        tree,
+        NODE_SCHEMA,
+        ['{"value":1,"children":[]}'],
+        ['{"value":1,"children":[]}'],
+        {"value": 1, "children": []},
+        id="recursive-model",
+    ),
+]
+
+
+@pytest.mark.parametrize("version", ALL_VERSIONS)
+@pytest.mark.parametrize(("fn", "schema", "legacy_text", "modern_text", "structured"), NON_OBJECT_TOOLS)
+async def test_non_object_return_is_structured_content_only_at_2026_07_28(
+    fn: Callable[[], Awaitable[Any]],
+    schema: dict[str, Any],
+    legacy_text: list[str],
+    modern_text: list[str],
+    structured: Any,
+    version: str,
+) -> None:
+    registry = Registry()
+    registry.register_tool(fn, name="tool")
+    server = MCPServer(registry=registry)
+
+    tools = await server._dispatch("tools/list", {}, version)
+    result = await server._dispatch("tools/call", {"name": "tool", "arguments": {}}, version)
+
+    if version == "2026-07-28":
+        expected = {"content": [{"type": "text", "text": t} for t in modern_text], "structuredContent": structured}
+        assert (tools["tools"][0].get("outputSchema"), result) == (schema, {**expected, "isError": False})
+    else:
+        expected = {"content": [{"type": "text", "text": t} for t in legacy_text], "isError": False}
+        assert (tools["tools"][0].get("outputSchema"), result) == (None, expected)
+
+
+# ---------------------------------------------------------------------------
 # 2026-07-28 version tests (issue #93)
 # ---------------------------------------------------------------------------
 
@@ -364,13 +483,20 @@ class TestInitializeVersionNegotiation:
         _, version = server._handle_initialize({})
         assert version == "2025-11-25"
 
-    def test_capabilities_present(self) -> None:
+    @pytest.mark.parametrize("version", LEGACY_PROTOCOL_VERSIONS)
+    def test_capabilities_present(self, version: str) -> None:
         server = MCPServer(name="test")
-        result, _ = server._handle_initialize({"protocolVersion": "2025-03-26"})
+        result, _ = server._handle_initialize({"protocolVersion": version})
         assert result["capabilities"] == {
-            "tools": {"listChanged": True},
-            "resources": {"subscribe": False, "listChanged": True},
-            "prompts": {"listChanged": True},
+            # Logging, Capabilities: "Servers that emit log message notifications MUST declare the logging capability"
+            "logging": {},
+            # No listChanged or subscribe: the server sends no list_changed or resources/updated notification (#145).
+            # 2025-03-26 to 2025-11-25, Tools, Capabilities: "`listChanged` indicates whether the server will emit
+            # notifications when the list of available tools changes"; Resources, Capabilities: "Both `subscribe` and
+            # `listChanged` are optional—servers can support neither"
+            "tools": {},
+            "resources": {},
+            "prompts": {},
         }
 
     def test_instructions_included_when_set(self) -> None:

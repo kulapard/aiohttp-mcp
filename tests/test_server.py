@@ -1,102 +1,53 @@
 """Tests for MCPServer JSON-RPC dispatch engine.
 
-Tests the full dispatch loop using memory streams — the core of the
-native MCP protocol implementation.
+Tests MCPServer.handle_request, which handles one JSON-RPC request and returns its response.
 """
 
-import asyncio
-import logging
 from typing import Any
 
 import pytest
 
-from aiohttp_mcp.protocol.context import Context
-from aiohttp_mcp.protocol.messages import SessionMessage
+from aiohttp_mcp.protocol.context import Context, get_current_context
 from aiohttp_mcp.protocol.models import (
+    DEFAULT_SERVED_VERSION,
     INTERNAL_ERROR,
     INVALID_PARAMS,
     LATEST_PROTOCOL_VERSION,
     METHOD_NOT_FOUND,
     RESOURCE_NOT_FOUND,
     JSONRPCError,
-    JSONRPCMessage,
     JSONRPCNotification,
     JSONRPCRequest,
     JSONRPCResponse,
 )
 from aiohttp_mcp.protocol.registry import Registry
 from aiohttp_mcp.protocol.server import MCPServer
-from aiohttp_mcp.protocol.streams import create_memory_stream
 
 
 async def _run_request_with_notifications(
-    server: MCPServer, request: JSONRPCRequest
+    server: MCPServer, request: JSONRPCRequest, version: str = DEFAULT_SERVED_VERSION
 ) -> tuple[dict[str, Any], list[JSONRPCNotification]]:
-    """Helper: send a request and return (response_result, notifications)."""
-    read_writer, read_reader = create_memory_stream(0)  # type: ignore[var-annotated]
-    write_writer, write_reader = create_memory_stream(0)  # type: ignore[var-annotated]
-
-    msg = SessionMessage(message=JSONRPCMessage(root=request))
-    await read_writer.send(msg)
-    await read_writer.aclose()
-
-    server_task = asyncio.create_task(server.run(read_reader, write_writer))
-
-    result: dict[str, Any] = {}
+    """Helper: handle a request and return (response_result, notifications)."""
     notifications: list[JSONRPCNotification] = []
-    try:
-        async with asyncio.timeout(5.0):
-            async for session_msg in write_reader:
-                root = session_msg.message.root
-                if isinstance(root, JSONRPCNotification):
-                    notifications.append(root)
-                elif isinstance(root, JSONRPCResponse):
-                    result = root.result
-                    break
-                elif isinstance(root, JSONRPCError):
-                    result = {"_error": root.error.model_dump()}
-                    break
-    finally:
-        server_task.cancel()
-        try:
-            await server_task
-        except asyncio.CancelledError:
-            pass
 
-    return result, notifications
+    async def send(notification: JSONRPCNotification) -> None:
+        notifications.append(notification)
+
+    response = await server.handle_request(request, version, send_notification=send)
+    return _result(response), notifications
 
 
-async def _run_request(server: MCPServer, request: JSONRPCRequest) -> dict[str, Any]:
-    """Helper: send a single request through the server and return the response result."""
-    read_writer, read_reader = create_memory_stream(0)  # type: ignore[var-annotated]
-    write_writer, write_reader = create_memory_stream(0)  # type: ignore[var-annotated]
+async def _run_request(
+    server: MCPServer, request: JSONRPCRequest, version: str = DEFAULT_SERVED_VERSION
+) -> dict[str, Any]:
+    """Helper: handle a single request and return the response result."""
+    return _result(await server.handle_request(request, version))
 
-    msg = SessionMessage(message=JSONRPCMessage(root=request))
-    await read_writer.send(msg)
-    await read_writer.aclose()
 
-    server_task = asyncio.create_task(server.run(read_reader, write_writer))
-
-    # Collect the first response/error (with timeout to avoid hangs)
-    result: dict[str, Any] = {}
-    try:
-        async with asyncio.timeout(5.0):
-            async for session_msg in write_reader:
-                root = session_msg.message.root
-                if isinstance(root, JSONRPCResponse):
-                    result = root.result
-                    break
-                if isinstance(root, JSONRPCError):
-                    result = {"_error": root.error.model_dump()}
-                    break
-    finally:
-        server_task.cancel()
-        try:
-            await server_task
-        except asyncio.CancelledError:
-            pass
-
-    return result
+def _result(response: JSONRPCResponse | JSONRPCError) -> dict[str, Any]:
+    if isinstance(response, JSONRPCError):
+        return {"_error": response.error.model_dump()}
+    return response.result
 
 
 @pytest.fixture
@@ -183,6 +134,47 @@ class TestPing:
         )
         assert result == {}
 
+    @pytest.mark.parametrize("method", ["ping", "logging/setLevel"])
+    async def test_removed_at_2026_07_28(self, server: MCPServer, method: str) -> None:
+        """2026-07-28, Key Changes, Major changes, item 5: "Remove `ping`, `logging/setLevel`, and
+        `notifications/roots/list_changed`"."""
+        result = await _run_request(server, JSONRPCRequest(id=1, method=method), "2026-07-28")
+        assert result == {"_error": {"code": -32601, "message": f"Method not found: {method}", "data": None}}
+
+
+class TestMethodFound:
+    """The dispatcher reports that it found the method before it runs it, so the response can wait (ADR 0002)."""
+
+    async def test_reported_before_the_handler_runs(self, registry: Registry) -> None:
+        events: list[str] = []
+
+        def noted() -> str:
+            """Note that the tool ran"""
+            events.append("ran")
+            return "done"
+
+        registry.register_tool(noted)
+        await MCPServer(registry=registry).handle_request(
+            JSONRPCRequest(id=1, method="tools/call", params={"name": "noted", "arguments": {}}),
+            DEFAULT_SERVED_VERSION,
+            method_found=lambda: events.append("found"),
+        )
+
+        assert events == ["found", "ran"]
+
+    @pytest.mark.parametrize(
+        ("method", "version"),
+        [("no/such/method", DEFAULT_SERVED_VERSION), ("server/discover", "2025-11-25"), ("ping", "2026-07-28")],
+    )
+    async def test_not_reported_for_an_unknown_method(self, server: MCPServer, method: str, version: str) -> None:
+        events: list[str] = []
+
+        response = await server.handle_request(
+            JSONRPCRequest(id=1, method=method), version, method_found=lambda: events.append("found")
+        )
+
+        assert (events, isinstance(response, JSONRPCError)) == ([], True)
+
 
 class TestToolsList:
     async def test_tools_list(self, server: MCPServer) -> None:
@@ -229,6 +221,26 @@ class TestToolsCall:
         )
         assert result["isError"] is False
         assert "request_id=42" in result["content"][0]["text"]
+
+    async def test_context_is_unset_after_the_request(self, server: MCPServer) -> None:
+        """The request runs in the caller's task: its context must not outlive it there."""
+        await _run_request(
+            server, JSONRPCRequest(id=42, method="tools/call", params={"name": "context_tool", "arguments": {}})
+        )
+
+        with pytest.raises(ValueError, match="No MCP context is currently set"):
+            get_current_context()
+
+    @pytest.mark.parametrize("params", [{}, {"name": None}, {"name": 5}, {"name": True}, {"name": ["echo"]}])
+    async def test_tools_call_without_string_name_is_invalid_params(
+        self, server: MCPServer, params: dict[str, Any]
+    ) -> None:
+        """Admission leaves such a request's Mcp-Name unchecked (#183) and relies on the method to reject it."""
+        result = await _run_request(server, JSONRPCRequest(id=1, method="tools/call", params=params))
+
+        assert result == {
+            "_error": {"code": INVALID_PARAMS, "message": "Invalid params: name must be a string", "data": None}
+        }
 
 
 class TestResources:
@@ -339,6 +351,65 @@ class TestPrompts:
         )
         assert result["messages"][0]["content"]["text"] == "Write about cats"
 
+    @pytest.mark.parametrize("version", ["2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"])
+    @pytest.mark.parametrize(
+        ("params", "message"),
+        [
+            ({"name": "nope"}, "Unknown prompt: nope"),
+            ({}, "Invalid params: name must be a string"),
+            ({"name": 123}, "Invalid params: name must be a string"),
+            ({"name": "writer"}, "Missing required argument for prompt 'writer': topic"),
+            ({"name": "writer", "arguments": {}}, "Missing required argument for prompt 'writer': topic"),
+            (
+                {"name": "writer", "arguments": {"topic": "cats", "zzz": "1"}},
+                "Unexpected argument for prompt 'writer': zzz",
+            ),
+        ],
+    )
+    async def test_prompts_get_bad_params_is_invalid_params(
+        self, server: MCPServer, version: str, params: dict[str, Any], message: str
+    ) -> None:
+        result = await _run_request(
+            server,
+            JSONRPCRequest(id=1, method="prompts/get", params=params),
+            version,
+        )
+        assert result == {"_error": {"code": INVALID_PARAMS, "message": message, "data": None}}
+
+    @pytest.mark.parametrize("version", ["2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"])
+    async def test_prompts_get_type_error_inside_prompt_is_internal_error(self, version: str) -> None:
+        reg = Registry()
+
+        def broken(x: str) -> str:
+            raise TypeError("inner")
+
+        reg.register_prompt(broken)
+        server = MCPServer(name="test-server", version="1.0.0", registry=reg)
+        result = await _run_request(
+            server,
+            JSONRPCRequest(id=1, method="prompts/get", params={"name": "broken", "arguments": {"x": "a"}}),
+            version,
+        )
+        assert result["_error"]["code"] == INTERNAL_ERROR
+
+    @pytest.mark.parametrize("other", ["missing", "inner"], ids=["unknown prompt", "missing argument"])
+    async def test_prompt_getting_another_bad_prompt_is_internal_error(self, other: str) -> None:
+        # The client's request is valid; the prompt function's own lookup failing is a server error
+        reg = Registry()
+
+        def inner(x: str) -> str:
+            return x
+
+        async def outer() -> str:
+            await reg.get_prompt(other, {})
+            return "unreachable"
+
+        reg.register_prompt(inner)
+        reg.register_prompt(outer)
+        server = MCPServer(name="test-server", version="1.0.0", registry=reg)
+        result = await _run_request(server, JSONRPCRequest(id=1, method="prompts/get", params={"name": "outer"}))
+        assert result["_error"]["code"] == INTERNAL_ERROR
+
 
 class TestMethodNotFound:
     async def test_unknown_method_returns_method_not_found(self, server: MCPServer) -> None:
@@ -350,55 +421,9 @@ class TestMethodNotFound:
         assert result["_error"]["code"] == METHOD_NOT_FOUND
 
 
-class TestNotifications:
-    async def test_initialized_notification_accepted(self, server: MCPServer) -> None:
-        """Notifications should not produce a response."""
-        read_writer, read_reader = create_memory_stream(0)  # type: ignore[var-annotated]
-        write_writer, write_reader = create_memory_stream(0)  # type: ignore[var-annotated]
-
-        notif = JSONRPCNotification(method="notifications/initialized")
-        msg = SessionMessage(message=JSONRPCMessage(root=notif))
-        await read_writer.send(msg)
-        await read_writer.aclose()
-
-        server_task = asyncio.create_task(server.run(read_reader, write_writer))
-
-        # Give the server a moment to process, then cancel
-        await asyncio.sleep(0.05)
-        server_task.cancel()
-        try:
-            await server_task
-        except asyncio.CancelledError:
-            pass
-
-        # No response should be produced for notifications
-        assert write_reader._queue.empty()
-
-
-class TestExceptionFromStream:
-    async def test_exception_in_stream_is_handled(self, server: MCPServer) -> None:
-        """Exceptions received from the read stream should be logged, not crash."""
-        read_writer, read_reader = create_memory_stream(0)  # type: ignore[var-annotated]
-        write_writer, write_reader = create_memory_stream(0)  # type: ignore[var-annotated]
-
-        await read_writer.send(RuntimeError("stream error"))
-        await read_writer.aclose()
-
-        server_task = asyncio.create_task(server.run(read_reader, write_writer))
-
-        await asyncio.sleep(0.05)
-        server_task.cancel()
-        try:
-            await server_task
-        except asyncio.CancelledError:
-            pass
-
-        assert write_reader._queue.empty()
-
-
 class TestContextNotifications:
     async def test_tool_can_send_log_notification(self, server: MCPServer) -> None:
-        """Tools using ctx.info() should produce notifications on the write stream."""
+        """Tools using ctx.info() send their notifications before the request's response."""
         registry = server.registry
 
         async def logging_tool(ctx: Context) -> str:
@@ -407,45 +432,35 @@ class TestContextNotifications:
 
         registry.register_tool(logging_tool)
 
-        read_writer, read_reader = create_memory_stream(0)  # type: ignore[var-annotated]
-        write_writer, write_reader = create_memory_stream(0)  # type: ignore[var-annotated]
-
-        await read_writer.send(
-            SessionMessage(
-                message=JSONRPCMessage(
-                    root=JSONRPCRequest(id=1, method="tools/call", params={"name": "logging_tool", "arguments": {}})
-                )
-            )
+        result, notifications = await _run_request_with_notifications(
+            server, JSONRPCRequest(id=1, method="tools/call", params={"name": "logging_tool", "arguments": {}})
         )
-        await read_writer.aclose()
 
-        server_task = asyncio.create_task(server.run(read_reader, write_writer))
+        assert result["content"] == [{"type": "text", "text": "done"}]
+        assert [(n.method, n.params) for n in notifications] == [
+            ("notifications/message", {"level": "info", "data": "Processing request"})
+        ]
 
-        messages: list[SessionMessage] = []
-        got_response = False
-        async for session_msg in write_reader:
-            messages.append(session_msg)
-            if isinstance(session_msg.message.root, JSONRPCResponse):
-                got_response = True
-                break
+    async def test_without_a_sender_notifications_are_dropped(self, server: MCPServer) -> None:
+        """A JSON response carries no notifications: the tool's go nowhere and the tool still succeeds."""
 
-        server_task.cancel()
-        try:
-            await server_task
-        except asyncio.CancelledError:
-            pass
+        async def logging_tool(ctx: Context) -> str:
+            await ctx.info("Processing request")
+            await ctx.report_progress(1, 2)
+            return "done"
 
-        assert got_response
-        roots = [m.message.root for m in messages]
-        notifications = [r for r in roots if isinstance(r, JSONRPCNotification)]
-        responses = [r for r in roots if isinstance(r, JSONRPCResponse)]
+        server.registry.register_tool(logging_tool)
 
-        assert len(responses) == 1
-        assert len(notifications) >= 1
-        assert notifications[0].method == "notifications/message"
-        assert notifications[0].params is not None
-        assert notifications[0].params["level"] == "info"
-        assert notifications[0].params["data"] == "Processing request"
+        result = await _run_request(
+            server,
+            JSONRPCRequest(
+                id=1,
+                method="tools/call",
+                params={"name": "logging_tool", "arguments": {}, "_meta": {"progressToken": 1}},
+            ),
+        )
+
+        assert (result["content"], result["isError"]) == ([{"type": "text", "text": "done"}], False)
 
     @pytest.mark.parametrize("level", ["debug", "info", "warning", "error"])
     async def test_all_log_levels(self, server: MCPServer, level: str) -> None:
@@ -567,40 +582,112 @@ class TestContextNotifications:
         assert "total" not in notifications[0].params
         assert "message" not in notifications[0].params
 
-    async def test_tool_runs_to_completion_after_its_write_stream_closes(
-        self, server: MCPServer, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """Ending a session (DELETE, idle timeout) closes the write stream while its tools still run."""
-        entered = asyncio.Event()
-        release = asyncio.Event()
-        finished: list[str] = []
 
-        async def notifying_tool(ctx: Context) -> str:
-            entered.set()
-            await release.wait()
-            await ctx.info("still working")
-            await ctx.report_progress(1, 2)
-            finished.append("notifying_tool")
+LOG_LEVEL_KEY = "io.modelcontextprotocol/logLevel"
+
+
+class TestRequestLogLevel:
+    """2026-07-28, Logging, Per-request log level: "The server MUST NOT emit notifications/message for a request
+    that does not include this field", and with it "MAY send notifications/message notifications at or above the
+    requested level". Legacy versions have no per-request level: every log message is sent."""
+
+    @pytest.fixture
+    def log_server(self, server: MCPServer) -> MCPServer:
+        async def chatty(ctx: Context) -> str:
+            for level in ("debug", "info", "warning", "error"):
+                await ctx.log(level, level)
             return "done"
 
-        server.registry.register_tool(notifying_tool)
+        server.registry.register_tool(chatty)
+        return server
 
-        read_writer, read_reader = create_memory_stream(0)  # type: ignore[var-annotated]
-        write_writer, _write_reader = create_memory_stream(0)  # type: ignore[var-annotated]
-        server_task = asyncio.create_task(server.run(read_reader, write_writer))
-        await read_writer.send(
-            SessionMessage(
-                message=JSONRPCMessage(
-                    root=JSONRPCRequest(id=1, method="tools/call", params={"name": "notifying_tool", "arguments": {}})
-                )
-            )
+    @staticmethod
+    def _call(meta: dict[str, Any]) -> JSONRPCRequest:
+        return JSONRPCRequest(id=1, method="tools/call", params={"name": "chatty", "arguments": {}, "_meta": meta})
+
+    @pytest.mark.parametrize(
+        ("level", "sent"),
+        [
+            ("debug", ["debug", "info", "warning", "error"]),
+            ("info", ["info", "warning", "error"]),
+            ("notice", ["warning", "error"]),
+            ("warning", ["warning", "error"]),
+            ("critical", []),
+        ],
+    )
+    async def test_modern_request_gets_messages_at_or_above_its_level(
+        self, log_server: MCPServer, level: str, sent: list[str]
+    ) -> None:
+        result, notifications = await _run_request_with_notifications(
+            log_server, self._call({LOG_LEVEL_KEY: level}), "2026-07-28"
         )
-        await entered.wait()
-        await write_writer.aclose()
-        release.set()
-        await read_writer.aclose()
-        async with asyncio.timeout(5.0):
-            await server_task
 
-        warnings = [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING]
-        assert (finished, warnings) == (["notifying_tool"], [])
+        assert result["isError"] is False
+        assert [n.params["level"] for n in notifications if n.params] == sent
+
+    async def test_modern_request_without_level_gets_no_messages(self, log_server: MCPServer) -> None:
+        result, notifications = await _run_request_with_notifications(log_server, self._call({}), "2026-07-28")
+
+        assert (result["content"], notifications) == ([{"type": "text", "text": "done"}], [])
+
+    @pytest.mark.parametrize("version", ["2025-03-26", "2025-06-18", "2025-11-25"])
+    async def test_legacy_request_gets_every_message(self, log_server: MCPServer, version: str) -> None:
+        _, notifications = await _run_request_with_notifications(
+            log_server, self._call({LOG_LEVEL_KEY: "error"}), version
+        )
+
+        assert [n.params["level"] for n in notifications if n.params] == ["debug", "info", "warning", "error"]
+
+
+class TestSetLevel:
+    """2025-11-25, Logging, Setting Log Level: "clients MAY send a logging/setLevel request", and Error Handling:
+    "Invalid log level: -32602". Without sessions no later request keeps the level, so it changes nothing.
+    2026-07-28 removes the method (Key Changes, Major changes, item 5)."""
+
+    @pytest.mark.parametrize("version", ["2025-03-26", "2025-06-18", "2025-11-25"])
+    async def test_known_level_gets_an_empty_result(self, server: MCPServer, version: str) -> None:
+        request = JSONRPCRequest(id=1, method="logging/setLevel", params={"level": "notice"})
+
+        assert await _run_request(server, request, version) == {}
+
+    @pytest.mark.parametrize(
+        "params",
+        [{}, {"level": "verbose"}, {"level": "INFO"}, {"level": None}, {"level": ["info"]}, {"level": {"a": 1}}],
+    )
+    async def test_unknown_level_gets_invalid_params(self, server: MCPServer, params: dict[str, Any]) -> None:
+        request = JSONRPCRequest(id=1, method="logging/setLevel", params=params)
+
+        result = await _run_request(server, request, "2025-11-25")
+
+        assert result["_error"]["code"] == INVALID_PARAMS
+
+    async def test_method_is_unknown_at_2026_07_28(self, server: MCPServer) -> None:
+        request = JSONRPCRequest(id=1, method="logging/setLevel", params={"level": "info"})
+
+        result = await _run_request(server, request, "2026-07-28")
+
+        assert result["_error"]["code"] == METHOD_NOT_FOUND
+
+
+class TestListCursor:
+    """Pagination, Error Handling (2025-11-25 and 2026-07-28): "Invalid cursors SHOULD result in an error with
+    code -32602 (Invalid params)." Lists are not paginated, so the server has issued no cursor it could accept."""
+
+    @pytest.mark.parametrize("version", ["2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"])
+    @pytest.mark.parametrize("method", ["tools/list", "prompts/list", "resources/list", "resources/templates/list"])
+    @pytest.mark.parametrize("cursor", ["abc", "", None, 123], ids=["string", "empty string", "null", "number"])
+    async def test_cursor_is_invalid_params(self, server: MCPServer, version: str, method: str, cursor: Any) -> None:
+        result = await _run_request(
+            server,
+            JSONRPCRequest(id=1, method=method, params={"cursor": cursor}),
+            version,
+        )
+        assert result == {"_error": {"code": INVALID_PARAMS, "message": "Invalid params: invalid cursor", "data": None}}
+
+    @pytest.mark.parametrize("method", ["tools/list", "prompts/list", "resources/list", "resources/templates/list"])
+    @pytest.mark.parametrize("params", [None, {}], ids=["no params", "empty params"])
+    async def test_list_without_cursor_still_works(
+        self, server: MCPServer, method: str, params: dict[str, Any] | None
+    ) -> None:
+        result = await _run_request(server, JSONRPCRequest(id=1, method=method, params=params))
+        assert "_error" not in result

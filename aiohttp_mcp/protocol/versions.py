@@ -146,8 +146,9 @@ class Prompt_2025_06_18(BaseModel):
 # Same shape as the full (2025-11-25) models, except that Tool has no
 # execution field in this revision.
 # Result-level 2026-07-28 fields (resultType, ttlMs/cacheScope, serverInfo)
-# are added by MCPServer._with_modern_fields; entity changes such as #101
-# land in these models.
+# are added by MCPServer._with_modern_fields; entity changes land in these
+# models. Which outputSchema a tool has at a version is the registry's choice
+# (Registry.list_tools, #101).
 # ============================================================================
 
 

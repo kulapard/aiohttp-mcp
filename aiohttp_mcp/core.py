@@ -1,15 +1,15 @@
 import logging
 from collections.abc import Callable, Iterable, Sequence
-from typing import Any
+from typing import Any, overload
 
 from aiohttp import web
 from pydantic import AnyUrl
 
 from .protocol.context import Context
 from .protocol.context import get_current_context as _get_current_context
-from .protocol.messages import EventStore
 from .protocol.models import (
     Annotations,
+    CallToolResult,
     Content,
     GetPromptResult,
     Icon,
@@ -37,7 +37,6 @@ class AiohttpMCP:
         warn_on_duplicate_resources: bool = True,
         warn_on_duplicate_tools: bool = True,
         warn_on_duplicate_prompts: bool = True,
-        event_store: EventStore | None = None,
     ) -> None:
         self._registry = Registry(
             warn_on_duplicate_tools=warn_on_duplicate_tools,
@@ -50,7 +49,6 @@ class AiohttpMCP:
             registry=self._registry,
         )
         self._app: web.Application | None = None
-        self._event_store = event_store
 
         if debug:
             logging.getLogger("aiohttp_mcp").setLevel(logging.DEBUG)
@@ -58,10 +56,6 @@ class AiohttpMCP:
     @property
     def server(self) -> MCPServer:
         return self._server
-
-    @property
-    def event_store(self) -> EventStore | None:
-        return self._event_store
 
     @property
     def app(self) -> web.Application:
@@ -178,9 +172,13 @@ class AiohttpMCP:
         """Add a prompt directly without using a decorator."""
         self._registry.register_prompt(fn, **kwargs)
 
-    async def list_tools(self) -> list[Tool]:
-        """List all available tools."""
-        return await self._registry.list_tools()
+    async def list_tools(self, version: str | None = None) -> list[Tool]:
+        """List all available tools, each with the ``outputSchema`` a client at protocol ``version`` gets.
+
+        Without a version a tool has the schema a legacy version gets: only one with ``type: "object"`` at the root.
+        A version the library does not know raises ``ValueError``.
+        """
+        return await self._registry.list_tools(version)
 
     async def list_resources(self) -> list[Resource]:
         """List all available resources."""
@@ -194,9 +192,24 @@ class AiohttpMCP:
         """List all available prompts."""
         return await self._registry.list_prompts()
 
-    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Sequence[Content]:
-        """Call a tool by name with arguments."""
-        return await self._registry.call_tool(name, arguments)
+    @overload
+    async def call_tool(self, name: str, arguments: dict[str, Any], version: None = None) -> Sequence[Content]: ...
+
+    @overload
+    async def call_tool(self, name: str, arguments: dict[str, Any], version: str) -> CallToolResult: ...
+
+    async def call_tool(
+        self, name: str, arguments: dict[str, Any], version: str | None = None
+    ) -> Sequence[Content] | CallToolResult:
+        """Call a tool by name with arguments.
+
+        Without a version, returns the content a 2025-03-26 client gets. With a protocol ``version``, returns the
+        ``content`` and ``structuredContent`` a client at that version gets. A version the library does not know
+        raises ``ValueError``.
+        """
+        if version is None:
+            return await self._registry.call_tool(name, arguments)
+        return await self._registry.call_tool_result(name, arguments, version)
 
     async def read_resource(self, uri: AnyUrl | str) -> Iterable[TextResourceContents]:
         """Read a resource by URI."""

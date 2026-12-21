@@ -4,23 +4,30 @@ Manages registration, listing, and execution of MCP primitives.
 Replaces FastMCP's internal tool/resource/prompt management.
 """
 
+import contextlib
 import dataclasses
 import inspect
 import json as _json_module
 import logging
 import re
+import sys
+import types
+import typing
 import warnings
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Annotated, Any, Union, get_args, get_origin, get_type_hints
 
 from pydantic import AnyUrl, BaseModel, TypeAdapter
 
 from .context import Context, find_context_kwarg, get_current_context
 from .func_metadata import FuncMetadata, func_metadata
 from .models import (
+    SUPPORTED_PROTOCOL_VERSIONS,
+    VERSION_RULES,
     Annotations,
     AudioContent,
+    CallToolResult,
     Content,
     EmbeddedResource,
     GetPromptResult,
@@ -32,6 +39,7 @@ from .models import (
     Resource,
     ResourceLink,
     ResourceTemplate,
+    StructuredOutput,
     TextContent,
     TextResourceContents,
     Tool,
@@ -52,6 +60,22 @@ class ResourceNotFoundError(ValueError):
     def __init__(self, uri: str) -> None:
         super().__init__(f"Unknown resource: {uri}")
         self.uri = uri
+
+
+class PromptNotFoundError(ValueError):
+    """Raised when no registered prompt has the requested name."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(f"Unknown prompt: {name}")
+        self.name = name
+
+
+class PromptArgumentError(ValueError):
+    """Raised when the arguments do not match the prompt's parameters."""
+
+    def __init__(self, name: str, message: str) -> None:
+        super().__init__(message)
+        self.name = name
 
 
 # ---------------------------------------------------------------------------
@@ -100,6 +124,31 @@ class PromptDef:
     is_async: bool
     context_kwarg: str | None
     icons: list[Icon] | None = None
+
+    def parameters(self) -> list[inspect.Parameter]:
+        """The parameters a client passes by name: not positional-only ones, ``*args``, ``**kwargs`` or the context."""
+        return [
+            p
+            for p in inspect.signature(self.fn).parameters.values()
+            if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY) and p.name != self.context_kwarg
+        ]
+
+    def check_arguments(self, arguments: Mapping[str, Any]) -> None:
+        """Raise ``PromptArgumentError`` for a missing required argument, or an unknown one without ``**kwargs``."""
+        params = self.parameters()
+        missing = [p.name for p in params if p.default is p.empty and p.name not in arguments]
+        if missing:
+            raise PromptArgumentError(
+                self.name, f"Missing required argument for prompt '{self.name}': {', '.join(missing)}"
+            )
+        if any(p.kind is p.VAR_KEYWORD for p in inspect.signature(self.fn).parameters.values()):
+            return
+        known = {p.name for p in params}
+        unexpected = [key for key in arguments if key not in known]
+        if unexpected:
+            raise PromptArgumentError(
+                self.name, f"Unexpected argument for prompt '{self.name}': {', '.join(unexpected)}"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -202,7 +251,13 @@ class Registry:
             raise ValueError(f"Unknown tool: {name}")
         del self._tools[name]
 
-    async def list_tools(self) -> list[Tool]:
+    async def list_tools(self, version: str | None = None) -> list[Tool]:
+        """The registered tools, each with the ``outputSchema`` a client at ``version`` gets.
+
+        Without a version a tool has the schema a legacy version gets.
+        """
+        if version is not None:
+            _check_version(version)
         tools: list[Tool] = []
         for td in self._tools.values():
             schema = td.fn_metadata.arg_model.clean_schema()
@@ -212,7 +267,7 @@ class Registry:
                     title=td.title,
                     description=td.description,
                     inputSchema=schema,
-                    outputSchema=td.output_schema,
+                    outputSchema=_output_schema_at(td, version),
                     icons=td.icons,
                     annotations=td.annotations,
                 )
@@ -223,22 +278,22 @@ class Registry:
         td, result = await self._call_tool(name, arguments)
         return _build_content(td, result)
 
-    async def call_tool_structured(
-        self, name: str, arguments: dict[str, Any]
-    ) -> tuple[Sequence[Content], dict[str, Any] | None]:
-        """Call a tool and return its content together with ``structuredContent``.
+    async def call_tool_result(self, name: str, arguments: dict[str, Any], version: str) -> CallToolResult:
+        """Call a tool and return what a client at protocol ``version`` gets.
 
-        The structured part is set only for tools that advertise an ``outputSchema``.
-        Clients reject a result without it for such tools, so a return value that does
-        not match the schema is a tool error.
+        A tool that advertises an ``outputSchema`` at ``version`` returns its value as ``structuredContent`` and, as
+        2026-07-28 (Tools, Structured Content) recommends, its serialized JSON as the one text block. Clients reject a
+        result without it for such tools, so a return value that does not match the schema is a tool error.
         """
+        _check_version(version)
         td, result = await self._call_tool(name, arguments)
-        if td.structured_adapter is None:
-            return _build_content(td, result), None
+        if td.structured_adapter is None or _output_schema_at(td, version) is None:
+            return {"content": _build_content(td, result)}
 
-        structured = _build_structured_content(td.structured_adapter, result)
+        object_only = VERSION_RULES[version].structured_output is StructuredOutput.OBJECT
+        structured = _build_structured_content(td.structured_adapter, result, object_only=object_only)
         text = _json_module.dumps(structured, ensure_ascii=False, separators=(",", ":"))
-        return [TextContent(text=text)], structured
+        return {"content": [TextContent(text=text)], "structuredContent": structured}
 
     async def _call_tool(self, name: str, arguments: dict[str, Any]) -> tuple[ToolDef, Any]:
         td = self._tools.get(name)
@@ -408,18 +463,7 @@ class Registry:
     async def list_prompts(self) -> list[Prompt]:
         prompts: list[Prompt] = []
         for pd in self._prompts.values():
-            # Extract arguments from function signature
-            sig = inspect.signature(pd.fn)
-            args: list[PromptArgument] = []
-            for param in sig.parameters.values():
-                if pd.context_kwarg and param.name == pd.context_kwarg:
-                    continue
-                args.append(
-                    PromptArgument(
-                        name=param.name,
-                        required=param.default is inspect.Parameter.empty,
-                    )
-                )
+            args = [PromptArgument(name=p.name, required=p.default is p.empty) for p in pd.parameters()]
 
             prompts.append(
                 Prompt(
@@ -435,9 +479,10 @@ class Registry:
     async def get_prompt(self, name: str, arguments: dict[str, Any] | None = None) -> GetPromptResult:
         pd = self._prompts.get(name)
         if pd is None:
-            raise ValueError(f"Unknown prompt: {name}")
+            raise PromptNotFoundError(name)
 
         kwargs = dict(arguments or {})
+        pd.check_arguments(kwargs)
         if pd.context_kwarg:
             try:
                 kwargs[pd.context_kwarg] = get_current_context()
@@ -478,9 +523,11 @@ def _build_output_adapter(
     """Inspect a function's return annotation and build outputSchema + TypeAdapters.
 
     Returns (output_schema, output_adapter, structured_adapter) where:
-    - output_schema is set only when the return annotation maps to a JSON object
-      (BaseModel, dataclass, TypedDict, dict[str, ...]): MCP up to 2025-11-25 requires
-      ``type: "object"`` at the root and clients reject the whole ``tools/list`` otherwise
+    - output_schema is the JSON Schema of the serialized return value, whatever its root;
+      ``_output_schema_at`` decides which protocol versions see it. ``str``, ``bytes``, ``None``
+      and ``Any`` get none, since ``structuredContent`` would only repeat the text. A content
+      block, alone or in a list, sequence or union, gets none either: a block or a ``list`` of
+      blocks goes to ``content`` unchanged
     - output_adapter is only set for structured types (BaseModel, dataclass) that need
       special serialization via TypeAdapter.dump_json()
     - structured_adapter is set together with output_schema and produces ``structuredContent``
@@ -496,7 +543,13 @@ def _build_output_adapter(
         return None, None, None
 
     annotation = sig.return_annotation
-    if annotation is inspect.Parameter.empty or annotation is Any:
+    if annotation is inspect.Parameter.empty:
+        return None, None, None
+
+    # Before TypeAdapter: up to Python 3.13 a forward reference keeps the first value it resolves to
+    return_type = _resolved_return_type(fn, annotation)
+    # structuredContent would only repeat the text the tool returns
+    if _read_through(return_type, set()) in _TEXT_LIKE_TYPES:
         return None, None, None
 
     try:
@@ -511,16 +564,149 @@ def _build_output_adapter(
         )
         return None, None, None
 
+    # Content blocks are the tool's content, not a value to describe with a schema
+    if _returns_content_blocks(return_type, adapter.core_schema):
+        return None, None, None
+    # A text-like type the annotation does not show, such as a generic alias of str
+    if not isinstance(return_type, type) and _is_text_like_core_schema(adapter.core_schema):
+        return None, None, None
+
     # Only use adapter for serialization of structured types (BaseModel, dataclass).
     # Simple types (str, int, dict, list) are already handled by _convert_to_content.
     is_model = isinstance(annotation, type) and issubclass(annotation, BaseModel)
     is_dc = dataclasses.is_dataclass(annotation) and isinstance(annotation, type)
     serialization_adapter = adapter if (is_model or is_dc) else None
 
-    if schema.get("type") != "object":
-        return None, serialization_adapter, None
-
     return schema, serialization_adapter, adapter
+
+
+def _check_version(version: str) -> None:
+    if version not in SUPPORTED_PROTOCOL_VERSIONS:
+        raise ValueError(
+            f"Unknown protocol version: {version}. Known versions: {', '.join(SUPPORTED_PROTOCOL_VERSIONS)}"
+        )
+
+
+def _output_schema_at(td: ToolDef, version: str | None) -> dict[str, Any] | None:
+    """The ``outputSchema`` a tool advertises at ``version``, or None for a legacy version without one.
+
+    2025-03-26 has no ``outputSchema``. Legacy versions up to 2025-11-25 require ``type: "object"`` at the root,
+    and clients reject the whole ``tools/list`` otherwise; 2026-07-28 allows any JSON Schema.
+    """
+    rule = VERSION_RULES[version].structured_output if version is not None else StructuredOutput.OBJECT
+    if td.output_schema is None or rule is StructuredOutput.NONE:
+        return None
+    if rule is StructuredOutput.ANY or td.output_schema.get("type") == "object":
+        return td.output_schema
+    return None
+
+
+def _resolved_return_type(fn: Callable[..., Any], annotation: Any) -> Any:
+    """The return annotation with forward references resolved in the tool's module and ``Annotated`` looked through.
+
+    Up to Python 3.13 equal ``Annotated[...]`` expressions in different modules share one
+    ``ForwardRef``, which keeps the value it was first evaluated to. A ``localns`` that is not
+    the module's globals makes ``get_type_hints`` evaluate it again, in this tool's module.
+    """
+    with contextlib.suppress(Exception):  # a callable or a name get_type_hints cannot read
+        annotation = get_type_hints(fn, localns={}, include_extras=True).get("return", annotation)
+    return get_args(annotation)[0] if get_origin(annotation) is Annotated else annotation
+
+
+def _returns_content_blocks(return_type: Any, core_schema: Mapping[str, Any]) -> bool:
+    """Whether a tool's return type is a content block, or a list, sequence or union that holds one, however spelled.
+
+    The resolved return type decides where it can be read, and a class always decides: that holds
+    when a validator or a pydantic release before 2.4 wraps the model in its core schema, and when
+    the tool's own class shares a content block's name, which pydantic may resolve in this module
+    instead. Anything else, such as a generic type alias or a forward reference inside an alias,
+    is settled by pydantic's core schema.
+    """
+    if _holds_content_block(return_type, set()):
+        return True
+    if isinstance(return_type, type):
+        return False
+    return _core_holds_content_block(core_schema, {}, set())
+
+
+def _read_through(tp: Any, seen_aliases: set[int]) -> Any:
+    """A type with ``Annotated`` and type aliases (``type X = ...``) read through.
+
+    Stops at an alias already in ``seen_aliases``, which a recursive alias such as ``type X = list[X] | int``
+    reaches again, and at one that names a missing type (``type X = Missing``).
+    """
+    while True:
+        if sys.version_info >= (3, 12) and isinstance(tp, typing.TypeAliasType):
+            if id(tp) in seen_aliases:
+                return tp
+            seen_aliases.add(id(tp))
+            try:
+                tp = tp.__value__
+            except NameError:
+                return tp
+        elif get_origin(tp) is Annotated:
+            tp = get_args(tp)[0]
+        else:
+            return tp
+
+
+def _holds_content_block(tp: Any, seen_aliases: set[int]) -> bool:
+    """Whether a type is a content block, or a list, sequence or union that holds one.
+
+    Reads through ``Annotated`` and type aliases, each alias once.
+    """
+    tp = _read_through(tp, seen_aliases)
+    origin = get_origin(tp)
+    if origin is Union or origin is types.UnionType:
+        return any(_holds_content_block(arg, seen_aliases) for arg in get_args(tp))
+    if origin in (list, Sequence, Iterable):
+        args = get_args(tp)
+        return bool(args) and _holds_content_block(args[0], seen_aliases)
+    return isinstance(tp, type) and issubclass(tp, _CONTENT_TYPES)
+
+
+def _core_holds_content_block(
+    schema: Mapping[str, Any], definitions: dict[str, Mapping[str, Any]], seen_refs: set[str]
+) -> bool:
+    """Whether a pydantic core schema is a content block model, or a list, optional or union that holds one."""
+    schema, definitions = _core_followed(schema, definitions, seen_refs)
+    match schema["type"]:
+        case "model":
+            return issubclass(schema["cls"], _CONTENT_TYPES)
+        case "list" | "generator":
+            items = schema.get("items_schema")
+            return items is not None and _core_holds_content_block(items, definitions, seen_refs)
+        case "nullable":
+            return _core_holds_content_block(schema["schema"], definitions, seen_refs)
+        case "union":
+            choices = [choice[0] if isinstance(choice, tuple) else choice for choice in schema["choices"]]
+            return any(_core_holds_content_block(choice, definitions, seen_refs) for choice in choices)
+    return False
+
+
+def _is_text_like_core_schema(schema: Mapping[str, Any]) -> bool:
+    """Whether a pydantic core schema stands for ``str``, ``bytes``, ``None`` or ``Any``."""
+    return _core_followed(schema, {}, set())[0]["type"] in ("str", "bytes", "none", "any")
+
+
+def _core_followed(
+    schema: Mapping[str, Any], definitions: dict[str, Mapping[str, Any]], seen_refs: set[str]
+) -> tuple[Mapping[str, Any], dict[str, Mapping[str, Any]]]:
+    """A core schema with ``definitions`` wrappers and references followed, each reference once.
+
+    Returns the schema reached and the definitions in scope there; a reference already followed stays one.
+    """
+    while True:
+        if schema["type"] == "definitions":
+            definitions = {**definitions, **{d["ref"]: d for d in schema["definitions"]}}
+            schema = schema["schema"]
+        elif schema["type"] == "definition-ref" and schema["schema_ref"] in definitions:
+            if schema["schema_ref"] in seen_refs:
+                return schema, definitions
+            seen_refs.add(schema["schema_ref"])
+            schema = definitions[schema["schema_ref"]]
+        else:
+            return schema, definitions
 
 
 def _build_content(td: ToolDef, result: Any) -> list[Content]:
@@ -534,7 +720,8 @@ def _build_content(td: ToolDef, result: Any) -> list[Content]:
     return _convert_to_content(result)
 
 
-def _build_structured_content(adapter: TypeAdapter[Any], result: Any) -> dict[str, Any]:
+def _build_structured_content(adapter: TypeAdapter[Any], result: Any, *, object_only: bool) -> Any:
+    """The return value as ``structuredContent``: any JSON value, or only an object when ``object_only``."""
     try:
         validated = adapter.validate_python(result)
         # Pydantic only warns when a model was mutated into a value its schema forbids
@@ -544,13 +731,15 @@ def _build_structured_content(adapter: TypeAdapter[Any], result: Any) -> dict[st
     except Exception as e:
         raise ToolError(f"Tool output does not match its output schema: {e}") from e
 
-    if not isinstance(structured, dict):
+    if object_only and not isinstance(structured, dict):
         raise ToolError("Tool output does not match its output schema: not an object")
 
     return structured
 
 
 _CONTENT_TYPES = (TextContent, ImageContent, AudioContent, EmbeddedResource, ResourceLink)
+# Return types whose structuredContent would only repeat the text: no outputSchema at any version
+_TEXT_LIKE_TYPES = (str, bytes, None, type(None), Any)
 
 
 def _convert_to_content(result: Any) -> list[Content]:

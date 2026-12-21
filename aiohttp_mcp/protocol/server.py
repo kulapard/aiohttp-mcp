@@ -1,54 +1,73 @@
 """Native MCP JSON-RPC dispatch engine.
 
-Replaces mcp.server.lowlevel.Server - reads SessionMessage from a stream,
-dispatches to handlers, and writes responses back.
+Replaces mcp.server.lowlevel.Server: handles one JSON-RPC request and returns its response.
 """
 
-import asyncio
 import logging
-from typing import Any
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, cast
 
-from .context import Context, RequestContext, set_current_context
-from .messages import ServerMessageMetadata, SessionMessage
+from .context import Context, RequestContext, reset_current_context, set_current_context
 from .models import (
     CACHEABLE_METHODS,
-    DEFAULT_NEGOTIATED_VERSION,
-    HANDSHAKE_PROTOCOL_VERSIONS,
     INTERNAL_ERROR,
     INVALID_PARAMS,
     LATEST_PROTOCOL_VERSION,
-    MCP_PROTOCOL_VERSION_HEADER,
+    LEGACY_PROTOCOL_VERSIONS,
+    LOG_LEVEL_META_KEY,
+    LOG_LEVELS,
     METHOD_NOT_FOUND,
-    MODERN_PROTOCOL_VERSIONS,
-    RESOURCE_NOT_FOUND,
     SERVER_INFO_META_KEY,
+    SUBSCRIPTION_ID_META_KEY,
     SUPPORTED_PROTOCOL_VERSIONS,
+    VERSION_RULES,
     DiscoverResult,
     ErrorData,
     Implementation,
     InitializeResult,
     JSONRPCError,
-    JSONRPCMessage,
     JSONRPCNotification,
     JSONRPCRequest,
     JSONRPCResponse,
+    LoggingCapability,
+    LoggingLevel,
     PromptsCapability,
     ResourcesCapability,
     ServerCapabilities,
     ToolsCapability,
 )
-from .registry import Registry, ResourceNotFoundError, ToolError
-from .streams import ClosedStreamError, StreamReader, StreamWriter
+from .registry import PromptArgumentError, PromptNotFoundError, Registry, ResourceNotFoundError, ToolError
+from .typedefs import RequestId
 from .versions import dump_for_version
 
+if TYPE_CHECKING:
+    from aiohttp.web import Request
+
 logger = logging.getLogger(__name__)
+
+# Where a request's notifications go while it runs
+NotificationSink = Callable[[JSONRPCNotification], Awaitable[None]]
+
+SUBSCRIPTIONS_LISTEN = "subscriptions/listen"
+
+_LIST_METHODS = frozenset({"tools/list", "prompts/list", "resources/list", "resources/templates/list"})
+
+
+@dataclass(frozen=True, slots=True)
+class Subscription:
+    """An accepted ``subscriptions/listen`` request: the message that opens its stream and the one that ends it."""
+
+    # notifications/subscriptions/acknowledged, the first message on the stream
+    acknowledgement: JSONRPCNotification
+    # The response to the request, sent when the server ends the subscription (Subscriptions, Graceful Closure)
+    completion: JSONRPCResponse
 
 
 class MCPServer:
     """Native MCP protocol server with JSON-RPC dispatch.
 
-    Reads SessionMessage objects from a read stream, dispatches JSON-RPC
-    methods to registered handlers, and writes responses to a write stream.
+    Handles one JSON-RPC request at a time per call: the HTTP handler calls ``handle_request`` for each POST.
     """
 
     def __init__(
@@ -63,214 +82,118 @@ class MCPServer:
         self.instructions = instructions
         self.registry = registry or Registry()
 
-    async def run(  # noqa: C901
+    @property
+    def supported_versions(self) -> list[str]:
+        """The versions the server serves: admission checks each request against them, and server/discover lists
+        them, so the two never differ."""
+        return SUPPORTED_PROTOCOL_VERSIONS
+
+    async def handle_request(
         self,
-        read_stream: StreamReader[SessionMessage | Exception],
-        write_stream: StreamWriter[SessionMessage],
-        raise_exceptions: bool = False,
-    ) -> None:
-        """Main dispatch loop - reads messages and dispatches to handlers."""
-        negotiated_version: str | None = None
+        request: JSONRPCRequest,
+        served_version: str,
+        *,
+        http_request: "Request | None" = None,
+        send_notification: NotificationSink | None = None,
+        method_found: Callable[[], None] | None = None,
+    ) -> JSONRPCResponse | JSONRPCError:
+        """Handle one JSON-RPC request at ``served_version`` and return its response.
 
-        async def send_response(
-            msg: JSONRPCResponse | JSONRPCError,
-            metadata: ServerMessageMetadata | None = None,
-        ) -> None:
-            session_msg = SessionMessage(
-                message=JSONRPCMessage(root=msg),
-                metadata=metadata,
-            )
-            try:
-                await write_stream.send(session_msg)
-            except ClosedStreamError:
-                logger.debug("Client disconnected before the response for id=%s was sent", msg.id)
+        The request's notifications, such as a tool's ``ctx.info()``, go to ``send_notification`` while it runs;
+        without one, or once it is handled, they are dropped. ``http_request`` is passed through to the tool's context.
+        ``method_found`` is called once the dispatcher has found the method, before it runs it: from then on the
+        response cannot be method not found (ADR 0002).
+        """
+        request_id = request.id
+        method = request.method
+        params = request.params or {}
 
-        async def send_error(
-            request_id: str | int,
-            code: int,
-            message: str,
-            metadata: ServerMessageMetadata | None = None,
-            data: Any | None = None,
-        ) -> None:
-            await send_response(
-                JSONRPCError(
-                    id=request_id,
-                    error=ErrorData(code=code, message=message, data=data),
+        try:
+            if method == "initialize":
+                result, _ = self._handle_initialize(params)
+                return JSONRPCResponse(id=request_id, result=result)
+
+            # 2026-07-28 removes logging/setLevel: a request asks for its own log level in _meta
+            if method == "logging/setLevel" and not VERSION_RULES[served_version].request_log_level:
+                return JSONRPCResponse(id=request_id, result=_set_level(params))
+
+            running = True
+
+            async def _send_notification(method_name: str, notification_params: dict[str, Any] | None) -> None:
+                # Dropped once the request is handled: a task the tool left running must not reach the client
+                # after the response, which the caller may write before that task next runs
+                if send_notification is not None and running:
+                    await send_notification(JSONRPCNotification(method=method_name, params=notification_params))
+
+            ctx: Context = Context(
+                RequestContext(
+                    request_id=request_id,
+                    request=http_request,
+                    protocol_version=served_version,
+                    progress_token=_progress_token(params),
+                    log_level=_log_level(params, served_version),
                 ),
-                metadata=metadata,
+                send_notification=_send_notification,
+                read_resource=self.registry.read_resource,
             )
-
-        async def handle_message(session_message: SessionMessage) -> None:  # noqa: C901
-            nonlocal negotiated_version
-
-            message = session_message.message
-            http_request = None
-            if session_message.metadata and isinstance(session_message.metadata, ServerMessageMetadata):
-                http_request = session_message.metadata.request
-
-            root = message.root
-
-            # Handle notifications (no response needed)
-            if isinstance(root, JSONRPCNotification):
-                if root.method == "notifications/initialized":
-                    logger.debug("Client sent initialized notification")
-                elif root.method == "notifications/cancelled":
-                    logger.debug("Received cancellation notification")
-                else:
-                    logger.debug("Received notification: %s", root.method)
-                return
-
-            # Handle responses from client (rare, for server-initiated requests)
-            if isinstance(root, JSONRPCResponse | JSONRPCError):
-                logger.debug("Received client response/error for id=%s", root.id)
-                return
-
-            # Handle requests
-            if not isinstance(root, JSONRPCRequest):
-                return
-
-            request_id = root.id
-            method = root.method
-            params = root.params or {}
-
-            # Build response metadata
-            response_metadata = ServerMessageMetadata(
-                related_request_id=request_id,
-                request=http_request,
-            )
-
+            token = set_current_context(ctx)
             try:
-                if method == "initialize":
-                    result, negotiated_version = self._handle_initialize(params)
-                    await send_response(
-                        JSONRPCResponse(id=request_id, result=result),
-                        metadata=response_metadata,
-                    )
-                    return
+                result = await self._dispatch(method, params, served_version, method_found)
+            finally:
+                running = False
+                reset_current_context(token)
+            return JSONRPCResponse(id=request_id, result=self._with_modern_fields(result, method, served_version))
 
-                header_version = http_request.headers.get(MCP_PROTOCOL_VERSION_HEADER) if http_request else None
-                version = self._resolve_request_version(negotiated_version, header_version)
+        except _MethodNotFoundError as e:
+            return _error(request_id, METHOD_NOT_FOUND, str(e))
+        except _InvalidParamsError as e:
+            return _error(request_id, INVALID_PARAMS, str(e))
+        except _ResourceNotFoundError as e:
+            return _error(request_id, e.code, str(e), data={"uri": e.uri})
+        except Exception as e:
+            logger.exception("Error handling request %s: %s", method, e)
+            return _error(request_id, INTERNAL_ERROR, str(e))
 
-                if method == "ping":
-                    await send_response(
-                        JSONRPCResponse(
-                            id=request_id,
-                            result=self._with_modern_fields({}, method, version),
-                        ),
-                        metadata=response_metadata,
-                    )
-                    return
+    def open_subscription(self, request: JSONRPCRequest, served_version: str) -> Subscription | JSONRPCError | None:
+        """Accept a ``subscriptions/listen`` request, or refuse it with ``-32602`` if it has no ``notifications``.
 
-                # Set context for tool/resource/prompt calls
-                async def _send_notification(method_name: str, params: dict[str, Any] | None) -> None:
-                    notif = JSONRPCNotification(method=method_name, params=params)
-                    msg = SessionMessage(
-                        message=JSONRPCMessage(root=notif),
-                        metadata=ServerMessageMetadata(related_request_id=request_id),
-                    )
-                    try:
-                        await write_stream.send(msg)
-                    except ClosedStreamError:
-                        # An ended session closes the stream while its tools run on: the tool must not fail for it
-                        logger.debug("Client disconnected before %s for id=%s was sent", method_name, request_id)
-
-                ctx: Context = Context(
-                    RequestContext(
-                        request_id=request_id,
-                        request=http_request,
-                        protocol_version=version,
-                        progress_token=_progress_token(params),
-                    ),
-                    send_notification=_send_notification,
-                    read_resource=self.registry.read_resource,
-                )
-                set_current_context(ctx)
-
-                try:
-                    result = await self._dispatch(method, params, version)
-                    await send_response(
-                        JSONRPCResponse(id=request_id, result=self._with_modern_fields(result, method, version)),
-                        metadata=response_metadata,
-                    )
-                finally:
-                    set_current_context(None)
-
-            except _MethodNotFoundError as e:
-                await send_error(
-                    request_id,
-                    METHOD_NOT_FOUND,
-                    str(e),
-                    metadata=response_metadata,
-                )
-
-            except _InvalidParamsError as e:
-                await send_error(
-                    request_id,
-                    INVALID_PARAMS,
-                    str(e),
-                    metadata=response_metadata,
-                )
-
-            except _ResourceNotFoundError as e:
-                await send_error(
-                    request_id,
-                    e.code,
-                    str(e),
-                    metadata=response_metadata,
-                    data={"uri": e.uri},
-                )
-
-            except Exception as e:
-                logger.exception("Error handling request %s: %s", method, e)
-                if raise_exceptions:
-                    raise
-                await send_error(
-                    request_id,
-                    INTERNAL_ERROR,
-                    str(e),
-                    metadata=response_metadata,
-                )
-
-        # Main message loop
-        async with asyncio.TaskGroup() as tg:
-            async for message in read_stream:
-                if isinstance(message, Exception):
-                    logger.error("Received exception from stream: %s", message)
-                    if raise_exceptions:
-                        raise message
-                    continue
-
-                tg.create_task(handle_message(message))
+        None for any other request, and for ``subscriptions/listen`` at a version without it: ``handle_request``
+        answers those. Call it before ``handle_request``, which answers ``-32601`` to every ``subscriptions/listen``.
+        The server supports no notification type yet (#189), so the acknowledgement grants none: Subscriptions,
+        Acknowledgment: "Notification types the server does not support are omitted."
+        """
+        if request.method != SUBSCRIPTIONS_LISTEN or not VERSION_RULES[served_version].subscriptions:
+            return None
+        params = request.params or {}
+        if not isinstance(params.get("notifications"), dict):
+            # The spec names no error for a missing filter; -32602 is this project's choice (#181)
+            return _error(request.id, INVALID_PARAMS, "Invalid params: notifications must be an object")
+        # Subscriptions, Receiving Notifications: the subscription ID "is the JSON-RPC ID of the
+        # `subscriptions/listen` request"
+        meta = {SUBSCRIPTION_ID_META_KEY: request.id}
+        return Subscription(
+            acknowledgement=JSONRPCNotification(
+                method="notifications/subscriptions/acknowledged", params={"_meta": meta, "notifications": {}}
+            ),
+            completion=JSONRPCResponse(
+                id=request.id,
+                result=self._with_modern_fields({"_meta": dict(meta)}, request.method, served_version),
+            ),
+        )
 
     def _server_info_dict(self, version: str) -> dict[str, Any]:
         """Server identity, serialized for the given protocol version."""
         return dump_for_version(Implementation(name=self.name, version=self.version), version)
-
-    def _resolve_request_version(self, negotiated_version: str | None, header_version: str | None) -> str:
-        """Resolve the protocol version a request is served at.
-
-        A 2026-07-28 request has no handshake. The transport has already
-        checked that its ``params["_meta"]`` version equals the header, so
-        the header wins over a session's negotiated version for this request
-        only, and a later 2025-xx request keeps the negotiated version.
-        """
-        if header_version in MODERN_PROTOCOL_VERSIONS:
-            return header_version
-        if negotiated_version is not None:
-            return negotiated_version
-        if header_version in SUPPORTED_PROTOCOL_VERSIONS:
-            return header_version
-        return DEFAULT_NEGOTIATED_VERSION
 
     def _with_modern_fields(self, result: dict[str, Any], method: str, version: str) -> dict[str, Any]:
         """Add the fields a 2026-07-28 result carries.
 
         ``resultType`` is required on every result, ``ttlMs`` and
         ``cacheScope`` on the results of ``CACHEABLE_METHODS``; ``serverInfo``
-        in ``_meta`` is a SHOULD. 2025-xx results are left untouched so their
+        in ``_meta`` is a SHOULD. Legacy results are left untouched so their
         exact shape is preserved for existing clients and tests.
         """
-        if version not in MODERN_PROTOCOL_VERSIONS:
+        if not VERSION_RULES[version].result_fields:
             return result
         meta = result.get("_meta")
         if not isinstance(meta, dict):
@@ -280,7 +203,7 @@ class MCPServer:
         result.setdefault("resultType", "complete")
         if method in CACHEABLE_METHODS:
             # Immediately stale and never shared across callers: no client serves an outdated or
-            # another user's result. Letting applications set them is issue #96
+            # another user's result. Letting applications set them is #192
             result.setdefault("ttlMs", 0)
             result.setdefault("cacheScope", "private")
         return result
@@ -289,16 +212,20 @@ class MCPServer:
         """Handle the initialize request. Returns (result_dict, negotiated_version)."""
         client_version = params.get("protocolVersion", LATEST_PROTOCOL_VERSION)
 
-        # initialize selects only handshake-era versions: 2026-07-28 has no handshake
-        if client_version in HANDSHAKE_PROTOCOL_VERSIONS:
+        # initialize agrees only on a legacy version: 2026-07-28 has no handshake
+        if client_version in LEGACY_PROTOCOL_VERSIONS:
             negotiated_version = client_version
         else:
             negotiated_version = LATEST_PROTOCOL_VERSION
 
         capabilities = ServerCapabilities(
-            prompts=PromptsCapability(listChanged=True),
-            resources=ResourcesCapability(subscribe=False, listChanged=True),
-            tools=ToolsCapability(listChanged=True),
+            # Logging, Capabilities: "Servers that emit log message notifications MUST declare the logging capability"
+            logging=LoggingCapability(),
+            # No listChanged or subscribe: without sessions nothing reaches a legacy client outside its own request
+            # (ADR 0003), so the server sends no list_changed or resources/updated notification (#145)
+            prompts=PromptsCapability(),
+            resources=ResourcesCapability(),
+            tools=ToolsCapability(),
         )
 
         server_info = Implementation(
@@ -319,57 +246,95 @@ class MCPServer:
 
         return result_dict, negotiated_version
 
-    def _handle_discover(self) -> dict[str, Any]:
+    async def _handle_discover(self, params: dict[str, Any], version: str) -> dict[str, Any]:
         """Handle a 2026-07-28 ``server/discover`` request."""
-        # No listChanged/subscribe: 2026-07-28 delivers those notifications only via subscriptions/listen (#98)
+        # No listChanged/subscribe: 2026-07-28 delivers those notifications only via subscriptions/listen, which carries
+        # none yet (#189)
         capabilities = ServerCapabilities(
+            logging=LoggingCapability(),
             prompts=PromptsCapability(),
             resources=ResourcesCapability(),
             tools=ToolsCapability(),
         )
         result = DiscoverResult(
-            supportedVersions=SUPPORTED_PROTOCOL_VERSIONS,
+            supportedVersions=self.supported_versions,
             capabilities=capabilities,
             instructions=self.instructions,
         )
         return result.model_dump(mode="json", exclude_none=True)
 
-    async def _dispatch(self, method: str, params: dict[str, Any], version: str) -> dict[str, Any]:
-        """Dispatch a JSON-RPC method to the appropriate handler."""
-        # server/discover exists only in 2026-07-28: a 2025-xx request gets method not found
-        if method == "server/discover" and version in MODERN_PROTOCOL_VERSIONS:
-            return self._handle_discover()
-
-        if method == "tools/list":
-            tools = await self.registry.list_tools()
-            return {"tools": [dump_for_version(t, version) for t in tools]}
-
-        elif method == "tools/call":
-            return await self._call_tool(params, version)
-
-        elif method == "resources/list":
-            resources = await self.registry.list_resources()
-            return {"resources": [dump_for_version(r, version) for r in resources]}
-
-        elif method == "resources/read":
-            return await self._read_resource(params, version)
-
-        elif method == "resources/templates/list":
-            templates = await self.registry.list_resource_templates()
-            return {"resourceTemplates": [dump_for_version(t, version) for t in templates]}
-
-        elif method == "prompts/list":
-            prompts = await self.registry.list_prompts()
-            return {"prompts": [dump_for_version(p, version) for p in prompts]}
-
-        elif method == "prompts/get":
-            name = params.get("name", "")
-            arguments = params.get("arguments")
-            result = await self.registry.get_prompt(name, arguments)
-            return dump_for_version(result, version)
-
-        else:
+    async def _dispatch(
+        self, method: str, params: dict[str, Any], version: str, method_found: Callable[[], None] | None = None
+    ) -> dict[str, Any]:
+        """Find the method's handler, report that it was found, then run it."""
+        handler = self._handler(method, version)
+        if handler is None:
             raise _MethodNotFoundError(f"Method not found: {method}")
+        if method_found is not None:
+            method_found()
+
+        # Lists are not paginated (#194), so the server has issued no cursor it could accept
+        if method in _LIST_METHODS and "cursor" in params:
+            raise _InvalidParamsError("Invalid params: invalid cursor")
+
+        return await handler(params, version)
+
+    def _handler(self, method: str, version: str) -> Callable[[dict[str, Any], str], Awaitable[dict[str, Any]]] | None:
+        """The handler of ``method`` at ``version``, or None if the server does not implement it there."""
+        rules = VERSION_RULES[version]
+        match method:
+            # server/discover exists only in 2026-07-28: a legacy request gets method not found
+            case "server/discover" if rules.discover:
+                return self._handle_discover
+            case "ping" if rules.ping:
+                return self._ping
+            case "tools/list":
+                return self._list_tools
+            case "tools/call":
+                return self._call_tool
+            case "resources/list":
+                return self._list_resources
+            case "resources/read":
+                return self._read_resource
+            case "resources/templates/list":
+                return self._list_resource_templates
+            case "prompts/list":
+                return self._list_prompts
+            case "prompts/get":
+                return self._get_prompt
+        return None
+
+    async def _ping(self, params: dict[str, Any], version: str) -> dict[str, Any]:
+        return {}
+
+    async def _list_tools(self, params: dict[str, Any], version: str) -> dict[str, Any]:
+        tools = await self.registry.list_tools(version)
+        return {"tools": [dump_for_version(t, version) for t in tools]}
+
+    async def _list_resources(self, params: dict[str, Any], version: str) -> dict[str, Any]:
+        resources = await self.registry.list_resources()
+        return {"resources": [dump_for_version(r, version) for r in resources]}
+
+    async def _list_resource_templates(self, params: dict[str, Any], version: str) -> dict[str, Any]:
+        templates = await self.registry.list_resource_templates()
+        return {"resourceTemplates": [dump_for_version(t, version) for t in templates]}
+
+    async def _list_prompts(self, params: dict[str, Any], version: str) -> dict[str, Any]:
+        prompts = await self.registry.list_prompts()
+        return {"prompts": [dump_for_version(p, version) for p in prompts]}
+
+    async def _get_prompt(self, params: dict[str, Any], version: str) -> dict[str, Any]:
+        name = params.get("name")
+        if not isinstance(name, str):
+            raise _InvalidParamsError("Invalid params: name must be a string")
+        try:
+            result = await self.registry.get_prompt(name, params.get("arguments"))
+        except (PromptNotFoundError, PromptArgumentError) as e:
+            # A prompt function that fails on another prompt is a server error
+            if e.name != name:
+                raise
+            raise _InvalidParamsError(str(e)) from e
+        return dump_for_version(result, version)
 
     async def _read_resource(self, params: dict[str, Any], version: str) -> dict[str, Any]:
         uri = params.get("uri")
@@ -381,30 +346,24 @@ class MCPServer:
             # A resource function that reads another unknown URI is a server error, not a missing resource
             if e.uri != uri:
                 raise
-            # 2026-07-28 retired -32002 for -32602 (SEP-2164); 2025-xx clients keep -32002
-            code = INVALID_PARAMS if version in MODERN_PROTOCOL_VERSIONS else RESOURCE_NOT_FOUND
-            raise _ResourceNotFoundError(e.uri, code) from e
+            raise _ResourceNotFoundError(e.uri, VERSION_RULES[version].unknown_resource_code) from e
         return {
             "contents": [dump_for_version(c, version) for c in contents],
         }
 
     async def _call_tool(self, params: dict[str, Any], version: str) -> dict[str, Any]:
-        name = params.get("name", "")
+        name = params.get("name")
+        if not isinstance(name, str):
+            raise _InvalidParamsError("Invalid params: name must be a string")
         arguments = params.get("arguments", {})
 
         try:
-            structured_content: dict[str, Any] | None = None
-            if version == "2025-03-26":
-                content = await self.registry.call_tool(name, arguments)
-            else:
-                content, structured_content = await self.registry.call_tool_structured(name, arguments)
-
-            call_result: dict[str, Any] = {
-                "content": [dump_for_version(c, version) for c in content],
-                "isError": False,
-            }
-            if structured_content is not None:
-                call_result["structuredContent"] = structured_content
+            result = await self.registry.call_tool_result(name, arguments, version)
+            call_result: dict[str, Any] = {"content": [dump_for_version(c, version) for c in result["content"]]}
+            # Absent and null differ: at 2026-07-28 a tool declared -> int | None returns "structuredContent": null
+            if "structuredContent" in result:
+                call_result["structuredContent"] = result["structuredContent"]
+            call_result["isError"] = False
             return call_result
         except ToolError as e:
             logger.warning("Tool '%s' execution error: %s", name, e)
@@ -412,6 +371,10 @@ class MCPServer:
                 "content": [{"type": "text", "text": str(e)}],
                 "isError": True,
             }
+
+
+def _error(request_id: RequestId, code: int, message: str, data: Any = None) -> JSONRPCError:
+    return JSONRPCError(id=request_id, error=ErrorData(code=code, message=message, data=data))
 
 
 class _MethodNotFoundError(Exception):
@@ -442,3 +405,30 @@ def _progress_token(params: dict[str, Any]) -> str | int | None:
         case {"_meta": {"progressToken": str() | int() as token}} if not isinstance(token, bool):
             return token
     return None
+
+
+def _log_level(params: dict[str, Any], version: str) -> LoggingLevel | None:
+    """The least severe level of the log messages the request gets, or None if it gets none.
+
+    At 2026-07-28 that is the level in ``params._meta``, absent when the request asks for no log messages (admission
+    refuses an unknown one); legacy versions have no per-request level and send every message.
+    """
+    if not VERSION_RULES[version].request_log_level:
+        return "debug"
+    meta = params.get("_meta")
+    return _known_level(meta.get(LOG_LEVEL_META_KEY) if isinstance(meta, dict) else None)
+
+
+def _set_level(params: dict[str, Any]) -> dict[str, Any]:
+    """Answer a legacy ``logging/setLevel``: an empty result for a log level, -32602 otherwise.
+
+    Without sessions no later request keeps the level: every legacy request gets every log message.
+    """
+    if _known_level(params.get("level")) is None:
+        raise _InvalidParamsError("Invalid params: unknown log level")
+    return {}
+
+
+def _known_level(value: Any) -> LoggingLevel | None:
+    """``value`` if it is a log level, else None."""
+    return cast(LoggingLevel, value) if value in LOG_LEVELS else None

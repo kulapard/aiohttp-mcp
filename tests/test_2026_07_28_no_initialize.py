@@ -10,6 +10,7 @@ carries ``resultType`` (issue #95) and the server's ``serverInfo`` in its
 import json
 from http import HTTPStatus
 from typing import Any
+from unittest.mock import PropertyMock, patch
 
 import pytest
 from aiohttp import web
@@ -17,20 +18,17 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from aiohttp_mcp import AiohttpMCP, build_mcp_app, get_current_context
 from aiohttp_mcp.protocol.models import GetPromptResult, PromptMessage, TextContent
+from aiohttp_mcp.protocol.server import MCPServer
 
-from .utils import PATH, initialize_session, request_meta, rpc_headers, rpc_params
+from .utils import PATH, request_meta, rpc_headers, rpc_params
 
 MODERN = "2026-07-28"
 PROTOCOL_VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
 CLIENT_CAPABILITIES_KEY = "io.modelcontextprotocol/clientCapabilities"
 SERVER_INFO_META: dict[str, Any] = {"io.modelcontextprotocol/serverInfo": {"name": "test-server", "version": "1.0.0"}}
-HEADER_MISMATCH_ERROR = {
-    "code": -32020,
-    "message": "Bad Request: MCP-Protocol-Version header does not match the params._meta protocol version",
-}
 
 
-def build_app(*, stateless: bool, json_response: bool, instructions: str | None = None) -> web.Application:
+def build_app(*, json_response: bool, instructions: str | None = None) -> web.Application:
     mcp = AiohttpMCP(name="test-server", instructions=instructions)
 
     @mcp.tool()
@@ -61,7 +59,7 @@ def build_app(*, stateless: bool, json_response: bool, instructions: str | None 
             _meta={"tag": "x"},
         )
 
-    return build_mcp_app(mcp, path=PATH, stateless=stateless, json_response=json_response)
+    return build_mcp_app(mcp, path=PATH, json_response=json_response)
 
 
 def text_result(text: str) -> dict[str, Any]:
@@ -81,13 +79,9 @@ async def post(
     method: str,
     params: dict[str, Any],
     protocol_version: str | None,
-    session_id: str | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    response = await http.post(
-        PATH,
-        json={"jsonrpc": "2.0", "id": 7, "method": method, "params": params},
-        headers=rpc_headers(protocol_version, session_id),
-    )
+    message = {"jsonrpc": "2.0", "id": 7, "method": method, "params": params}
+    response = await http.post(PATH, json=message, headers=rpc_headers(protocol_version, message))
     if response.content_type == "text/event-stream":
         data = [
             line.removeprefix("data:").strip()
@@ -104,7 +98,6 @@ async def post(
 @pytest.mark.parametrize(
     ("method", "params", "expected"),
     [
-        pytest.param("ping", {}, modern({}), id="ping"),
         pytest.param(
             "tools/call",
             {"name": "echo", "arguments": {"message": "hi"}},
@@ -133,82 +126,29 @@ async def post(
 async def test_request_without_initialize_is_served(
     json_response: bool, method: str, params: dict[str, Any], expected: dict[str, Any]
 ) -> None:
-    async with TestClient(TestServer(build_app(stateless=True, json_response=json_response))) as http:
+    async with TestClient(TestServer(build_app(json_response=json_response))) as http:
         response = await post(http, method, {**params, **request_meta(MODERN)}, MODERN)
 
     assert response == (HTTPStatus.OK, {"jsonrpc": "2.0", "id": 7, "result": expected})
 
 
 @pytest.mark.parametrize("json_response", [True, False])
-@pytest.mark.parametrize(
-    ("protocol_version", "params", "error"),
-    [
-        pytest.param(
-            MODERN,
-            {},
-            {
+async def test_invalid_request_is_rejected_with_400(json_response: bool) -> None:
+    """A refusal after parse is a 400 in both response modes; tests/test_admission.py has one row per rule."""
+    async with TestClient(TestServer(build_app(json_response=json_response))) as http:
+        response = await post(http, "tools/list", {}, MODERN)
+
+    assert response == (
+        HTTPStatus.BAD_REQUEST,
+        {
+            "jsonrpc": "2.0",
+            "id": 7,
+            "error": {
                 "code": -32602,
                 "message": f"Invalid params: params._meta is missing {PROTOCOL_VERSION_KEY}, {CLIENT_CAPABILITIES_KEY}",
             },
-            id="no-meta",
-        ),
-        pytest.param(
-            MODERN,
-            {"_meta": {PROTOCOL_VERSION_KEY: MODERN}},
-            {"code": -32602, "message": f"Invalid params: params._meta is missing {CLIENT_CAPABILITIES_KEY}"},
-            id="no-client-capabilities",
-        ),
-        pytest.param(
-            "2025-11-25",
-            {"_meta": {PROTOCOL_VERSION_KEY: "2025-11-25"}},
-            {"code": -32602, "message": f"Invalid params: params._meta is missing {CLIENT_CAPABILITIES_KEY}"},
-            id="meta-2025-no-client-capabilities",
-        ),
-        pytest.param("2025-11-25", request_meta(MODERN), HEADER_MISMATCH_ERROR, id="header-2025"),
-        pytest.param(None, request_meta(MODERN), HEADER_MISMATCH_ERROR, id="no-header"),
-        pytest.param(MODERN, request_meta("2025-11-25"), HEADER_MISMATCH_ERROR, id="meta-2025"),
-        pytest.param(MODERN, request_meta(True), HEADER_MISMATCH_ERROR, id="non-string-version"),
-        pytest.param(
-            "2099-01-01",
-            request_meta("2099-01-01"),
-            {
-                "code": -32022,
-                "message": (
-                    "Bad Request: Unsupported protocol version: 2099-01-01. "
-                    "Supported versions: 2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26"
-                ),
-                "data": {
-                    "supported": ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"],
-                    "requested": "2099-01-01",
-                },
-            },
-            id="unsupported-version",
-        ),
-    ],
-)
-async def test_invalid_request_is_rejected_with_400(
-    json_response: bool, protocol_version: str | None, params: dict[str, Any], error: dict[str, Any]
-) -> None:
-    async with TestClient(TestServer(build_app(stateless=True, json_response=json_response))) as http:
-        response = await post(http, "tools/list", params, protocol_version)
-
-    assert response == (HTTPStatus.BAD_REQUEST, {"jsonrpc": "2.0", "id": 7, "error": error})
-
-
-async def test_per_request_version_does_not_change_the_session() -> None:
-    call = {"name": "served_version", "arguments": {}}
-
-    async with TestClient(TestServer(build_app(stateless=False, json_response=True))) as http:
-        session_id = await initialize_session(http, "2025-11-25")
-        modern_call = await post(http, "tools/call", {**call, **request_meta(MODERN)}, MODERN, session_id)
-        after_modern = await post(http, "tools/call", call, "2025-11-25", session_id)
-        legacy_meta = await post(http, "tools/call", {**call, **request_meta("2025-03-26")}, "2025-03-26", session_id)
-
-    assert [modern_call, after_modern, legacy_meta] == [
-        (HTTPStatus.OK, {"jsonrpc": "2.0", "id": 7, "result": modern(text_result(MODERN))}),
-        (HTTPStatus.OK, {"jsonrpc": "2.0", "id": 7, "result": text_result("2025-11-25")}),
-        (HTTPStatus.OK, {"jsonrpc": "2.0", "id": 7, "result": text_result("2025-11-25")}),
-    ]
+        },
+    )
 
 
 @pytest.mark.parametrize("json_response", [True, False])
@@ -224,7 +164,7 @@ async def test_per_request_version_does_not_change_the_session() -> None:
 async def test_unknown_resource_error_code_follows_the_version(
     json_response: bool, protocol_version: str, code: int
 ) -> None:
-    async with TestClient(TestServer(build_app(stateless=True, json_response=json_response))) as http:
+    async with TestClient(TestServer(build_app(json_response=json_response))) as http:
         response = await post(
             http, "resources/read", rpc_params(protocol_version, {"uri": "missing://x"}), protocol_version
         )
@@ -244,7 +184,7 @@ async def test_unknown_resource_error_code_follows_the_version(
 async def test_resource_reading_another_unknown_uri_is_internal_error(
     json_response: bool, protocol_version: str
 ) -> None:
-    async with TestClient(TestServer(build_app(stateless=True, json_response=json_response))) as http:
+    async with TestClient(TestServer(build_app(json_response=json_response))) as http:
         response = await post(
             http, "resources/read", rpc_params(protocol_version, {"uri": "nested://resource"}), protocol_version
         )
@@ -281,7 +221,7 @@ async def test_cacheable_result_carries_cache_hints_at_2026(
     protocol_version: str,
     expected: dict[str, Any],
 ) -> None:
-    async with TestClient(TestServer(build_app(stateless=True, json_response=json_response))) as http:
+    async with TestClient(TestServer(build_app(json_response=json_response))) as http:
         status, body = await post(http, method, rpc_params(protocol_version, params), protocol_version)
 
     result = body["result"]
@@ -300,13 +240,14 @@ async def test_cacheable_result_carries_cache_hints_at_2026(
 async def test_discover_returns_versions_capabilities_and_identity(
     json_response: bool, instructions: str | None, expected_instructions: dict[str, Any]
 ) -> None:
-    app = build_app(stateless=True, json_response=json_response, instructions=instructions)
+    app = build_app(json_response=json_response, instructions=instructions)
     async with TestClient(TestServer(app)) as http:
         response = await post(http, "server/discover", request_meta(MODERN), MODERN)
 
     expected = {
         "supportedVersions": ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"],
-        "capabilities": {"prompts": {}, "resources": {}, "tools": {}},
+        # Logging, Capabilities: "Servers that emit log message notifications MUST declare the logging capability"
+        "capabilities": {"logging": {}, "prompts": {}, "resources": {}, "tools": {}},
         **expected_instructions,
         **CACHE_HINTS,
     }
@@ -315,10 +256,24 @@ async def test_discover_returns_versions_capabilities_and_identity(
 
 @pytest.mark.parametrize("protocol_version", [None, "2025-03-26", "2025-06-18", "2025-11-25"])
 async def test_discover_is_not_found_before_2026(protocol_version: str | None) -> None:
-    async with TestClient(TestServer(build_app(stateless=True, json_response=True))) as http:
+    async with TestClient(TestServer(build_app(json_response=True))) as http:
         response = await post(http, "server/discover", {}, protocol_version)
 
     assert response == (
         HTTPStatus.OK,
         {"jsonrpc": "2.0", "id": 7, "error": {"code": -32601, "message": "Method not found: server/discover"}},
     )
+
+
+async def test_discover_lists_the_versions_admission_serves() -> None:
+    """2026-07-28, server/discover: supportedVersions are the versions the server supports, the same list a
+    -32022 error gives in data.supported (Streamable HTTP, Protocol Version Header)."""
+    mcp = AiohttpMCP(name="test-server")
+    narrowed = PropertyMock(return_value=["2026-07-28", "2025-11-25"])
+    with patch.object(MCPServer, "supported_versions", narrowed):
+        async with TestClient(TestServer(build_mcp_app(mcp, path=PATH, json_response=True))) as http:
+            _, discovered = await post(http, "server/discover", request_meta(MODERN), MODERN)
+            status, refused = await post(http, "tools/list", {}, "2025-06-18")
+
+    assert (status, refused["error"]["data"]["supported"]) == (HTTPStatus.BAD_REQUEST, ["2026-07-28", "2025-11-25"])
+    assert discovered["result"]["supportedVersions"] == ["2026-07-28", "2025-11-25"]
