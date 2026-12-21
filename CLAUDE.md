@@ -49,7 +49,7 @@ The library supports two main integration patterns:
 ### Transport
 
 The library uses **Streamable HTTP** transport (MCP spec 2025-11-25):
-- One POST endpoint; GET, DELETE and every other HTTP method get 405 with `Allow: POST`
+- One POST endpoint; GET, DELETE and every other HTTP method get 405 with `Allow: POST`, after the Origin check (403 for an origin not in `allowed_origins`)
 - SSE streaming of a request's notifications and response
 - JSON response mode for request-response patterns
 

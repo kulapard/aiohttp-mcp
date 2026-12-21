@@ -16,7 +16,7 @@ from .protocol.models import INVALID_REQUEST, ErrorData, JSONRPCError
 
 __all__ = ["OriginCheck"]
 
-ANY_ORIGIN = "*"
+_ANY_ORIGIN = "*"
 _LOCAL_SCHEMES = frozenset({"http", "https"})
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
@@ -59,7 +59,7 @@ class OriginCheck:
             return True
         if self._allowed is None:
             return _is_local_origin(origin)
-        return ANY_ORIGIN in self._allowed or origin in self._allowed
+        return _ANY_ORIGIN in self._allowed or origin in self._allowed
 
     @staticmethod
     def forbidden() -> web.Response:

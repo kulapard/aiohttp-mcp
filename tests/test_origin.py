@@ -13,9 +13,10 @@ from typing import Any
 
 import pytest
 from aiohttp import web
-from aiohttp.test_utils import TestClient, TestServer
+from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 
 from aiohttp_mcp import AiohttpMCP, AppBuilder, build_mcp_app, setup_mcp_subapp
+from aiohttp_mcp.origin import OriginCheck
 
 from .utils import PATH, rpc_headers
 
@@ -24,75 +25,10 @@ def standalone(allowed_origins: Sequence[str] | None = None) -> web.Application:
     return build_mcp_app(AiohttpMCP(), path=PATH, allowed_origins=allowed_origins)
 
 
-async def get_status(app: web.Application, headers: dict[str, str]) -> int:
-    """The status a GET gets: 405 once past the Origin check, 403 when refused by it."""
-    async with TestClient(TestServer(app)) as http:
-        response = await http.get(PATH, headers=headers)
-        return response.status
-
-
-PASSED = HTTPStatus.METHOD_NOT_ALLOWED  # a GET past the Origin check
-REFUSED = HTTPStatus.FORBIDDEN
-
-
-@pytest.mark.parametrize(
-    ("allowed_origins", "headers", "expected"),
-    [
-        # None (the default): http or https on localhost, 127.0.0.1 and [::1], any port
-        pytest.param(None, {}, PASSED, id="default-no-origin"),
-        pytest.param(None, {"Origin": "http://localhost"}, PASSED, id="default-localhost"),
-        pytest.param(None, {"Origin": "http://localhost:3000"}, PASSED, id="default-localhost-port"),
-        pytest.param(None, {"Origin": "https://localhost:8443"}, PASSED, id="default-localhost-https"),
-        pytest.param(None, {"Origin": "http://127.0.0.1:8080"}, PASSED, id="default-ipv4-loopback"),
-        pytest.param(None, {"Origin": "http://[::1]:5173"}, PASSED, id="default-ipv6-loopback"),
-        pytest.param(None, {"Origin": "https://[::1]"}, PASSED, id="default-ipv6-loopback-no-port"),
-        pytest.param(None, {"Origin": "http://evil.example"}, REFUSED, id="default-foreign"),
-        pytest.param(None, {"Origin": "null"}, REFUSED, id="default-null"),
-        pytest.param(None, {"Origin": ""}, REFUSED, id="default-empty"),
-        pytest.param(None, {"Origin": "ftp://localhost"}, REFUSED, id="default-other-scheme"),
-        pytest.param(None, {"Origin": "http://localhost.evil.example"}, REFUSED, id="default-localhost-prefix"),
-        pytest.param(None, {"Origin": "http://localhost@evil.example"}, REFUSED, id="default-userinfo-host"),
-        pytest.param(None, {"Origin": "http://user@localhost"}, REFUSED, id="default-userinfo"),
-        pytest.param(None, {"Origin": "http://user:pw@localhost"}, REFUSED, id="default-password"),
-        pytest.param(None, {"Origin": "http://localhost/path"}, REFUSED, id="default-path"),
-        pytest.param(None, {"Origin": "http://localhost?q"}, REFUSED, id="default-query"),
-        pytest.param(None, {"Origin": "http://evil.example#localhost"}, REFUSED, id="default-fragment"),
-        pytest.param(None, {"Origin": "http://localhost#x"}, REFUSED, id="default-local-fragment"),
-        pytest.param(None, {"Origin": "http://localhost:abc"}, REFUSED, id="default-bad-port"),
-        pytest.param(None, {"Origin": "http://localhost:99999"}, REFUSED, id="default-port-out-of-range"),
-        pytest.param(None, {"Origin": "http://[::1"}, REFUSED, id="default-unparseable"),
-        pytest.param(None, {"Origin": "http://@localhost"}, REFUSED, id="default-empty-userinfo"),
-        pytest.param(None, {"Origin": "http://localhost/"}, REFUSED, id="default-trailing-slash"),
-        pytest.param(None, {"Origin": "http://localhost?"}, REFUSED, id="default-empty-query"),
-        pytest.param(None, {"Origin": "http://localhost#"}, REFUSED, id="default-empty-fragment"),
-        pytest.param(None, {"Origin": "http://[::2]"}, REFUSED, id="default-other-ipv6"),
-        # An origin equal to Host is not accepted: under DNS rebinding both are the attacker's domain
-        pytest.param(
-            None, {"Host": "evil.example", "Origin": "http://evil.example"}, REFUSED, id="default-origin-equals-host"
-        ),
-        # A list: exactly those origins, the local ones not included
-        pytest.param(["https://app.example"], {}, PASSED, id="list-no-origin"),
-        pytest.param(["https://app.example"], {"Origin": "https://app.example"}, PASSED, id="list-listed"),
-        pytest.param(["https://app.example"], {"Origin": "http://app.example"}, REFUSED, id="list-other-scheme"),
-        pytest.param(["https://app.example"], {"Origin": "http://localhost:3000"}, REFUSED, id="list-localhost"),
-        pytest.param(["https://app.example"], {"Origin": "null"}, REFUSED, id="list-null"),
-        pytest.param([], {"Origin": "http://localhost"}, REFUSED, id="empty-list"),
-        pytest.param([], {}, PASSED, id="empty-list-no-origin"),
-        # A list with "*": any origin
-        pytest.param(["*"], {"Origin": "https://evil.example"}, PASSED, id="any-foreign"),
-        pytest.param(["*"], {"Origin": "null"}, PASSED, id="any-null"),
-        pytest.param(("https://app.example", "*"), {"Origin": "https://other.example"}, PASSED, id="any-in-tuple"),
-    ],
-)
-async def test_origin_check(allowed_origins: Sequence[str] | None, headers: dict[str, str], expected: int) -> None:
-    """A GET gets 403 when its Origin is refused and 405 once past the check, which comes first."""
-    assert await get_status(standalone(allowed_origins), headers) == expected
-
-
+PING = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"})
+FORBIDDEN_BODY = {"jsonrpc": "2.0", "error": {"code": -32600, "message": "Forbidden: Origin not allowed"}}
 FOREIGN = "https://evil.example"
 LISTED = "https://app.example"
-PING: dict[str, Any] = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
-FORBIDDEN_BODY = {"jsonrpc": "2.0", "error": {"code": -32600, "message": "Forbidden: Origin not allowed"}}
 
 
 def subapp(allowed_origins: Sequence[str] | None = None) -> web.Application:
@@ -102,7 +38,7 @@ def subapp(allowed_origins: Sequence[str] | None = None) -> web.Application:
 
 
 def custom_handler(allowed_origins: Sequence[str] | None = None) -> web.Application:
-    """An application whose own handler calls AppBuilder.streamable_http_handler, as README shows for auth."""
+    """An application whose own handler calls AppBuilder.streamable_http_handler, as CLAUDE.md shows for auth."""
     app_builder = AppBuilder(mcp=AiohttpMCP(), path=PATH, allowed_origins=allowed_origins)
     app = web.Application()
     app_builder.setup_routes(app, path="/unused")
@@ -117,7 +53,7 @@ def custom_handler(allowed_origins: Sequence[str] | None = None) -> web.Applicat
 ENTRY_POINTS = pytest.mark.parametrize("build", [standalone, subapp, custom_handler], ids=lambda f: f.__name__)
 
 
-async def post(app: web.Application, headers: dict[str, str], body: str) -> tuple[int, str]:
+async def post(app: web.Application, headers: dict[str, str], body: str = PING) -> tuple[int, str]:
     async with TestClient(TestServer(app)) as http:
         response = await http.post(PATH, data=body, headers=headers)
         return response.status, await response.text()
@@ -125,36 +61,58 @@ async def post(app: web.Application, headers: dict[str, str], body: str) -> tupl
 
 @ENTRY_POINTS
 @pytest.mark.parametrize(
-    ("allowed_origins", "origin"),
+    ("allowed_origins", "headers", "allowed"),
     [
-        pytest.param(None, None, id="no-origin"),
-        pytest.param(None, "http://localhost:6274", id="default-local"),
-        pytest.param([LISTED], LISTED, id="listed"),
-        pytest.param(["*"], FOREIGN, id="any"),
+        # The rows of the issue table and the edge cases it lists
+        pytest.param(None, {}, True, id="no-origin"),
+        pytest.param(None, {"Origin": "http://localhost:6274"}, True, id="default-localhost-any-port"),
+        pytest.param(None, {"Origin": "https://127.0.0.1"}, True, id="default-ipv4-loopback"),
+        pytest.param(None, {"Origin": "http://[::1]:5173"}, True, id="default-ipv6-loopback"),
+        pytest.param(None, {"Origin": FOREIGN}, False, id="default-foreign"),
+        pytest.param(None, {"Origin": "null"}, False, id="default-null"),
+        pytest.param(None, {"Host": "evil.example", "Origin": "http://evil.example"}, False, id="origin-equals-host"),
+        pytest.param([LISTED], {"Origin": LISTED}, True, id="list-listed"),
+        pytest.param([LISTED], {"Origin": "http://localhost:6274"}, False, id="list-not-listed"),
+        pytest.param([], {"Origin": "http://localhost"}, False, id="empty-list"),
+        pytest.param(["*"], {"Origin": FOREIGN}, True, id="any"),
+        pytest.param(["*"], {"Origin": "null"}, True, id="any-null"),
     ],
 )
-async def test_allowed_origin_is_served(
-    build: Callable[..., web.Application], allowed_origins: Sequence[str] | None, origin: str | None
+async def test_origin_check_at_every_entry_point(
+    build: Callable[..., web.Application],
+    allowed_origins: Sequence[str] | None,
+    headers: dict[str, str],
+    allowed: bool,
 ) -> None:
-    headers = rpc_headers(None) if origin is None else {**rpc_headers(None), "Origin": origin}
-    status, text = await post(build(allowed_origins), headers, json.dumps(PING))
-    assert status == HTTPStatus.OK
-    assert '"result":{}' in text.replace(" ", "")
+    status, text = await post(build(allowed_origins), {**rpc_headers(None), **headers})
+    if allowed:
+        assert (status, json.loads(text.removeprefix("event: message").strip().removeprefix("data:"))) == (
+            HTTPStatus.OK,
+            {"jsonrpc": "2.0", "id": 1, "result": {}},
+        )
+    else:
+        assert (status, json.loads(text)) == (HTTPStatus.FORBIDDEN, FORBIDDEN_BODY)
+
+
+async def test_refused_origin_gets_403_before_the_405_for_other_methods() -> None:
+    async with TestClient(TestServer(standalone())) as http:
+        refused = await http.get(PATH, headers={"Origin": FOREIGN})
+        passed = await http.get(PATH, headers={"Origin": "http://localhost"})
+        assert (refused.status, passed.status) == (HTTPStatus.FORBIDDEN, HTTPStatus.METHOD_NOT_ALLOWED)
 
 
 @ENTRY_POINTS
 @pytest.mark.parametrize(
     ("headers", "body"),
     [
-        pytest.param(rpc_headers(None), json.dumps(PING), id="valid-request"),
         # Requests admission would refuse with 406, 415, 400: the Origin check comes before admission
-        pytest.param({**rpc_headers(None), "Accept": "text/plain"}, json.dumps(PING), id="not-acceptable"),
-        pytest.param({**rpc_headers(None), "Content-Type": "text/plain"}, json.dumps(PING), id="wrong-content-type"),
+        pytest.param({**rpc_headers(None), "Accept": "text/plain"}, PING, id="not-acceptable"),
+        pytest.param({**rpc_headers(None), "Content-Type": "text/plain"}, PING, id="wrong-content-type"),
         pytest.param(rpc_headers(None), "{not json", id="parse-error"),
-        pytest.param(rpc_headers("1999-01-01"), json.dumps(PING), id="unsupported-version"),
+        pytest.param(rpc_headers("1999-01-01"), PING, id="unsupported-version"),
     ],
 )
-async def test_refused_origin_gets_403_with_a_json_rpc_error_without_id(
+async def test_refused_origin_gets_403_before_admission(
     build: Callable[..., web.Application], headers: dict[str, str], body: str
 ) -> None:
     status, text = await post(build(), {**headers, "Origin": FOREIGN}, body)
@@ -174,3 +132,58 @@ def test_a_single_origin_string_is_refused(build: Callable[[Any], object]) -> No
     """A str is a Sequence[str] of its characters, so it would never match a whole origin."""
     with pytest.raises(TypeError, match="allowed_origins"):
         build(LISTED)
+
+
+@pytest.mark.parametrize(
+    ("allowed_origins", "headers", "allowed"),
+    [
+        # None (the default): http or https on localhost, 127.0.0.1 and [::1], any port
+        pytest.param(None, {}, True, id="default-no-origin"),
+        pytest.param(None, {"Origin": "http://localhost"}, True, id="default-localhost"),
+        pytest.param(None, {"Origin": "http://localhost:3000"}, True, id="default-localhost-port"),
+        pytest.param(None, {"Origin": "https://localhost:8443"}, True, id="default-localhost-https"),
+        pytest.param(None, {"Origin": "http://127.0.0.1:8080"}, True, id="default-ipv4-loopback"),
+        pytest.param(None, {"Origin": "http://[::1]:5173"}, True, id="default-ipv6-loopback"),
+        pytest.param(None, {"Origin": "https://[::1]"}, True, id="default-ipv6-loopback-no-port"),
+        pytest.param(None, {"Origin": "http://evil.example"}, False, id="default-foreign"),
+        pytest.param(None, {"Origin": "null"}, False, id="default-null"),
+        pytest.param(None, {"Origin": ""}, False, id="default-empty"),
+        pytest.param(None, {"Origin": "ftp://localhost"}, False, id="default-other-scheme"),
+        pytest.param(None, {"Origin": "http://localhost.evil.example"}, False, id="default-localhost-prefix"),
+        pytest.param(None, {"Origin": "http://localhost@evil.example"}, False, id="default-userinfo-host"),
+        pytest.param(None, {"Origin": "http://user@localhost"}, False, id="default-userinfo"),
+        pytest.param(None, {"Origin": "http://user:pw@localhost"}, False, id="default-password"),
+        pytest.param(None, {"Origin": "http://localhost/path"}, False, id="default-path"),
+        pytest.param(None, {"Origin": "http://localhost?q"}, False, id="default-query"),
+        pytest.param(None, {"Origin": "http://evil.example#localhost"}, False, id="default-fragment"),
+        pytest.param(None, {"Origin": "http://localhost#x"}, False, id="default-local-fragment"),
+        pytest.param(None, {"Origin": "http://localhost:abc"}, False, id="default-bad-port"),
+        pytest.param(None, {"Origin": "http://localhost:99999"}, False, id="default-port-out-of-range"),
+        pytest.param(None, {"Origin": "http://[::1"}, False, id="default-unparseable"),
+        pytest.param(None, {"Origin": "http://@localhost"}, False, id="default-empty-userinfo"),
+        pytest.param(None, {"Origin": "http://localhost/"}, False, id="default-trailing-slash"),
+        pytest.param(None, {"Origin": "http://localhost?"}, False, id="default-empty-query"),
+        pytest.param(None, {"Origin": "http://localhost#"}, False, id="default-empty-fragment"),
+        pytest.param(None, {"Origin": "http://[::2]"}, False, id="default-other-ipv6"),
+        # An origin equal to Host is not accepted: under DNS rebinding both are the attacker's domain
+        pytest.param(
+            None, {"Host": "evil.example", "Origin": "http://evil.example"}, False, id="default-origin-equals-host"
+        ),
+        # A list: exactly those origins, the local ones not included
+        pytest.param(["https://app.example"], {}, True, id="list-no-origin"),
+        pytest.param(["https://app.example"], {"Origin": "https://app.example"}, True, id="list-listed"),
+        pytest.param(["https://app.example"], {"Origin": "http://app.example"}, False, id="list-other-scheme"),
+        pytest.param(["https://app.example"], {"Origin": "http://localhost:3000"}, False, id="list-localhost"),
+        pytest.param(["https://app.example"], {"Origin": "null"}, False, id="list-null"),
+        pytest.param([], {"Origin": "http://localhost"}, False, id="empty-list"),
+        pytest.param([], {}, True, id="empty-list-no-origin"),
+        # A list with "*": any origin
+        pytest.param(["*"], {"Origin": "https://evil.example"}, True, id="any-foreign"),
+        pytest.param(["*"], {"Origin": "null"}, True, id="any-null"),
+        pytest.param(("https://app.example", "*"), {"Origin": "https://other.example"}, True, id="any-in-tuple"),
+    ],
+)
+def test_origin_check(allowed_origins: Sequence[str] | None, headers: dict[str, str], allowed: bool) -> None:
+    """Which Origin values pass, checked in-process on a real request; the HTTP wiring is tested above."""
+    request = make_mocked_request("POST", PATH, headers=headers)
+    assert OriginCheck(allowed_origins).allows(request) is allowed
