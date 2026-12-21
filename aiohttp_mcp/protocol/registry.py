@@ -337,11 +337,11 @@ class Registry:
         resource_name = name or get_fn_name(fn)
         is_template = _is_uri_template(uri)
         uri_params = _extract_uri_params(uri) if is_template else []
+        ctx_kwarg = find_context_kwarg(fn)
+        _check_uri_parameters(fn, f"Resource {uri!r}", uri_params, ctx_kwarg)
 
         if uri in self._resources and self._warn_on_duplicate_resources:
             logger.warning("Resource '%s' is already registered, overwriting", uri)
-
-        ctx_kwarg = find_context_kwarg(fn)
 
         self._resources[uri] = ResourceDef(
             fn=fn,
@@ -508,10 +508,10 @@ class Registry:
 
 
 def _check_callable(fn: Callable[..., Any], label: str, *, variadic: bool) -> None:
-    """Raise ``InvalidSignature`` for a callable that would register and then fail or answer wrongly on every call.
+    """Raise ``InvalidSignature`` for a callable that would register and then fail or answer wrongly.
 
-    A generator function would send its generator object, not values. A client passes arguments by name, so it
-    can never fill a positional-only parameter. Unless ``variadic``, as for a tool, whose input schema cannot
+    A positional-only parameter has a name the call cannot take: a tool's input schema or a resource template's
+    URI names it, and a call that sets it fails. Unless ``variadic``, as for a tool, whose input schema cannot
     describe them, ``*args`` and ``**kwargs`` are refused too. A resource or a prompt takes them: ``*args`` stays
     empty, a URI template's parameters fill a resource's ``**kwargs``, and a prompt with ``**kwargs`` takes any
     argument (#173). ``label`` names what is registered in the error (#226).
@@ -520,32 +520,27 @@ def _check_callable(fn: Callable[..., Any], label: str, *, variadic: bool) -> No
         parameters = inspect.signature(fn).parameters.values()
     except (ValueError, TypeError) as e:
         raise InvalidSignature(f"{label} has no signature: {e}") from e
-    called = _called_function(fn)
-    if inspect.isgeneratorfunction(called) or inspect.isasyncgenfunction(called):
-        raise InvalidSignature(f"{label} is a generator function, which is not supported: return a value instead")
     for parameter in parameters:
         if reason := _unpassable(parameter, variadic=variadic):
             raise InvalidSignature(f"{label} {reason}")
 
 
-def _called_function(fn: Any) -> Any:
-    """The function a call of ``fn`` runs, through partials, ``partialmethod`` and a callable instance's ``__call__``.
+def _check_uri_parameters(fn: Callable[..., Any], label: str, uri_params: list[str], context_kwarg: str | None) -> None:
+    """Raise ``InvalidSignature`` for a resource whose URI and function do not match, which fails every read.
 
-    Not through ``__wrapped__``: a ``functools.wraps`` wrapper of a generator function may return a list.
-    ``inspect.isgeneratorfunction`` reads through a bound method itself, but not through ``__call__``, nor
-    through ``partialmethod`` before Python 3.13. A partial comes first, since Python 3.14 counts it as a
-    routine, and a ``partialmethod`` is read from the class statically, since reading it as an attribute
-    before Python 3.13 gives a wrapper function instead.
+    Each parameter without a default must be in the URI, and each URI parameter must be a parameter of the
+    function, unless it takes ``**kwargs`` (#226).
     """
-    while True:
-        if isinstance(fn, functools.partial | functools.partialmethod):
-            fn = fn.func
-        elif inspect.isroutine(fn):
-            return fn
-        elif isinstance(call := inspect.getattr_static(type(fn), "__call__"), functools.partialmethod):
-            fn = call
-        else:
-            fn = type(fn).__call__
+    parameters = inspect.signature(fn).parameters.values()
+    named = {p.name for p in parameters if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)} - {context_kwarg}
+    for parameter in parameters:
+        if parameter.name in named and parameter.default is parameter.empty and parameter.name not in uri_params:
+            raise InvalidSignature(f"{label} parameter {parameter.name} is not in its URI")
+    if any(p.kind is p.VAR_KEYWORD for p in parameters):
+        return
+    for uri_param in uri_params:
+        if uri_param not in named:
+            raise InvalidSignature(f"{label} URI parameter {uri_param} is not a parameter of its function")
 
 
 def _unpassable(parameter: inspect.Parameter, *, variadic: bool) -> str | None:

@@ -170,14 +170,16 @@ A tool's parameters, except an injected `Context` (see [Context Access](#context
 
 ### Callable Forms
 
-A tool, resource or prompt can be any callable whose parameters a client can pass by name: a function or `async def`, a lambda, a bound method, a `staticmethod` or `classmethod`, a `functools.partial`, an instance with a `__call__` (sync or `async def`), a class, or a wrapper made with `functools.wraps`. Whatever it returns that is awaitable, such as the coroutine of a sync wrapper around an `async def`, is awaited before its value is sent, and so is an awaitable the awaited value is in turn.
+A tool, resource or prompt can be any callable whose parameters a client can pass by name: a function or `async def`, a lambda, a bound method, a `staticmethod` or `classmethod`, a `functools.partial`, an instance with a `__call__` (sync or `async def`), a class, or a wrapper made with `functools.wraps`. Whatever it returns that is awaitable, such as the coroutine of a sync wrapper around an `async def`, is awaited before its value is sent, and so is an awaitable the awaited value is in turn; a value whose `await` gives back the value itself, such as a Tortoise ORM model, is awaited once. A generator or async generator, from a generator function or returned, becomes the list of what it yields, as if the function had returned that list.
 
-Registration raises `InvalidSignature` (`aiohttp_mcp.protocol.func_metadata`), with the tool name, resource URI or prompt name and the reason, for a callable that would fail or send something wrong on every call, or take an argument no client can set, so the decorator fails when its module is imported:
+Registration raises `InvalidSignature` (`aiohttp_mcp.protocol.func_metadata`), with the tool name, resource URI or prompt name and the reason, for a callable that would fail or send something wrong, so the decorator fails when its module is imported:
 
-- **A generator or async generator function**, also as a bound method, a `functools.partial`, a `functools.partialmethod` or a `__call__`: return a list instead of yielding values. A `functools.wraps` wrapper that returns a generator cannot be told apart from one that returns a list, and is not refused.
-- **A positional-only parameter** (`def f(x, /)`), also with a default and in built-ins such as `abs`: a client passes every argument by name. Drop the `/`, or wrap the built-in in a function with named parameters.
+- **A positional-only parameter** (`def f(x, /)`), also with a default and in built-ins such as `abs`. It has a name that the call cannot take: a tool's input schema or a resource template's URI names it, and a client that sets it gets an error. Drop the `/`, or wrap the built-in in a function with named parameters.
 - **`*args` or `**kwargs` in a tool**, which its input schema cannot describe, as in a decorator's `def wrapper(*args, **kwargs)`: name the parameters, or apply `functools.wraps(fn)` to the wrapper so that the tool gets the signature of `fn`. A resource or prompt may take them: `*args` stays empty, a resource template's URI parameters fill `**kwargs`, and a prompt with `**kwargs` takes any argument.
+- **A resource whose function and URI do not match:** a parameter without a default that the URI does not name, or a URI parameter that the function does not take and no `**kwargs` collects.
 - **A callable without a signature**, such as `int` or `dict`: the server cannot tell which arguments it takes.
+
+A callable instance whose `__call__` is a `functools.partial` behaves as Python makes it: up to Python 3.13 the partial is called as it is (3.13 warns), and from 3.14 it binds the instance as the first argument. Write `__call__ = staticmethod(functools.partial(fn))` for the same behaviour on every version.
 
 ### Server Name and Version
 
@@ -544,7 +546,7 @@ A client of protocol 2025-03-26 (see [Protocol 2026-07-28](#protocol-2026-07-28)
 - **Custom handlers:** an application that routes to `AppBuilder.streamable_http_handler` from its own handler calls `app_builder.end_requests_on_shutdown(app)` (see [Shutdown](#shutdown)).
 - **2026-07-28 clients:** the official `mcp` client uses 2026-07-28 by default. Replace every instance of a multi-instance deployment at once, and create the client with a `log_level` to get `ctx.info()` and the other log messages (see [Protocol 2026-07-28](#protocol-2026-07-28)). Work that must finish goes into `asyncio.shield()` (see [Cancellation](#cancellation)).
 - **Responses:** in SSE mode a request that sends no notification and answers within 15 s, such as `tools/list`, gets `Content-Type: application/json` instead of an SSE stream with one event (see [Response Modes](#response-modes)). At legacy versions a tool that returns a scalar or a list no longer sends `structuredContent` wrapped as `{"result": ...}`, as FastMCP did: a client that read it parses the text instead.
-- **Registration:** a generator function, a positional-only parameter and a tool's `*args` or `**kwargs` now raise `InvalidSignature` at registration (see [Callable Forms](#callable-forms)).
+- **Registration:** a positional-only parameter, a tool's `*args` or `**kwargs`, a callable without a signature and a resource whose function and URI do not match now raise `InvalidSignature` at registration (see [Callable Forms](#callable-forms)).
 - **Requirements:** lift a pin below the lower bounds in [Requirements](#requirements); `pydantic`'s is the one 0.7.x already needed through `mcp`. `mcp` and `anyio` are no longer installed with aiohttp-mcp: install them yourself if your code imports them.
 
 ## Requirements

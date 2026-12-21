@@ -17,7 +17,7 @@ from .typedefs import get_fn_name
 
 
 class InvalidSignature(Exception):
-    """Raised when a function has an invalid signature for MCP tool use."""
+    """Raised when a callable cannot be registered as a tool, resource or prompt."""
 
 
 class _CleanSchemaGenerator(GenerateJsonSchema):
@@ -103,15 +103,24 @@ class FuncMetadata(BaseModel):
 
 
 async def call_awaiting(fn: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
-    """Call ``fn`` with ``kwargs`` and await what it returns for as long as that is awaitable.
+    """Call ``fn`` with ``kwargs``, await what it returns for as long as that is awaitable, and list a generator.
 
     The result decides, not ``fn``: a callable instance with ``async def __call__``, or a sync wrapper that
     returns a coroutine, is not a coroutine function but returns one, and an ``async def`` may return another
-    coroutine (#226).
+    coroutine. A generator or async generator, from a generator function or returned, becomes the list of what
+    it yields, as if ``fn`` had returned that list (#226).
     """
     result = fn(**kwargs)
     while inspect.isawaitable(result):
-        result = await result
+        awaited = await result
+        # A Tortoise ORM model awaits to itself: awaiting it again would never end, nor yield to the event loop
+        if awaited is result:
+            break
+        result = awaited
+    if inspect.isasyncgen(result):
+        return [item async for item in result]
+    if inspect.isgenerator(result):
+        return list(result)
     return result
 
 
