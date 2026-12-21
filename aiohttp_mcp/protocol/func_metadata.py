@@ -6,7 +6,7 @@ JSON Schema for MCP tool inputSchema. Ported from FastMCP's func_metadata.
 
 import inspect
 import json
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field, WithJsonSchema, create_model
@@ -80,26 +80,38 @@ class FuncMetadata(BaseModel):
         """
         new_data = data.copy()
 
-        key_to_field_info: dict[str, FieldInfo] = {}
-        for field_name, field_info in self.arg_model.model_fields.items():
-            key_to_field_info[field_name] = field_info
-            if field_info.alias:
-                key_to_field_info[field_info.alias] = field_info
-
+        key_to_field_info = self._field_info_by_key()
         for data_key, data_value in data.items():
             if data_key not in key_to_field_info:
                 continue
             field_info = key_to_field_info[data_key]
             if isinstance(data_value, str) and field_info.annotation is not str:
-                try:
-                    pre_parsed = json.loads(data_value)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(pre_parsed, str | int | float):
-                    continue
-                new_data[data_key] = pre_parsed
+                new_data[data_key] = _pre_parsed(data_value)
 
         return new_data
+
+    def _field_info_by_key(self) -> dict[str, FieldInfo]:
+        """Each field of the argument model by its name and, if it has one, by its alias."""
+        key_to_field_info: dict[str, FieldInfo] = {}
+        for field_name, field_info in self.arg_model.model_fields.items():
+            key_to_field_info[field_name] = field_info
+            if field_info.alias:
+                key_to_field_info[field_info.alias] = field_info
+        return key_to_field_info
+
+
+def _pre_parsed(value: str) -> Any:
+    """``value`` parsed if it is a JSON array, object or null.
+
+    A JSON string, number or boolean, or text that is not JSON, gives ``value`` itself.
+    """
+    try:
+        pre_parsed = json.loads(value)
+    except json.JSONDecodeError:
+        return value
+    if isinstance(pre_parsed, str | int | float):
+        return value
+    return pre_parsed
 
 
 async def call_awaiting(fn: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
@@ -149,26 +161,8 @@ def func_metadata(
             raise InvalidSignature(f"Parameter {param.name} of {get_fn_name(func)} cannot start with '_'")
         if param.name in skip_names:
             continue
-
-        annotation = param.annotation if param.annotation is not inspect.Parameter.empty else Any
-        field_name = param.name
-        field_kwargs: dict[str, Any] = {}
-        field_metadata: list[Any] = []
-
-        if param.annotation is inspect.Parameter.empty:
-            field_metadata.append(WithJsonSchema({"title": param.name, "type": "string"}))
-
-        # Avoid shadowing BaseModel attributes
-        if hasattr(BaseModel, field_name) and callable(getattr(BaseModel, field_name)):
-            field_kwargs["alias"] = field_name
-            field_name = f"field_{field_name}"
-
-        annotated_type = Annotated[(annotation, *field_metadata, Field(**field_kwargs))]  # type: ignore[valid-type]
-
-        if param.default is not inspect.Parameter.empty:
-            dynamic_pydantic_model_params[field_name] = (annotated_type, param.default)
-        else:
-            dynamic_pydantic_model_params[field_name] = annotated_type
+        field_name, field_definition = _field_definition(param)
+        dynamic_pydantic_model_params[field_name] = field_definition
 
     arguments_model = create_model(
         f"{get_fn_name(func)}Arguments",
@@ -178,6 +172,28 @@ def func_metadata(
 
     _refuse_x_mcp_header(arguments_model, get_fn_name(func))
     return FuncMetadata(arg_model=arguments_model)
+
+
+def _field_definition(param: inspect.Parameter) -> tuple[str, Any]:
+    """The name of the argument model's field for ``param`` and its definition for ``create_model``."""
+    annotation = param.annotation if param.annotation is not inspect.Parameter.empty else Any
+    field_name = param.name
+    field_kwargs: dict[str, Any] = {}
+    field_metadata: list[Any] = []
+
+    if param.annotation is inspect.Parameter.empty:
+        field_metadata.append(WithJsonSchema({"title": param.name, "type": "string"}))
+
+    # Avoid shadowing BaseModel attributes
+    if hasattr(BaseModel, field_name) and callable(getattr(BaseModel, field_name)):
+        field_kwargs["alias"] = field_name
+        field_name = f"field_{field_name}"
+
+    annotated_type = Annotated[(annotation, *field_metadata, Field(**field_kwargs))]  # type: ignore[valid-type]
+
+    if param.default is not inspect.Parameter.empty:
+        return field_name, (annotated_type, param.default)
+    return field_name, annotated_type
 
 
 def _refuse_x_mcp_header(arguments_model: type[ArgModelBase], fn_name: str) -> None:
@@ -209,17 +225,27 @@ def _has_x_mcp_header(node: Any, definitions: dict[str, Any], seen: set[str]) ->
         return False
     if "x-mcp-header" in node:
         return True
+    # One frame per level: the generator stays suspended while the walk goes down
+    for value in _subschemas(node, definitions, seen):
+        if _has_x_mcp_header(value, definitions, seen):
+            return True
+    return False
+
+
+def _subschemas(node: dict[str, Any], definitions: dict[str, Any], seen: set[str]) -> Iterator[Any]:
+    """The values of ``node`` that may hold schemas, in order: the definition its ``$ref`` names, then its keywords.
+
+    A ``$ref`` that is not a string or that was read before names none, which ends a cycle of references. The values
+    of ``_DATA_KEYWORDS`` are left out.
+    """
     ref = node.get("$ref")
     if isinstance(ref, str) and ref not in seen:
         seen.add(ref)
-        if _has_x_mcp_header(definitions.get(ref.removeprefix("#/$defs/")), definitions, seen):
-            return True
+        yield definitions.get(ref.removeprefix("#/$defs/"))
     for keyword, value in node.items():
         if keyword in _DATA_KEYWORDS:
             continue
         # The keys of these keywords are property names or patterns: only their values are schemas or name lists
         if keyword in _NAME_KEYWORDS and isinstance(value, dict):
             value = list(value.values())
-        if _has_x_mcp_header(value, definitions, seen):
-            return True
-    return False
+        yield value

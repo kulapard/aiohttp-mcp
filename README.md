@@ -587,7 +587,7 @@ uv run pytest
 make crap
 ```
 
-Runs the tests, then fails if a function of `aiohttp_mcp/` has a CRAP score of 20 or more: complexity² · (1 − coverage)³ + complexity, per function. CI runs the same check on every supported Python version.
+Runs the tests, then fails if a function of `aiohttp_mcp/` has a CRAP score of 8 or more: complexity² · (1 − coverage)³ + complexity, per function. CI runs the same check on every supported Python version.
 
 ### Linting
 
