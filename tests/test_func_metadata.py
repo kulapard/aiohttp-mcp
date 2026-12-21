@@ -4,7 +4,7 @@ from collections.abc import Callable
 from typing import Annotated, Any
 
 import pytest
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, WithJsonSchema
 
 from aiohttp_mcp import AiohttpMCP
 from aiohttp_mcp.protocol.func_metadata import InvalidSignature, func_metadata
@@ -342,3 +342,14 @@ async def test_pre_parse_json_ignores_unknown_key() -> None:
 
     meta = func_metadata(f)
     assert meta._pre_parse_json({"items": '["a"]', "other": '["b"]'}) == {"items": ["a"], "other": '["b"]'}
+
+
+async def test_deeply_nested_schema_is_accepted() -> None:
+    """A hand-written schema 600 levels deep registers: the x-mcp-header walk takes one frame per level."""
+    schema: dict[str, Any] = {}
+    for _ in range(600):
+        schema = {"items": schema}
+
+    def deep(x: Annotated[list[Any], WithJsonSchema(schema)]) -> None: ...
+
+    assert set(func_metadata(deep).arg_model.clean_schema()["properties"]) == {"x"}

@@ -208,24 +208,23 @@ def _has_x_mcp_header(node: Any, definitions: dict[str, Any], seen: set[str]) ->
         return False
     if "x-mcp-header" in node:
         return True
-    if _referenced_has_x_mcp_header(node.get("$ref"), definitions, seen):
-        return True
-    return any(_has_x_mcp_header(value, definitions, seen) for value in _keyword_values(node))
+    # One frame per level: the generator stays suspended while the walk goes down
+    for value in _subschemas(node, definitions, seen):
+        if _has_x_mcp_header(value, definitions, seen):
+            return True
+    return False
 
 
-def _referenced_has_x_mcp_header(ref: Any, definitions: dict[str, Any], seen: set[str]) -> bool:
-    """True if the definition ``ref`` names has the ``x-mcp-header`` keyword.
+def _subschemas(node: dict[str, Any], definitions: dict[str, Any], seen: set[str]) -> Iterator[Any]:
+    """The values of ``node`` that may hold schemas, in order: the definition its ``$ref`` names, then its keywords.
 
-    False for a ``ref`` that is not a string or that was read before, which ends a cycle of references.
+    A ``$ref`` that is not a string or that was read before names none, which ends a cycle of references. The values
+    of ``_DATA_KEYWORDS`` are left out.
     """
-    if not isinstance(ref, str) or ref in seen:
-        return False
-    seen.add(ref)
-    return _has_x_mcp_header(definitions.get(ref.removeprefix("#/$defs/")), definitions, seen)
-
-
-def _keyword_values(node: dict[str, Any]) -> Iterator[Any]:
-    """The values of a schema's keywords that may hold schemas, in order: all but those of ``_DATA_KEYWORDS``."""
+    ref = node.get("$ref")
+    if isinstance(ref, str) and ref not in seen:
+        seen.add(ref)
+        yield definitions.get(ref.removeprefix("#/$defs/"))
     for keyword, value in node.items():
         if keyword in _DATA_KEYWORDS:
             continue
