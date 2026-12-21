@@ -757,22 +757,29 @@ def _returns_content_blocks(return_type: Any, core_schema: Mapping[str, Any]) ->
 def _read_through(tp: Any, seen_aliases: set[int]) -> Any:
     """A type with ``Annotated`` and type aliases (``type X = ...``) read through.
 
-    Stops at an alias already in ``seen_aliases``, which a recursive alias such as ``type X = list[X] | int``
-    reaches again, and at one that names a missing type (``type X = Missing``).
+    Stops at an alias ``_alias_value`` does not read.
     """
     while True:
-        if sys.version_info >= (3, 12) and isinstance(tp, typing.TypeAliasType):
-            if id(tp) in seen_aliases:
-                return tp
-            seen_aliases.add(id(tp))
-            try:
-                tp = tp.__value__
-            except NameError:
-                return tp
+        if (value := _alias_value(tp, seen_aliases)) is not tp:
+            tp = value
         elif get_origin(tp) is Annotated:
             tp = get_args(tp)[0]
         else:
             return tp
+
+
+def _alias_value(tp: Any, seen_aliases: set[int]) -> Any:
+    """The value of a type alias (``type X = ...``, from Python 3.12), adding it to ``seen_aliases``.
+
+    ``tp`` itself if it is not a type alias, if it is one already in ``seen_aliases``, which a recursive alias
+    such as ``type X = list[X] | int`` reaches again, or if it names a missing type (``type X = Missing``).
+    """
+    if sys.version_info < (3, 12) or not isinstance(tp, typing.TypeAliasType) or id(tp) in seen_aliases:
+        return tp
+    seen_aliases.add(id(tp))
+    with contextlib.suppress(NameError):
+        return tp.__value__
+    return tp
 
 
 def _holds_content_block(tp: Any, seen_aliases: set[int]) -> bool:
