@@ -21,7 +21,7 @@ from aiohttp_mcp import (
     build_mcp_app,
     setup_mcp_subapp,
     streamable_http,
-    streamable_http_manager,
+    streamable_http_endpoint,
 )
 from aiohttp_mcp.protocol.models import INVALID_PARAMS, METHOD_NOT_FOUND, SERVER_INFO_META_KEY
 
@@ -36,7 +36,7 @@ SUBSCRIPTION_ID_META_KEY = "io.modelcontextprotocol/subscriptionId"
 @pytest.fixture(autouse=True)
 def check_often(monkeypatch: pytest.MonkeyPatch) -> None:
     """Check that the client is still there often enough that a test does not wait for it."""
-    monkeypatch.setattr(streamable_http_manager, "CONNECTION_CHECK_INTERVAL", 0.05)
+    monkeypatch.setattr(streamable_http_endpoint, "CONNECTION_CHECK_INTERVAL", 0.05)
 
 
 class FastPings(EventSourceResponse):

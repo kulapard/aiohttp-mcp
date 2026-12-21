@@ -1,13 +1,13 @@
 """
-Unit tests for the Streamable HTTP handler with mocked requests.
+Unit tests for the Streamable HTTP endpoint (StreamableHTTPEndpoint) with mocked requests.
 
-The handler serves one POST request, as JSON or as an SSE stream, and keeps no state between
+The endpoint serves each POST request, as JSON or as an SSE stream, and keeps no state between
 requests (ADR 0003). These tests cover error paths that are hard to reach over real HTTP:
-the JSON-RPC id of each error the handler builds itself (issue #155).
+the JSON-RPC id of each error the endpoint builds itself (issue #155).
 
 Related test files:
 - test_admission.py: Admission rules (Accept, Content-Type, size, parse, protocol version, _meta)
-- test_streamable_http_integration.py: The handler over HTTP
+- test_streamable_http_integration.py: The endpoint over HTTP
 - test_mcp_client_interop.py: Official mcp SDK client against the server over HTTP
 """
 
@@ -34,7 +34,7 @@ from aiohttp_mcp.protocol.models import (
     JSONRPCResponse,
 )
 from aiohttp_mcp.streamable_http import respond, response_status
-from aiohttp_mcp.streamable_http_manager import StreamableHTTPEndpoint
+from aiohttp_mcp.streamable_http_endpoint import StreamableHTTPEndpoint
 
 
 def create_mock_request(headers: dict[str, str], body_text: str = "") -> MagicMock:
@@ -61,17 +61,17 @@ def error_body(response: web.StreamResponse) -> Any:
 
 
 @pytest.fixture
-def handler() -> StreamableHTTPEndpoint:
+def endpoint() -> StreamableHTTPEndpoint:
     return StreamableHTTPEndpoint(AiohttpMCP().server, json_response=True)
 
 
 class TestErrorResponseIds:
     """An error carries the id of the request it answers, and no id when it answers none (issue #155)."""
 
-    async def test_failure_after_parse_carries_the_request_id(self, handler: StreamableHTTPEndpoint) -> None:
+    async def test_failure_after_parse_carries_the_request_id(self, endpoint: StreamableHTTPEndpoint) -> None:
         request = create_mock_request(POST_HEADERS, '{"jsonrpc": "2.0", "id": 7, "method": "tools/list"}')
-        with patch.object(handler.server, "handle_request", side_effect=RuntimeError("boom")):
-            response = await handler.handle_request(request)
+        with patch.object(endpoint.server, "handle_request", side_effect=RuntimeError("boom")):
+            response = await endpoint.handle_request(request)
 
         assert (response.status, error_body(response)) == (
             HTTPStatus.INTERNAL_SERVER_ERROR,
@@ -82,10 +82,10 @@ class TestErrorResponseIds:
             },
         )
 
-    async def test_failure_before_parse_has_no_id(self, handler: StreamableHTTPEndpoint) -> None:
+    async def test_failure_before_parse_has_no_id(self, endpoint: StreamableHTTPEndpoint) -> None:
         request = create_mock_request(POST_HEADERS)
         request.text = AsyncMock(side_effect=ConnectionResetError("reset"))
-        response = await handler.handle_request(request)
+        response = await endpoint.handle_request(request)
 
         assert (response.status, error_body(response)) == (
             HTTPStatus.INTERNAL_SERVER_ERROR,

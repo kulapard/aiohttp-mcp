@@ -26,7 +26,7 @@ from aiohttp import ClientError, ClientResponse, ClientSession, web
 from aiohttp.test_utils import TestClient, TestServer
 from yarl import URL
 
-from aiohttp_mcp import AiohttpMCP, AppBuilder, Context, build_mcp_app, setup_mcp_subapp, streamable_http_manager
+from aiohttp_mcp import AiohttpMCP, AppBuilder, Context, build_mcp_app, setup_mcp_subapp, streamable_http_endpoint
 from aiohttp_mcp.protocol.models import LOG_LEVEL_META_KEY
 
 from .utils import no_task_left, rpc_headers, rpc_params, run_on_default_runner
@@ -121,7 +121,7 @@ async def wait_until_entered(tool: Tool) -> None:
 
 @pytest.fixture(autouse=True)
 def check_often(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(streamable_http_manager, "CONNECTION_CHECK_INTERVAL", 0.05)
+    monkeypatch.setattr(streamable_http_endpoint, "CONNECTION_CHECK_INTERVAL", 0.05)
 
 
 async def disconnect_during_tool(url: str, protocol_version: str, tool: Tool) -> None:

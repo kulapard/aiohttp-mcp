@@ -23,7 +23,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from aiohttp_sse import EventSourceResponse
 from yarl import URL
 
-from aiohttp_mcp import AiohttpMCP, Context, build_mcp_app, streamable_http_manager
+from aiohttp_mcp import AiohttpMCP, Context, build_mcp_app, streamable_http_endpoint
 from aiohttp_mcp.admission import CONTENT_TYPE_JSON, CONTENT_TYPE_SSE
 from aiohttp_mcp.protocol.models import JSONRPCError, JSONRPCNotification, JSONRPCResponse
 from aiohttp_mcp.protocol.server import NotificationSink
@@ -630,7 +630,7 @@ async def test_batch_runs_on_after_the_client_disconnects(
 ) -> None:
     """2025-03-26, Streamable HTTP, Sending Messages to the Server, item 6: "Disconnection **SHOULD NOT** be
     interpreted as the client cancelling its request", whether aiohttp keeps the handler running or cancels it."""
-    monkeypatch.setattr(streamable_http_manager, "CONNECTION_CHECK_INTERVAL", 0.05)
+    monkeypatch.setattr(streamable_http_endpoint, "CONNECTION_CHECK_INTERVAL", 0.05)
     tools, handled = WaitingTools(), asyncio.Event()
     app = build_mcp_app(tools.mcp(), path=TEST_PATH, json_response=json_response)
     app.middlewares.append(marking_handled(handled))
@@ -663,7 +663,7 @@ async def test_shutdown_cancels_every_request_of_a_batch_before_the_application_
 ) -> None:
     """At shutdown every request of the batch is cancelled, whether its client is still connected or gone and the
     requests run on, before the application's own clean-up runs, and nothing of the batch is left running."""
-    monkeypatch.setattr(streamable_http_manager, "CONNECTION_CHECK_INTERVAL", 0.05)
+    monkeypatch.setattr(streamable_http_endpoint, "CONNECTION_CHECK_INTERVAL", 0.05)
     tools = WaitingTools()
     cancelled_before_cleanup: list[list[int]] = []
 

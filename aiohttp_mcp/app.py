@@ -5,7 +5,7 @@ from aiohttp import web
 
 from .core import AiohttpMCP
 from .origin import OriginCheck
-from .streamable_http_manager import StreamableHTTPEndpoint
+from .streamable_http_endpoint import StreamableHTTPEndpoint
 from .utils.discover import discover_modules
 
 __all__ = ["AppBuilder", "build_mcp_app", "setup_mcp_subapp"]
