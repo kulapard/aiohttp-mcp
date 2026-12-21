@@ -120,7 +120,7 @@ All approaches give access to the same `Context` object:
 - `ctx.protocol_version` — MCP protocol version the request is served at
 - `ctx.app` — aiohttp `Application` for shared state (`ctx.app["db_pool"]`)
 - `ctx.request` — aiohttp `Request` (headers, cookies, IP)
-- `await ctx.info(msg)` / `debug()` / `warning()` / `error()` — send log to client; at 2026-07-28 only at or above the level the request names in `params._meta` (`io.modelcontextprotocol/logLevel`), and nothing if it names none
+- `await ctx.log(level, msg)` / `info(msg)` / `debug()` / `warning()` / `error()` — send log to client; `log()` takes any of the eight log levels (`debug` to `emergency`) and raises `ValueError` for another; at 2026-07-28 only at or above the level the request names in `params._meta` (`io.modelcontextprotocol/logLevel`), and nothing if it names none
 - `await ctx.report_progress(progress, total)` — report progress to client; a no-op unless the request gave a `progressToken` in `params._meta`
 - `await ctx.read_resource(uri)` — read a registered resource
 

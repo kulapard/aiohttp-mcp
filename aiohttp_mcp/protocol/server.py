@@ -96,6 +96,10 @@ class MCPServer:
                 result, _ = self._handle_initialize(params)
                 return JSONRPCResponse(id=request_id, result=result)
 
+            # 2026-07-28 removes logging/setLevel: a request asks for its own log level in _meta
+            if method == "logging/setLevel" and not VERSION_RULES[served_version].request_log_level:
+                return JSONRPCResponse(id=request_id, result=_set_level(params))
+
             if method == "ping":
                 return JSONRPCResponse(id=request_id, result=self._with_modern_fields({}, method, served_version))
 
@@ -210,8 +214,7 @@ class MCPServer:
         )
         return result.model_dump(mode="json", exclude_none=True)
 
-    # One branch per method: the complexity is the number of methods
-    async def _dispatch(self, method: str, params: dict[str, Any], version: str) -> dict[str, Any]:  # noqa: C901
+    async def _dispatch(self, method: str, params: dict[str, Any], version: str) -> dict[str, Any]:
         """Dispatch a JSON-RPC method to the appropriate handler."""
         # server/discover exists only in 2026-07-28: a 2025-xx request gets method not found
         if method == "server/discover" and VERSION_RULES[version].discover:
@@ -245,13 +248,6 @@ class MCPServer:
 
         elif method == "prompts/get":
             return await self._get_prompt(params, version)
-
-        # 2026-07-28 removes logging/setLevel: a request asks for its own log level in _meta
-        elif method == "logging/setLevel" and not VERSION_RULES[version].request_log_level:
-            # Without sessions no later request keeps the level: every legacy request gets every log message
-            if _known_level(params.get("level")) is None:
-                raise _InvalidParamsError("Invalid params: unknown log level")
-            return {}
 
         else:
             raise _MethodNotFoundError(f"Method not found: {method}")
@@ -348,6 +344,16 @@ def _log_level(params: dict[str, Any], version: str) -> LoggingLevel | None:
         return "debug"
     meta = params.get("_meta")
     return _known_level(meta.get(LOG_LEVEL_META_KEY) if isinstance(meta, dict) else None)
+
+
+def _set_level(params: dict[str, Any]) -> dict[str, Any]:
+    """Answer a legacy ``logging/setLevel``: an empty result for a log level, -32602 otherwise.
+
+    Without sessions no later request keeps the level: every legacy request gets every log message.
+    """
+    if _known_level(params.get("level")) is None:
+        raise _InvalidParamsError("Invalid params: unknown log level")
+    return {}
 
 
 def _known_level(value: Any) -> LoggingLevel | None:
