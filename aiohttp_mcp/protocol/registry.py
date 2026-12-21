@@ -633,22 +633,28 @@ def _resolved_return_annotation(fn: Callable[..., Any], annotation: Any) -> Any:
 
 
 def _signature_owner(fn: Callable[..., Any]) -> Any:
-    """The function whose signature ``inspect.signature(fn)`` gives, so its module is where the annotations resolve.
+    """The callable whose signature ``inspect.signature(fn)`` gives, so its module is where the annotations resolve.
 
-    It follows what ``inspect.signature`` follows: a ``__wrapped__`` chain, stopping at an explicit
-    ``__signature__``, the ``func`` of a ``functools.partial``, and the ``__call__`` of a callable instance's class,
-    in any order. A callable instance or partial with a ``__signature__`` of its own still goes on to the function
-    that implements it, for it has no module of its own to resolve in.
+    It follows what ``inspect.signature`` follows, in any order: ``__wrapped__``, the ``func`` of a
+    ``functools.partial``, and the ``__call__`` of a callable instance's class, a classmethod's function
+    included. It stops at an explicit ``__signature__``, as ``inspect.signature`` does, and at an object
+    it has already passed, since ``__wrapped__`` may lead back to a partial it came from.
     """
     owner: Any = fn
-    while True:
-        owner = inspect.unwrap(owner, stop=lambda f: hasattr(f, "__signature__"))
-        if isinstance(owner, functools.partial):
+    seen: set[int] = set()  # ids of objects fn holds, so none is freed and reused during the walk
+    while id(owner) not in seen and not hasattr(owner, "__signature__"):
+        seen.add(id(owner))
+        if hasattr(owner, "__wrapped__"):
+            owner = owner.__wrapped__
+        elif isinstance(owner, functools.partial):
             owner = owner.func
         elif inspect.isfunction(call := type(owner).__call__):
             owner = call
+        elif inspect.ismethod(call):  # a classmethod __call__, bound to the class
+            owner = call.__func__
         else:
-            return owner
+            break
+    return owner
 
 
 def _returns_content_blocks(return_type: Any, core_schema: Mapping[str, Any]) -> bool:

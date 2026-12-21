@@ -824,11 +824,31 @@ def own_icon_partial_of_a_callable_instance() -> Callable[..., Any]:
     return functools.partial(own_icon_callable_instance())
 
 
+def own_icon_classmethod_instance() -> Callable[..., Any]:
+    namespace: dict[str, Any] = {"Annotated": Annotated, "TypedDict": typing_extensions.TypedDict}
+    exec(
+        "class Icon(TypedDict):\n"
+        "    text: str\n"
+        "\n"
+        "class Own:\n"
+        "    @classmethod\n"
+        "    def __call__(cls) -> Annotated['Icon', 'note']:\n"
+        "        return {'text': 'hi'}\n",
+        namespace,
+    )
+    return cast("Callable[..., Any]", namespace["Own"]())
+
+
 @pytest.mark.parametrize("version", ["2025-11-25", "2026-07-28"])
 @pytest.mark.parametrize(
     "make_tool",
-    [own_icon_partial, own_icon_callable_instance, own_icon_partial_of_a_callable_instance],
-    ids=["partial", "callable-instance", "partial-of-a-callable-instance"],
+    [
+        own_icon_partial,
+        own_icon_callable_instance,
+        own_icon_partial_of_a_callable_instance,
+        own_icon_classmethod_instance,
+    ],
+    ids=["partial", "callable-instance", "partial-of-a-callable-instance", "classmethod-call"],
 )
 async def test_forward_reference_resolves_in_the_module_a_partial_or_callable_instance_comes_from(
     make_tool: Callable[[], Callable[..., Any]], version: str, caplog: pytest.LogCaptureFixture
@@ -841,6 +861,23 @@ async def test_forward_reference_resolves_in_the_module_a_partial_or_callable_in
     assert tools[0].outputSchema == text_schema("Icon")
     assert await registry.call_tool_result("own", {}, version) == SCHEMA_ONLY_RESULT
     assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+@pytest.mark.parametrize("version", ["2025-11-25", "2026-07-28"])
+async def test_partial_with_its_own_signature_whose_function_wraps_it_back_registers(version: str) -> None:
+    # inspect.signature stops at the partial's explicit __signature__; a walk that goes on from it never ends
+    def base() -> Payload:
+        return {"text": "hi"}
+
+    tool = functools.partial(base)
+    tool.__signature__ = inspect.signature(base)  # type: ignore[attr-defined]
+    base.__wrapped__ = tool  # type: ignore[attr-defined]
+    registry = Registry()
+    registry.register_tool(tool, name="cycle")
+
+    tools = await registry.list_tools(version)
+    assert tools[0].outputSchema == text_schema("Payload")
+    assert await registry.call_tool_result("cycle", {}, version) == SCHEMA_ONLY_RESULT
 
 
 class Tagged:
