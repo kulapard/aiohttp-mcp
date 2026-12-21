@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any
@@ -141,3 +142,14 @@ def register_mcp_resources(mcp: AiohttpMCP) -> None:
     def echo_prompt(message: str) -> str:
         """Create an echo prompt"""
         return f"Please process this message: {message}"
+
+
+async def no_task_left(before: set[asyncio.Task[Any]]) -> bool:
+    """Every task started since ``before`` was taken has ended, within 2 s: a request leaves nothing running once
+    it is answered (GHSA-2xrh-jj4r-4wmm), whatever the coroutine of a leaked task would be."""
+    current = asyncio.current_task()
+    for _ in range(40):
+        if not [task for task in asyncio.all_tasks() if task not in before and task is not current]:
+            return True
+        await asyncio.sleep(0.05)
+    return False

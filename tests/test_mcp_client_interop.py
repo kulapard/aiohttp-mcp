@@ -10,7 +10,7 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
-from aiohttp import web
+from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestClient, TestServer
 from mcp import Client, MCPError
 from mcp.types import (
@@ -24,11 +24,11 @@ from mcp.types import (
     TextResourceContents,
     ToolsCapability,
 )
+from multidict import CIMultiDict
 from pydantic import BaseModel, Field, TypeAdapter
 
 from aiohttp_mcp import AiohttpMCP, AppBuilder, build_mcp_app, get_current_context
 from aiohttp_mcp.protocol.models import TextContent as ServerTextContent
-from aiohttp_mcp.streamable_http import StreamableHTTPServerTransport
 
 from .utils import (
     CONTENT_BLOCKS,
@@ -37,6 +37,7 @@ from .utils import (
     PATH,
     Node,
     add_content_block_tools,
+    no_task_left,
     rpc_headers,
     rpc_params,
 )
@@ -113,15 +114,6 @@ def build_app_builder(*, json_response: bool) -> AppBuilder:
         return f"Greet {name}"
 
     return AppBuilder(mcp=mcp, path=PATH, json_response=json_response)
-
-
-async def wait_until_idle(app_builder: AppBuilder) -> bool:
-    manager = app_builder._session_manager
-    for _ in range(40):
-        if not manager._tasks:
-            return True
-        await asyncio.sleep(0.05)
-    return False
 
 
 @asynccontextmanager
@@ -223,12 +215,14 @@ async def test_official_client_receives_tool_notifications_over_sse(mode: str) -
 @pytest.mark.parametrize("json_response", RESPONSE_MODES)
 async def test_official_client_leaves_no_server_tasks(json_response: bool, mode: str) -> None:
     app_builder = build_app_builder(json_response=json_response)
+    before = asyncio.all_tasks()
 
     async with run_server(app_builder) as url:
         async with Client(url, mode=mode) as client:
             await client.call_tool("add", {"a": 1, "b": 2})
 
-        assert await wait_until_idle(app_builder)
+        # While the server still runs: a leak that shutdown would clean up still piles up until then
+        assert await no_task_left(before)
 
 
 @pytest.mark.parametrize(
@@ -284,14 +278,17 @@ async def test_unsupported_protocol_version_header_is_rejected(method: str) -> N
     supported = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"]
     app_builder = build_app_builder(json_response=True)
 
-    async with TestClient(TestServer(app_builder.build())) as http:
-        response = await http.post(
-            PATH,
-            json={"jsonrpc": "2.0", "id": 42, "method": method, "params": {"protocolVersion": "2025-11-25"}},
-            headers=rpc_headers("2099-01-01"),
-        )
-        body = await response.json()
-        idle = await wait_until_idle(app_builder)
+    before = asyncio.all_tasks()
+
+    async with run_server(app_builder) as url:
+        async with ClientSession() as http:
+            response = await http.post(
+                url,
+                json={"jsonrpc": "2.0", "id": 42, "method": method, "params": {"protocolVersion": "2025-11-25"}},
+                headers=rpc_headers("2099-01-01"),
+            )
+            body = await response.json()
+        idle = await no_task_left(before)
 
     assert (response.status, body) == (
         HTTPStatus.BAD_REQUEST,
@@ -571,28 +568,19 @@ async def test_client_without_output_schema_gets_plain_content_for_mismatched_ou
 async def test_standalone_get_is_not_allowed() -> None:
     app_builder = build_app_builder(json_response=False)
 
-    async with TestClient(TestServer(app_builder.build())) as http:
-        response = await http.get(PATH, headers={"Accept": "text/event-stream"})
-        idle = await wait_until_idle(app_builder)
+    before = asyncio.all_tasks()
+
+    async with run_server(app_builder) as url:
+        async with ClientSession() as http:
+            response = await http.get(url, headers={"Accept": "text/event-stream"})
+        idle = await no_task_left(before)
 
     assert (response.status, idle) == (HTTPStatus.METHOD_NOT_ALLOWED, True)
 
 
-@pytest.mark.parametrize("cancel_during", ["startup", "handler"])
-async def test_cancelled_request_leaves_no_server_task(cancel_during: str, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_cancelled_request_leaves_no_task() -> None:
     app_builder = build_app_builder(json_response=True)
-    manager = app_builder._session_manager
     body_requested = asyncio.Event()
-    server_starting = asyncio.Event()
-
-    @asynccontextmanager
-    async def blocked_connect(self: StreamableHTTPServerTransport) -> AsyncIterator[None]:
-        server_starting.set()
-        await asyncio.Event().wait()
-        yield
-
-    if cancel_during == "startup":
-        monkeypatch.setattr(StreamableHTTPServerTransport, "connect", blocked_connect)
 
     async def blocked_body() -> str:
         body_requested.set()
@@ -601,16 +589,14 @@ async def test_cancelled_request_leaves_no_server_task(cancel_during: str, monke
 
     request = MagicMock()
     request.method = "POST"
-    request.headers = {"accept": "application/json, text/event-stream", "content-type": "application/json"}
+    # No Origin: past the Origin check
+    request.headers = CIMultiDict({"accept": "application/json, text/event-stream", "content-type": "application/json"})
     request.text = blocked_body
 
-    async with manager.run():
-        handler = asyncio.create_task(manager.handle_request(request))
-        if cancel_during == "startup":
-            await asyncio.wait_for(server_starting.wait(), 5)
-        else:
-            await asyncio.wait_for(body_requested.wait(), 5)
-        handler.cancel()
-        await asyncio.wait([handler])
+    before = asyncio.all_tasks()
+    handler = asyncio.create_task(app_builder.streamable_http_handler(request))
+    await asyncio.wait_for(body_requested.wait(), 5)
+    handler.cancel()
+    await asyncio.wait([handler])
 
-        assert await wait_until_idle(app_builder)
+    assert await no_task_left(before)

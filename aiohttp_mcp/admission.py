@@ -21,10 +21,10 @@ from .protocol.models import (
     INVALID_PARAMS,
     INVALID_REQUEST,
     MCP_PROTOCOL_VERSION_HEADER,
-    MODERN_PROTOCOL_VERSIONS,
     PARSE_ERROR,
     PROTOCOL_VERSION_META_KEY,
     UNSUPPORTED_PROTOCOL_VERSION,
+    VERSION_RULES,
     ErrorData,
     JSONRPCMessage,
     JSONRPCRequest,
@@ -101,7 +101,7 @@ async def admit(request: web.Request, supported_versions: list[str]) -> Admitted
     if isinstance(served_version, Refused):
         return served_version
     if isinstance(message.root, JSONRPCRequest):
-        refused = _check_request_meta(request, message.root)
+        refused = _check_request_meta(request, message.root, served_version)
         if refused is not None:
             return refused
     return Admitted(served_version=served_version, message=message)
@@ -137,10 +137,10 @@ def _served_version(request: web.Request, supported_versions: list[str], request
     )
 
 
-def _check_request_meta(request: web.Request, rpc_request: JSONRPCRequest) -> Refused | None:
+def _check_request_meta(request: web.Request, rpc_request: JSONRPCRequest, served_version: str) -> Refused | None:
     """Check the params["_meta"] fields that every 2026-07-28 request must carry.
 
-    A request is a 2026-07-28 one when its header names that revision or
+    A request is a 2026-07-28 one when it is served at a modern version or
     its params["_meta"] carries a protocol version.
     """
     header_version = request.headers.get(MCP_PROTOCOL_VERSION_HEADER)
@@ -148,7 +148,7 @@ def _check_request_meta(request: web.Request, rpc_request: JSONRPCRequest) -> Re
     if not isinstance(meta, dict):
         meta = {}
     meta_version = meta.get(PROTOCOL_VERSION_META_KEY)
-    if header_version not in MODERN_PROTOCOL_VERSIONS and meta_version is None:
+    if not VERSION_RULES[served_version].request_meta and meta_version is None:
         return None
 
     missing = [key for key in (PROTOCOL_VERSION_META_KEY, CLIENT_CAPABILITIES_META_KEY) if key not in meta]

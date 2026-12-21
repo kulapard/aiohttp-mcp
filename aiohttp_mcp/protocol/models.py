@@ -4,6 +4,8 @@ Defines all JSON-RPC and MCP entity types needed for the protocol,
 replacing imports from the `mcp` package.
 """
 
+from dataclasses import dataclass, replace
+from enum import StrEnum
 from typing import Annotated, Any, Literal, NotRequired, TypedDict
 
 from pydantic import AnyUrl, BaseModel, ConfigDict, Field, RootModel, field_validator
@@ -29,12 +31,62 @@ UNSUPPORTED_PROTOCOL_VERSION: int = -32022
 # ---------------------------------------------------------------------------
 # Protocol version constants
 # ---------------------------------------------------------------------------
+class StructuredOutput(StrEnum):
+    """Which tool return types get an ``outputSchema`` in ``tools/list`` and ``structuredContent`` from a call."""
+
+    # 2025-03-26 defines neither
+    NONE = "none"
+    # Legacy versions define structuredContent as a JSON object: only schemas with type "object" at the root
+    OBJECT = "object"
+    # 2026-07-28 allows any JSON value
+    ANY = "any"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class VersionRules:
+    """What changes with the version a request is served at."""
+
+    # A modern version (GLOSSARY.md): every request carries its protocol version and client capabilities in
+    # params["_meta"], and there is no initialize handshake
+    request_meta: bool
+    # server/discover exists
+    discover: bool
+    # Each result carries resultType and serverInfo in _meta, and a cacheable result ttlMs and cacheScope
+    result_fields: bool
+    # The error code of resources/read for a URI no resource matches
+    unknown_resource_code: int
+    structured_output: StructuredOutput
+
+
+_LEGACY = VersionRules(
+    request_meta=False,
+    discover=False,
+    result_fields=False,
+    unknown_resource_code=RESOURCE_NOT_FOUND,
+    structured_output=StructuredOutput.OBJECT,
+)
+
+# Every version the server speaks, newest first, and how a request served at it is handled
+VERSION_RULES: dict[str, VersionRules] = {
+    "2026-07-28": VersionRules(
+        request_meta=True,
+        discover=True,
+        result_fields=True,
+        # 2026-07-28 retired -32002 for -32602 (SEP-2164)
+        unknown_resource_code=INVALID_PARAMS,
+        structured_output=StructuredOutput.ANY,
+    ),
+    "2025-11-25": _LEGACY,
+    "2025-06-18": _LEGACY,
+    "2025-03-26": replace(_LEGACY, structured_output=StructuredOutput.NONE),
+}
+
 # Latest version the initialize handshake can negotiate
 LATEST_PROTOCOL_VERSION: str = "2025-11-25"
 # Revisions without initialize: each request carries its version in params["_meta"]
-MODERN_PROTOCOL_VERSIONS: list[str] = ["2026-07-28"]
-HANDSHAKE_PROTOCOL_VERSIONS: list[str] = ["2025-11-25", "2025-06-18", "2025-03-26"]
-SUPPORTED_PROTOCOL_VERSIONS: list[str] = [*MODERN_PROTOCOL_VERSIONS, *HANDSHAKE_PROTOCOL_VERSIONS]
+MODERN_PROTOCOL_VERSIONS: list[str] = [version for version, rules in VERSION_RULES.items() if rules.request_meta]
+HANDSHAKE_PROTOCOL_VERSIONS: list[str] = [version for version, rules in VERSION_RULES.items() if not rules.request_meta]
+SUPPORTED_PROTOCOL_VERSIONS: list[str] = list(VERSION_RULES)
 # 2026-07-28 request fields, required in every request's params["_meta"]
 PROTOCOL_VERSION_META_KEY: str = "io.modelcontextprotocol/protocolVersion"
 CLIENT_CAPABILITIES_META_KEY: str = "io.modelcontextprotocol/clientCapabilities"

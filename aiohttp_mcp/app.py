@@ -1,5 +1,5 @@
 import logging
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import Sequence
 
 from aiohttp import web
 
@@ -49,12 +49,6 @@ class AppBuilder:
 
     def setup_routes(self, app: web.Application, path: str) -> None:
         """Setup routes for the MCP server (Streamable HTTP)."""
-
-        async def _setup_session_manager(_app: web.Application) -> AsyncIterator[None]:
-            async with self._session_manager.run():
-                yield
-
-        app.cleanup_ctx.append(_setup_session_manager)
         app.router.add_route("*", path, self.streamable_http_handler)
 
     async def streamable_http_handler(self, request: web.Request) -> web.StreamResponse:
