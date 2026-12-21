@@ -201,17 +201,27 @@ async def test_shutting_down_one_app_leaves_the_subscriptions_of_another_open() 
         await runner_b.cleanup()
 
 
-async def test_app_with_its_own_handler_ends_subscriptions_with_end_subscriptions() -> None:
+@pytest.mark.parametrize("in_subapp", [False, True], ids=["own-route", "route-in-subapp"])
+async def test_app_with_its_own_handler_ends_subscriptions_with_end_subscriptions(in_subapp: bool) -> None:
     """An application that routes to streamable_http_handler from its own handler, as in the authentication
     pattern, adds AppBuilder.end_subscriptions to on_shutdown: its shutdown then ends each subscription with its
-    completion result instead of waiting for aiohttp's shutdown timeout."""
+    completion result instead of waiting for aiohttp's shutdown timeout.
+
+    With the handler routed in a sub-application and the hook on the parent, the request's ``request.app`` is the
+    sub-application: the hook still ends it, since the parent is one of the applications the request went through.
+    """
     builder = AppBuilder(mcp=AiohttpMCP(), path=PATH)
 
     async def authenticated_handler(request: web.Request) -> web.StreamResponse:
         return await builder.streamable_http_handler(request)
 
     app = web.Application()
-    app.router.add_route("*", PATH, authenticated_handler)
+    if in_subapp:
+        subapp = web.Application()
+        subapp.router.add_route("*", "", authenticated_handler)
+        app.add_subapp(PATH, subapp)
+    else:
+        app.router.add_route("*", PATH, authenticated_handler)
     app.on_shutdown.append(builder.end_subscriptions)
     runner, url = await start(app, shutdown_timeout=30.0)
     try:
