@@ -3,6 +3,7 @@ from typing import Any
 
 import pytest
 from aiohttp import web
+from pydantic import ValidationError
 
 from aiohttp_mcp import AiohttpMCP, Annotations, Icon, Tool, ToolError
 from aiohttp_mcp.protocol.models import SERVER_INFO_META_KEY, JSONRPCRequest, JSONRPCResponse, TextContent
@@ -341,12 +342,21 @@ async def test_server_info_carries_the_version(
 
 def test_version_is_keyword_only() -> None:
     """A seventh positional argument, such as one written for an earlier release's signature, raises TypeError."""
-    with pytest.raises(TypeError):
-        AiohttpMCP("weather", None, False, True, True, True, "2.3.4")  # type: ignore[call-arg]
+    args: tuple[Any, ...] = ("weather", None, False, True, True, True, "2.3.4")
+    with pytest.raises(TypeError, match="positional"):
+        AiohttpMCP(*args)
+
+
+def test_version_that_is_not_a_string_raises_at_construction() -> None:
+    """A version such as an unset environment variable fails when the server is built, not on each request."""
+    version: Any = None
+    with pytest.raises(ValidationError, match="version"):
+        AiohttpMCP(version=version)
 
 
 async def test_six_positionals_and_version_keyword() -> None:
     mcp = AiohttpMCP("weather", "Use the tools", False, True, True, True, version="2.3.4")
+    assert (mcp.server.name, mcp.server.version) == ("weather", "2.3.4")
 
     response = await mcp.server.handle_request(JSONRPCRequest(id=1, method="server/discover"), "2026-07-28")
 
