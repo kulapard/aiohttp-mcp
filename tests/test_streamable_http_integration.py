@@ -637,8 +637,10 @@ async def test_cancelled_handler_sends_nothing_after_it() -> None:
     assert (response.status, prepared, idle) == (HTTPStatus.GATEWAY_TIMEOUT, [], True)
 
 
-async def test_handler_cancelled_while_closing_stops_the_pings() -> None:
-    """Cancellation that reaches the handler once the response is written still stops the stream's pings."""
+async def test_handler_cancelled_as_the_tool_returns_stops_the_pings() -> None:
+    """Cancellation that reaches the handler as the tool returns, once a notification has opened the stream, still
+    stops the stream's pings. The tool runs in a task of its own (#180), so the cancel reaches the handler while it
+    waits for that task, before the response is written."""
     mcp = AiohttpMCP()
     # The handler's task: the tool runs in a task of its own (#180)
     handlers: list[asyncio.Task[Any]] = []

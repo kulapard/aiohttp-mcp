@@ -51,10 +51,10 @@ def waiting_mcp(tool: Tool) -> AiohttpMCP:
     @mcp.tool()
     async def waiting(ctx: Context) -> str:
         """Wait until released, then notify and finish"""
-        if tool.notify_first:
-            await ctx.info("working")
-        tool.entered.set()
         try:
+            if tool.notify_first:
+                await ctx.info("working")
+            tool.entered.set()
             await tool.release.wait()
         except asyncio.CancelledError:
             await asyncio.sleep(0)  # Clean-up that awaits: the handler must not end before it
@@ -264,10 +264,12 @@ async def test_shielded_work_of_a_cancelled_request_finishes(caplog: pytest.LogC
     assert warnings_logged(caplog) == []
 
 
+@pytest.mark.parametrize("client_gone", [False, True])
 @pytest.mark.parametrize("json_response", [False, True])
-async def test_application_cancels_a_legacy_request_whose_client_has_gone(json_response: bool) -> None:
-    """On the default runner a disconnect cancels no handler, so a later cancel comes from the application, such
-    as a middleware's timeout, and reaches the tool, as it does while the client is connected."""
+async def test_application_cancels_a_legacy_request(json_response: bool, client_gone: bool) -> None:
+    """A cancel from the application, such as a middleware's timeout, reaches the tool, whether its client is
+    connected or gone: on the default runner a disconnect cancels no handler, so a later cancel is not the
+    disconnect's."""
     tool, handled = Tool(), asyncio.Event()
     app = build_app(tool, handled, json_response=json_response)
     deadlines: list[asyncio.Timeout] = []
@@ -282,9 +284,12 @@ async def test_application_cancels_a_legacy_request_whose_client_has_gone(json_r
 
     app.middlewares.append(deadline)
 
-    async with run_on_default_runner(app, TEST_PATH) as url:
-        await disconnect_during_tool(url, LEGACY, tool)
-        await asyncio.sleep(0.2)  # Several connection checks: the server has seen the client go
+    async with run_on_default_runner(app, TEST_PATH) as url, AsyncExitStack() as client:
+        await client.enter_async_context(calling_the_tool(url, LEGACY))
+        await wait_until_entered(tool)
+        if client_gone:
+            await client.aclose()
+        await asyncio.sleep(0.2)  # Several connection checks: the server has seen the client go, if it went
         deadlines[0].reschedule(asyncio.get_running_loop().time())
         async with asyncio.timeout(5.0):
             await tool.cancelled.wait()
@@ -322,4 +327,98 @@ async def test_shutdown_cancels_a_legacy_request_left_running_before_the_applica
     assert cancelled_before_cleanup == [True]
     # A handler aiohttp no longer tracks ends shortly after, once its request has stopped
     assert await no_task_left(before)
+    assert warnings_logged(caplog) == []
+
+
+@pytest.mark.parametrize("json_response", [False, True])
+async def test_shutdown_cancels_a_legacy_request_of_an_application_without_the_hook(json_response: bool) -> None:
+    """An application that routes to streamable_http_handler itself and skips cancel_requests_on_cleanup: aiohttp's
+    own cancel at shutdown still reaches the tool, since only a disconnect lets a legacy request run on."""
+    tool = Tool()
+    app_builder = AppBuilder(mcp=waiting_mcp(tool), path=TEST_PATH, json_response=json_response)
+    app = web.Application()
+    app.router.add_route("*", TEST_PATH, app_builder.streamable_http_handler)
+
+    async with AsyncExitStack() as client:
+        async with run_on_default_runner(app, TEST_PATH) as url:
+            await client.enter_async_context(calling_the_tool(url, LEGACY))
+            await wait_until_entered(tool)
+        # The client is still connected. aiohttp cancels the handler without waiting for it
+        async with asyncio.timeout(5.0):
+            await tool.cancelled.wait()
+
+
+@pytest.mark.parametrize("handler_cancellation", [False, True])
+async def test_modern_request_is_cancelled_while_the_tool_unwinds_its_own_timeout(handler_cancellation: bool) -> None:
+    """The client leaves while the tool cleans up after its own asyncio.timeout, which has cancelled the tool and
+    not yet taken that back: the request is still cancelled, not left to retry."""
+    entered, in_cleanup, cancelled, handled = (asyncio.Event() for _ in range(4))
+    mcp = AiohttpMCP()
+
+    @mcp.tool()
+    async def waiting() -> str:
+        """Time out an attempt, clean up after it, and retry"""
+        try:
+            try:
+                async with asyncio.timeout(0.05):
+                    try:
+                        entered.set()
+                        await asyncio.Event().wait()
+                    finally:
+                        in_cleanup.set()
+                        await asyncio.sleep(1.0)  # Clean-up that awaits: the client leaves meanwhile
+            except TimeoutError:
+                pass
+            await asyncio.Event().wait()  # The retry
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        return "done"
+
+    @web.middleware
+    async def mark_handled(
+        request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
+    ) -> web.StreamResponse:
+        try:
+            return await handler(request)
+        finally:
+            handled.set()
+
+    app = build_mcp_app(mcp, path=TEST_PATH)
+    app.middlewares.append(mark_handled)
+    async with run_on_default_runner(app, TEST_PATH, handler_cancellation=handler_cancellation) as url:
+        async with calling_the_tool(url, MODERN):
+            async with asyncio.timeout(5.0):
+                await in_cleanup.wait()
+        async with asyncio.timeout(5.0):
+            await cancelled.wait()
+            await handled.wait()
+
+
+@pytest.mark.parametrize("handler_cancellation", [False, True])
+async def test_modern_request_cancelled_while_a_prepare_hook_runs_logs_nothing(
+    handler_cancellation: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The tool's notification opens the SSE stream, an on_response_prepare hook awaits, and the client leaves
+    meanwhile: the opening fails once the hook returns, and nothing is logged at WARNING or above."""
+    tool, handled = Tool(notify_first=True), asyncio.Event()
+    app = build_app(tool, handled, json_response=False)
+    hook_entered, hook_release = asyncio.Event(), asyncio.Event()
+
+    async def hook(request: web.Request, response: web.StreamResponse) -> None:
+        hook_entered.set()
+        await hook_release.wait()
+
+    app.on_response_prepare.append(hook)
+    async with run_on_default_runner(app, TEST_PATH, handler_cancellation=handler_cancellation) as url:
+        async with calling_the_tool(url, MODERN):
+            async with asyncio.timeout(5.0):
+                await hook_entered.wait()
+        async with asyncio.timeout(5.0):
+            await tool.cancelled.wait()
+        hook_release.set()
+        async with asyncio.timeout(5.0):
+            await handled.wait()
+        await asyncio.sleep(0.1)  # The opening fails once the hook returns
+
     assert warnings_logged(caplog) == []

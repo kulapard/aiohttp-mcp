@@ -29,13 +29,6 @@ def _client_gone(request: web.Request) -> bool:
     return transport is None or transport.is_closing()
 
 
-def _cancel(task: asyncio.Task[Any]) -> None:
-    """Cancel ``task`` unless it is being cancelled: a second cancel would interrupt the tool's own clean-up,
-    such as when aiohttp has cancelled the handler at shutdown and the application's clean-up follows."""
-    if not task.cancelling():
-        task.cancel()
-
-
 def _cancelled_on_disconnect(request: web.Request) -> bool:
     """Whether the client's connection is lost, as opposed to closed by the server on shutdown.
 
@@ -61,6 +54,9 @@ class StreamableHTTPSessionManager:
         # The task of every request that runs: cancel_requests() ends them, and a legacy request that runs on after
         # aiohttp cancelled its handler has no other reference (asyncio keeps only weak ones)
         self._running: set[asyncio.Task[JSONRPCResponse | JSONRPCError]] = set()
+        # The tasks of _running this manager has cancelled: a second cancel from it would interrupt the tool's own
+        # clean-up, as when aiohttp has cancelled the handler at shutdown and the application's clean-up follows
+        self._cancelled: set[asyncio.Task[JSONRPCResponse | JSONRPCError]] = set()
 
     async def cancel_requests(self) -> None:
         """Cancel every request that still runs, and wait until each has stopped.
@@ -71,8 +67,15 @@ class StreamableHTTPSessionManager:
         if not self._running:
             return
         for task in self._running:
-            _cancel(task)
+            self._cancel(task)
         await asyncio.wait(self._running)
+
+    def _cancel(self, task: asyncio.Task[JSONRPCResponse | JSONRPCError]) -> None:
+        """Cancel ``task`` once. Not ``task.cancelling()``: that counts the tool's own cancels too, such as one of
+        its ``asyncio.timeout``, and a cancel skipped while the tool unwinds one would be lost."""
+        if task not in self._cancelled:
+            self._cancelled.add(task)
+            task.cancel()
 
     async def _handle_until_disconnect(
         self,
@@ -94,6 +97,7 @@ class StreamableHTTPSessionManager:
         task = asyncio.create_task(handling)
         self._running.add(task)
         task.add_done_callback(self._running.discard)
+        task.add_done_callback(self._cancelled.discard)
         # The client was seen gone before any cancel: from then on a cancel of the handler is not the disconnect's
         seen_gone = False
         try:
@@ -110,7 +114,7 @@ class StreamableHTTPSessionManager:
             if not disconnect_cancels and not seen_gone and _cancelled_on_disconnect(request):
                 # aiohttp cancelled the handler because the client left: the request runs on
                 raise
-            _cancel(task)
+            self._cancel(task)
             # The handler ends once the request has stopped, so that nothing of it runs on
             await asyncio.wait({task})
             raise

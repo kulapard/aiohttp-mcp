@@ -59,7 +59,10 @@ class AppBuilder:
         this it could use a resource the application has closed, such as a database pool in ``cleanup_ctx``. It
         goes first in ``on_cleanup``, ahead of ``cleanup_ctx``, and not in ``on_shutdown``, which runs before
         aiohttp's shutdown has ended the handlers. ``setup_routes`` calls it; an application that routes to
-        ``streamable_http_handler`` from its own handler calls it itself.
+        ``streamable_http_handler`` from its own handler calls it itself, and so does a parent application that
+        adds the sub-application by hand, since a sub-application cleans up after its parent's ``cleanup_ctx``.
+        Call it before ``app`` starts: aiohttp freezes ``on_cleanup`` then. Clean-up waits for every cancelled
+        request to stop, without a time limit.
         """
 
         async def cancel_requests(app: web.Application) -> None:
