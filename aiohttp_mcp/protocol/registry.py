@@ -4,36 +4,26 @@ Manages registration, listing, and execution of MCP primitives.
 Replaces FastMCP's internal tool/resource/prompt management.
 """
 
-import contextlib
-import dataclasses
 import inspect
-import json as _json_module
 import logging
 import re
-import sys
-import types
-import typing
-import warnings
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Annotated, Any, Union, get_args, get_origin
+from typing import Any
 
-from pydantic import AnyUrl, BaseModel, TypeAdapter
-from pydantic.errors import PydanticUndefinedAnnotation
+from pydantic import AnyUrl
 
 from .context import Context, find_context_kwarg, get_current_context
-from .func_metadata import FuncMetadata, InvalidSignature, call_awaiting, func_metadata, resolved_signature
+from .contract import Contract, Result
+from .func_metadata import InvalidSignature, call_awaiting, resolved_signature
 from .models import (
     SUPPORTED_PROTOCOL_VERSIONS,
     VERSION_RULES,
     Annotations,
-    AudioContent,
     CallToolResult,
     Content,
-    EmbeddedResource,
     GetPromptResult,
     Icon,
-    ImageContent,
     Prompt,
     PromptArgument,
     PromptMessage,
@@ -90,13 +80,10 @@ class ToolDef:
     name: str
     title: str | None
     description: str
-    fn_metadata: FuncMetadata
+    contract: Contract
     context_kwarg: str | None
     annotations: ToolAnnotations | None = None
     icons: list[Icon] | None = None
-    output_schema: dict[str, Any] | None = None
-    output_adapter: TypeAdapter[Any] | None = None
-    structured_adapter: TypeAdapter[Any] | None = None
 
 
 @dataclass
@@ -230,22 +217,17 @@ class Registry:
         ctx_kwarg = find_context_kwarg(signature)
         skip_names = (ctx_kwarg,) if ctx_kwarg else ()
 
-        meta_obj = func_metadata(fn, signature, label, skip_names=skip_names)
-
-        output_schema, output_adapter, structured_adapter = _build_output_adapter(signature, label)
+        contract = Contract.of(fn, signature, label, skip_names=skip_names)
 
         self._tools[tool_name] = ToolDef(
             fn=fn,
             name=tool_name,
             title=title,
             description=tool_description,
-            fn_metadata=meta_obj,
+            contract=contract,
             context_kwarg=ctx_kwarg,
             annotations=annotations,
             icons=icons,
-            output_schema=output_schema,
-            output_adapter=output_adapter,
-            structured_adapter=structured_adapter,
         )
 
     def remove_tool(self, name: str) -> None:
@@ -262,14 +244,13 @@ class Registry:
             _check_version(version)
         tools: list[Tool] = []
         for td in self._tools.values():
-            schema = td.fn_metadata.arg_model.clean_schema()
             tools.append(
                 Tool(
                     name=td.name,
                     title=td.title,
                     description=td.description,
-                    inputSchema=schema,
-                    outputSchema=_output_schema_at(td, version),
+                    inputSchema=td.contract.input_schema,
+                    outputSchema=_output_schema_at(td.contract, version),
                     icons=td.icons,
                     annotations=td.annotations,
                 )
@@ -277,50 +258,48 @@ class Registry:
         return tools
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> Sequence[Content]:
-        td, result = await self._call_tool(name, arguments)
-        return _build_content(td, result)
+        _, result = await self._call_tool(name, arguments)
+        return result.content
 
     async def call_tool_result(self, name: str, arguments: dict[str, Any], version: str) -> CallToolResult:
         """Call a tool and return what a client at protocol ``version`` gets.
 
-        A tool that advertises an ``outputSchema`` at ``version`` returns its value as ``structuredContent`` and, as
-        2026-07-28 (Tools, Structured Content) recommends, its serialized JSON as the one text block. Clients reject a
-        result without it for such tools, so a return value that does not match the schema is a tool error.
+        The version changes the packaging, not the data (ADR 0005): a tool that advertises an ``outputSchema`` at
+        ``version`` also returns its value as ``structuredContent``, next to the one text block with the same JSON
+        that 2026-07-28 (Tools, Structured Content) recommends.
         """
         _check_version(version)
-        td, result = await self._call_tool(name, arguments)
-        if td.structured_adapter is None or _output_schema_at(td, version) is None:
-            return {"content": _content_at(_build_content(td, result), version)}
+        contract, result = await self._call_tool(name, arguments)
+        content = [_block_at(block, version) for block in result.content]
+        if _output_schema_at(contract, version) is None:
+            return {"content": content}
+        return {"content": content, "structuredContent": result.data}
 
-        object_only = VERSION_RULES[version].structured_output is StructuredOutput.OBJECT
-        structured, text = _build_structured_content(td.structured_adapter, result, object_only=object_only)
-        return {"content": [TextContent(text=text)], "structuredContent": structured}
-
-    async def _call_tool(self, name: str, arguments: dict[str, Any]) -> tuple[ToolDef, Any]:
+    async def _call_tool(self, name: str, arguments: dict[str, Any]) -> tuple[Contract, Result]:
         td = self._tools.get(name)
         if td is None:
             raise ToolError(f"Unknown tool: {name}")
 
-        extra_args: dict[str, Any] | None = None
+        context: dict[str, Any] = {}
         if td.context_kwarg:
             try:
-                ctx = get_current_context()
+                context[td.context_kwarg] = get_current_context()
             except ValueError:
-                ctx = Context()
-            extra_args = {td.context_kwarg: ctx}
+                context[td.context_kwarg] = Context()
 
         try:
-            result = await td.fn_metadata.call_fn_with_arg_validation(
-                fn=td.fn,
-                arguments_to_validate=arguments,
-                arguments_to_pass_directly=extra_args,
-            )
+            value = await call_awaiting(td.fn, td.contract.arguments(arguments) | context)
         except ToolError:
             raise
         except Exception as e:
             raise ToolError(str(e)) from e
 
-        return td, result
+        try:
+            return td.contract, td.contract.result(value)
+        except Exception as e:
+            described = td.contract.output_schema is not None
+            reason = "Tool output does not match its output schema" if described else "Failed to serialize tool output"
+            raise ToolError(f"{reason}: {e}") from e
 
     # -- Resource registration ----------------------------------------------
 
@@ -564,64 +543,6 @@ def _unpassable(parameter: inspect.Parameter, *, variadic: bool) -> str | None:
     return None
 
 
-def _build_output_adapter(
-    signature: inspect.Signature, label: str
-) -> tuple[dict[str, Any] | None, TypeAdapter[Any] | None, TypeAdapter[Any] | None]:
-    """Build outputSchema + TypeAdapters from the return annotation of ``signature``, resolved (``resolved_signature``).
-
-    A name pydantic finds undefined in a type the annotation names, such as a field of a ``TypedDict``, raises
-    ``InvalidSignature`` with ``label``, which names the tool (#217). Any other failure to build a schema leaves the
-    tool without one, with a warning.
-
-    Returns (output_schema, output_adapter, structured_adapter) where:
-    - output_schema is the JSON Schema of the serialized return value, whatever its root;
-      ``_output_schema_at`` decides which protocol versions see it. ``str``, ``bytes``, ``None``
-      and ``Any`` get none, since ``structuredContent`` would only repeat the text. A content
-      block, alone or in a list, sequence or union, gets none either: a block or a ``list`` of
-      blocks goes to ``content`` unchanged
-    - output_adapter is only set for structured types (BaseModel, dataclass) that need
-      special serialization via TypeAdapter.dump_json()
-    - structured_adapter is set together with output_schema and produces ``structuredContent``
-    """
-    annotation = signature.return_annotation
-    if annotation is inspect.Parameter.empty:
-        return None, None, None
-
-    return_type = get_args(annotation)[0] if get_origin(annotation) is Annotated else annotation
-    # structuredContent would only repeat the text the tool returns
-    if _read_through(return_type, set()) in _TEXT_LIKE_TYPES:
-        return None, None, None
-
-    try:
-        adapter = TypeAdapter(annotation)
-        adapter.rebuild()  # builds what is deferred, and raises for a name a type leaves undefined
-        schema = adapter.json_schema(mode="serialization")
-    except PydanticUndefinedAnnotation as e:
-        raise InvalidSignature(
-            f"{label} return annotation names a type whose annotation does not resolve: {e.message}"
-        ) from e
-    except Exception:
-        logger.warning(
-            "Could not generate outputSchema for %s with return annotation %r", label, annotation, exc_info=True
-        )
-        return None, None, None
-
-    # Content blocks are the tool's content, not a value to describe with a schema
-    if _returns_content_blocks(return_type, adapter.core_schema):
-        return None, None, None
-    # A text-like type the annotation does not show, such as a generic alias of str
-    if not isinstance(return_type, type) and _is_text_like_core_schema(adapter.core_schema):
-        return None, None, None
-
-    # Only use adapter for serialization of structured types (BaseModel, dataclass).
-    # Simple types (str, int, dict, list) are already handled by _convert_to_content.
-    is_model = isinstance(annotation, type) and issubclass(annotation, BaseModel)
-    is_dc = dataclasses.is_dataclass(annotation) and isinstance(annotation, type)
-    serialization_adapter = adapter if (is_model or is_dc) else None
-
-    return schema, serialization_adapter, adapter
-
-
 def _check_version(version: str) -> None:
     if version not in SUPPORTED_PROTOCOL_VERSIONS:
         raise ValueError(
@@ -629,131 +550,24 @@ def _check_version(version: str) -> None:
         )
 
 
-def _output_schema_at(td: ToolDef, version: str | None) -> dict[str, Any] | None:
+def _output_schema_at(contract: Contract, version: str | None) -> dict[str, Any] | None:
     """The ``outputSchema`` a tool advertises at ``version``, or None for a legacy version without one.
 
     2025-03-26 has no ``outputSchema``. Legacy versions up to 2025-11-25 require ``type: "object"`` at the root,
     and clients reject the whole ``tools/list`` otherwise; 2026-07-28 allows any JSON Schema.
     """
     rule = VERSION_RULES[version].structured_output if version is not None else StructuredOutput.OBJECT
-    if td.output_schema is None or rule is StructuredOutput.NONE:
+    if contract.output_schema is None or rule is StructuredOutput.NONE:
         return None
-    if rule is StructuredOutput.ANY or td.output_schema.get("type") == "object":
-        return td.output_schema
+    if rule is StructuredOutput.ANY or contract.output_schema.get("type") == "object":
+        return contract.output_schema
     return None
-
-
-def _returns_content_blocks(return_type: Any, core_schema: Mapping[str, Any]) -> bool:
-    """Whether a tool's return type is a content block, or a list, sequence or union that holds one, however spelled.
-
-    The resolved return type decides where it can be read, and a class always decides: that holds
-    when a validator or a pydantic release before 2.4 wraps the model in its core schema. Anything
-    else, such as a generic type alias or a forward reference inside an alias, is settled by
-    pydantic's core schema.
-    """
-    if _holds_content_block(return_type, set()):
-        return True
-    if isinstance(return_type, type):
-        return False
-    return _core_holds_content_block(core_schema, {}, set())
-
-
-def _read_through(tp: Any, seen_aliases: set[int]) -> Any:
-    """A type with ``Annotated`` and type aliases (``type X = ...``) read through.
-
-    Stops at an alias ``_alias_value`` does not read.
-    """
-    while True:
-        if (value := _alias_value(tp, seen_aliases)) is not tp:
-            tp = value
-        elif get_origin(tp) is Annotated:
-            tp = get_args(tp)[0]
-        else:
-            return tp
-
-
-def _alias_value(tp: Any, seen_aliases: set[int]) -> Any:
-    """The value of a type alias (``type X = ...``, from Python 3.12), adding it to ``seen_aliases``.
-
-    ``tp`` itself if it is not a type alias, if it is one already in ``seen_aliases``, which a recursive alias
-    such as ``type X = list[X] | int`` reaches again, or if it names a missing type (``type X = Missing``).
-    """
-    if sys.version_info < (3, 12) or not isinstance(tp, typing.TypeAliasType) or id(tp) in seen_aliases:
-        return tp
-    seen_aliases.add(id(tp))
-    with contextlib.suppress(NameError):
-        return tp.__value__
-    return tp
-
-
-def _holds_content_block(tp: Any, seen_aliases: set[int]) -> bool:
-    """Whether a type is a content block, or a list, sequence or union that holds one.
-
-    Reads through ``Annotated`` and type aliases, each alias once.
-    """
-    tp = _read_through(tp, seen_aliases)
-    origin = get_origin(tp)
-    if origin is Union or origin is types.UnionType:
-        return any(_holds_content_block(arg, seen_aliases) for arg in get_args(tp))
-    if origin in (list, Sequence, Iterable):
-        args = get_args(tp)
-        return bool(args) and _holds_content_block(args[0], seen_aliases)
-    return isinstance(tp, type) and issubclass(tp, _CONTENT_TYPES)
-
-
-def _core_holds_content_block(
-    schema: Mapping[str, Any], definitions: dict[str, Mapping[str, Any]], seen_refs: set[str]
-) -> bool:
-    """Whether a pydantic core schema is a content block model, or a list, optional or union that holds one."""
-    schema, definitions = _core_followed(schema, definitions, seen_refs)
-    match schema["type"]:
-        case "model":
-            return issubclass(schema["cls"], _CONTENT_TYPES)
-        case "list" | "generator":
-            items = schema.get("items_schema")
-            return items is not None and _core_holds_content_block(items, definitions, seen_refs)
-        case "nullable":
-            return _core_holds_content_block(schema["schema"], definitions, seen_refs)
-        case "union":
-            choices = [choice[0] if isinstance(choice, tuple) else choice for choice in schema["choices"]]
-            return any(_core_holds_content_block(choice, definitions, seen_refs) for choice in choices)
-    return False
-
-
-def _is_text_like_core_schema(schema: Mapping[str, Any]) -> bool:
-    """Whether a pydantic core schema stands for ``str``, ``bytes``, ``None`` or ``Any``."""
-    return _core_followed(schema, {}, set())[0]["type"] in ("str", "bytes", "none", "any")
-
-
-def _core_followed(
-    schema: Mapping[str, Any], definitions: dict[str, Mapping[str, Any]], seen_refs: set[str]
-) -> tuple[Mapping[str, Any], dict[str, Mapping[str, Any]]]:
-    """A core schema with ``definitions`` wrappers and references followed, each reference once.
-
-    Returns the schema reached and the definitions in scope there; a reference already followed stays one.
-    """
-    while True:
-        if schema["type"] == "definitions":
-            definitions = {**definitions, **{d["ref"]: d for d in schema["definitions"]}}
-            schema = schema["schema"]
-        elif schema["type"] == "definition-ref" and schema["schema_ref"] in definitions:
-            if schema["schema_ref"] in seen_refs:
-                return schema, definitions
-            seen_refs.add(schema["schema_ref"])
-            schema = definitions[schema["schema_ref"]]
-        else:
-            return schema, definitions
 
 
 def prompt_at(result: GetPromptResult, version: str) -> GetPromptResult:
     """``result`` as a client at ``version`` gets it, as a copy (``_block_at``)."""
     messages = [m.model_copy(update={"content": _block_at(m.content, version)}) for m in result.messages]
     return result.model_copy(update={"messages": messages})
-
-
-def _content_at(content: list[Content], version: str) -> list[Content]:
-    """``content`` as a client at ``version`` gets it, in a new list (``_block_at``)."""
-    return [_block_at(block, version) for block in content]
 
 
 def _block_at(block: Content, version: str) -> Content:
@@ -763,75 +577,3 @@ def _block_at(block: Content, version: str) -> Content:
     if isinstance(block, ResourceLink) and not VERSION_RULES[version].resource_links:
         return TextContent(text=f"{block.name}: {block.uri}")
     return block
-
-
-def _build_content(td: ToolDef, result: Any) -> list[Content]:
-    if td.output_adapter is not None and not isinstance(result, (str, dict, list, *_CONTENT_TYPES)):
-        try:
-            json_bytes = td.output_adapter.dump_json(result)
-        except Exception as e:
-            raise ToolError(f"Failed to serialize tool output: {e}") from e
-        return [TextContent(text=json_bytes.decode())]
-
-    return _convert_to_content(result)
-
-
-def _build_structured_content(adapter: TypeAdapter[Any], result: Any, *, object_only: bool) -> tuple[Any, str]:
-    """The return value as ``structuredContent`` and its JSON text.
-
-    ``structuredContent`` is any JSON value, or only an object when ``object_only``. It is checked against the
-    return type when the value is converted, and an instance of a model or dataclass is sent as it is: a model
-    changed after construction, or a stdlib dataclass built with a value that breaks a field constraint, goes out
-    with that value (#160). ``ConfigDict(validate_assignment=True)`` makes an assignment to a model's own fields
-    raise inside the tool, which becomes a tool error; it does not cover ``model_construct()``,
-    ``model_copy(update=...)``, a change inside a container field or a nested model without the setting.
-
-    A NaN or infinity becomes a tool error here only if pydantic leaves it a float: under a serializer without a
-    return type pydantic writes it as ``None`` (#158).
-    """
-    try:
-        validated = adapter.validate_python(result)
-        # Pydantic only warns when a model was mutated into a value its schema forbids
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
-            structured = adapter.dump_python(validated, mode="json", by_alias=True)
-        # JSON has no NaN or Infinity: the transport would send null against the schema, json.dumps invalid JSON (#158)
-        text = _json_module.dumps(structured, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-    except Exception as e:
-        raise ToolError(f"Tool output does not match its output schema: {e}") from e
-
-    if object_only and not isinstance(structured, dict):
-        raise ToolError("Tool output does not match its output schema: not an object")
-
-    return structured, text
-
-
-_CONTENT_TYPES = (TextContent, ImageContent, AudioContent, EmbeddedResource, ResourceLink)
-# Return types whose structuredContent would only repeat the text: no outputSchema at any version
-_TEXT_LIKE_TYPES = (str, bytes, None, type(None), Any)
-
-
-def _convert_to_content(result: Any) -> list[Content]:
-    """Convert a tool function result to a list of Content blocks."""
-    if isinstance(result, list):
-        if result and all(isinstance(item, _CONTENT_TYPES) for item in result):
-            return result
-        return [_single_to_content(item) for item in result]
-
-    return [_single_to_content(result)]
-
-
-def _single_to_content(item: Any) -> Content:
-    """Convert a single value to a Content block."""
-    if isinstance(item, _CONTENT_TYPES):
-        return item
-    if isinstance(item, str):
-        return TextContent(text=item)
-    if isinstance(item, dict):
-        return TextContent(text=_json_module.dumps(item))
-    if isinstance(item, BaseModel):
-        return TextContent(text=item.model_dump_json())
-    if dataclasses.is_dataclass(item) and not isinstance(item, type):
-        return TextContent(text=TypeAdapter(type(item)).dump_json(item).decode())
-
-    return TextContent(text=str(item))

@@ -38,6 +38,10 @@ _Avoid_: validation
 
 ### Tools
 
+**Contract**:
+What the annotations of a tool, resource or prompt promise: the values its function receives and the data a client gets, the same at every served version.
+_Avoid_: function metadata, output adapter
+
 **Tool module**:
 The module that defines the function a tool, resource or prompt is registered with; for a wrapper, a `functools.partial` or a callable instance, the module of the function its signature comes from. The names in that function's annotations are looked up there.
 _Avoid_: tool's namespace, signature owner, owner module

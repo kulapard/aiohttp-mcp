@@ -307,7 +307,7 @@ async def test_generator_as_tool(fn: Callable[..., Any], version: str) -> None:
 
     result = await _handle(server, "tools/call", {"name": "t", "arguments": {"x": "a"}}, version)
 
-    assert (result["content"], result["isError"]) == ([{"type": "text", "text": "a!"}], False)
+    assert (result["content"], result["isError"]) == ([{"type": "text", "text": '["a!"]'}], False)
 
 
 @pytest.mark.parametrize("version", VERSIONS)
@@ -370,7 +370,7 @@ def counting(x: int) -> Iterable[int]:
 
 @pytest.mark.parametrize("fn", [counts, counting], ids=["returning a generator", "generator function"])
 async def test_iterable_of_int_tool(fn: Callable[..., Any]) -> None:
-    """``-> Iterable[int]``: one block per item at a legacy version, ``structuredContent`` at 2026-07-28."""
+    """``-> Iterable[int]``: the same text at every version, with ``structuredContent`` at 2026-07-28."""
     registry = Registry()
     registry.register_tool(fn, name="t")
     server = MCPServer(registry=registry)
@@ -380,7 +380,7 @@ async def test_iterable_of_int_tool(fn: Callable[..., Any]) -> None:
     modern = await _handle(server, "tools/call", call, "2026-07-28")
     listed = await _handle(server, "tools/list", {}, "2026-07-28")
 
-    assert legacy["content"] == [{"type": "text", "text": "0"}, {"type": "text", "text": "1"}]
+    assert legacy["content"] == [{"type": "text", "text": "[0,1]"}]
     assert listed["tools"][0]["outputSchema"] == {"type": "array", "items": {"type": "integer"}}
     assert (modern["content"], modern["structuredContent"]) == ([{"type": "text", "text": "[0,1]"}], [0, 1])
 
@@ -754,7 +754,7 @@ GENERATOR_ANNOTATIONS: dict[str, tuple[Callable[..., Any], bool]] = {
 async def test_generator_annotation_decides_output_schema(fn: Callable[..., Any], has_schema: bool) -> None:
     """At 2026-07-28 a generator annotated ``Iterable[T]`` or ``Generator[T, ...]`` gets an output schema.
 
-    Other iterator annotations get none, and the items go out as one content block each.
+    Other iterator annotations get none, and the items go out as the JSON text of a list.
     """
     registry = Registry()
     registry.register_tool(fn, name="t")
@@ -769,4 +769,4 @@ async def test_generator_annotation_decides_output_schema(fn: Callable[..., Any]
     else:
         assert "outputSchema" not in listed["tools"][0]
         assert "structuredContent" not in result
-        assert result["content"] == [{"type": "text", "text": "0"}, {"type": "text", "text": "1"}]
+        assert result["content"] == [{"type": "text", "text": "[0,1]"}]

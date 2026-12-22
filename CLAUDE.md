@@ -28,7 +28,8 @@ In `aiohttp_mcp/`, in the order a request passes them:
 Around them:
 
 - `core.py`: `AiohttpMCP`, the public class with the decorators
-- `protocol/func_metadata.py`: resolves signatures and builds JSON Schema from them
+- `protocol/contract.py`: `Contract`, what the annotations of a function promise: input and output schema, argument validation, the data of a result
+- `protocol/func_metadata.py`: resolves signatures
 - `protocol/context.py`: `Context`, the request context tools use
 - `protocol/models.py`: the MCP models and `VERSION_RULES`
 - `protocol/versions.py`: the fields each version's entities carry
@@ -39,6 +40,7 @@ Around them:
 - Protocol facts come from the MCP specification text, not from issues, PRs or the `mcp` SDK. Quote the section when code or a test depends on it.
 - Behaviour that changes with the served version is a field of `VERSION_RULES`, never a version check. Entity fields that change with it go in `protocol/versions.py`.
 - Admission reads HTTP; nothing in `protocol/` does. `MCPServer` gets the served version as an argument.
+- Annotations decide the data a function receives and a client gets, at every version; the version decides only the packaging (ADR 0005). `Contract` never sees a version.
 - The server keeps no state between requests, at any version (ADR 0003).
 - In SSE mode a response waits for the first message of its request before it opens a stream, at every version (ADR 0002).
 - A callable or annotation either works or is refused at registration with `InvalidSignature`: an allowlist of supported forms, on the signature `resolved_signature` returns (ADR 0004). Nothing else reads annotations; no private pydantic API, no frame inspection.

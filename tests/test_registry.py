@@ -1,14 +1,12 @@
 """Tests for aiohttp_mcp.protocol.registry — tool/resource/prompt registration and execution."""
 
 import logging
-from typing import Any
 
 import pytest
 
 from aiohttp_mcp.protocol.context import Context
 from aiohttp_mcp.protocol.models import (
     GetPromptResult,
-    ImageContent,
     PromptMessage,
     TextContent,
 )
@@ -16,9 +14,7 @@ from aiohttp_mcp.protocol.registry import (
     PromptArgumentError,
     Registry,
     ToolError,
-    _convert_to_content,
     _match_uri,
-    _single_to_content,
 )
 
 # ---------------------------------------------------------------------------
@@ -293,64 +289,3 @@ def test_match_uri_multiple_params() -> None:
 def test_match_uri_no_match() -> None:
     result = _match_uri("data://{name}", "other://foo")
     assert result is None
-
-
-# ---------------------------------------------------------------------------
-# _convert_to_content / _single_to_content helpers
-# ---------------------------------------------------------------------------
-
-
-def test_convert_to_content_text_content_list() -> None:
-    items = [TextContent(text="a"), TextContent(text="b")]
-    result = _convert_to_content(items)
-    assert result == items
-
-
-def test_convert_to_content_image_content_list() -> None:
-    items = [ImageContent(data="abc", mimeType="image/png")]
-    result = _convert_to_content(items)
-    assert result == items
-
-
-def test_convert_to_content_mixed_plain_list() -> None:
-    result = _convert_to_content(["hello", 42])
-    assert len(result) == 2
-    assert isinstance(result[0], TextContent)
-    assert result[0].text == "hello"
-    assert isinstance(result[1], TextContent)
-    assert result[1].text == "42"
-
-
-def test_convert_to_content_single_string() -> None:
-    result = _convert_to_content("hello")
-    assert len(result) == 1
-    assert isinstance(result[0], TextContent)
-    assert result[0].text == "hello"
-
-
-def test_single_to_content_dict() -> None:
-    result = _single_to_content({"key": "value"})
-    assert isinstance(result, TextContent)
-    assert '"key"' in result.text
-    assert '"value"' in result.text
-
-
-def test_single_to_content_arbitrary_object() -> None:
-    class Obj:
-        def __str__(self) -> str:
-            return "custom-repr"
-
-    result = _single_to_content(Obj())
-    assert isinstance(result, TextContent)
-    assert result.text == "custom-repr"
-
-
-def test_single_to_content_text_content_passthrough() -> None:
-    tc = TextContent(text="already")
-    result = _single_to_content(tc)
-    assert result is tc
-
-
-def test_convert_to_content_empty_list() -> None:
-    result: list[Any] = _convert_to_content([])
-    assert result == []

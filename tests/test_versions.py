@@ -413,18 +413,15 @@ async def tree() -> Node:
     return Node(value=1)
 
 
-# Tool, outputSchema at 2026-07-28, legacy text, and the text and structuredContent at 2026-07-28
+# Tool, outputSchema at 2026-07-28, the text at every version, and structuredContent at 2026-07-28
 NON_OBJECT_TOOLS = [
-    pytest.param(maybe_count, MAYBE_COUNT_SCHEMA, ["None"], ["null"], None, id="none"),
-    pytest.param(count, {"type": "integer"}, ["3"], ["3"], 3, id="int"),
-    pytest.param(
-        tags, {"items": {"type": "string"}, "type": "array"}, ["a", "b"], ['["a","b"]'], ["a", "b"], id="list"
-    ),
+    pytest.param(maybe_count, MAYBE_COUNT_SCHEMA, "null", None, id="none"),
+    pytest.param(count, {"type": "integer"}, "3", 3, id="int"),
+    pytest.param(tags, {"items": {"type": "string"}, "type": "array"}, '["a","b"]', ["a", "b"], id="list"),
     pytest.param(
         tree,
         NODE_SCHEMA,
-        ['{"value":1,"children":[]}'],
-        ['{"value":1,"children":[]}'],
+        '{"value":1,"children":[]}',
         {"value": 1, "children": []},
         id="recursive-model",
     ),
@@ -432,12 +429,11 @@ NON_OBJECT_TOOLS = [
 
 
 @pytest.mark.parametrize("version", ALL_VERSIONS)
-@pytest.mark.parametrize(("fn", "schema", "legacy_text", "modern_text", "structured"), NON_OBJECT_TOOLS)
+@pytest.mark.parametrize(("fn", "schema", "text", "structured"), NON_OBJECT_TOOLS)
 async def test_non_object_return_is_structured_content_only_at_2026_07_28(
     fn: Callable[[], Awaitable[Any]],
     schema: dict[str, Any],
-    legacy_text: list[str],
-    modern_text: list[str],
+    text: str,
     structured: Any,
     version: str,
 ) -> None:
@@ -448,12 +444,11 @@ async def test_non_object_return_is_structured_content_only_at_2026_07_28(
     tools = await server._dispatch("tools/list", {}, version)
     result = await server._dispatch("tools/call", {"name": "tool", "arguments": {}}, version)
 
+    expected: dict[str, Any] = {"content": [{"type": "text", "text": text}], "isError": False}
     if version == "2026-07-28":
-        expected = {"content": [{"type": "text", "text": t} for t in modern_text], "structuredContent": structured}
-        assert (tools["tools"][0].get("outputSchema"), result) == (schema, {**expected, "isError": False})
-    else:
-        expected = {"content": [{"type": "text", "text": t} for t in legacy_text], "isError": False}
-        assert (tools["tools"][0].get("outputSchema"), result) == (None, expected)
+        expected["structuredContent"] = structured
+    published = schema if version == "2026-07-28" else None
+    assert (tools["tools"][0].get("outputSchema"), result) == (published, expected)
 
 
 # ---------------------------------------------------------------------------
