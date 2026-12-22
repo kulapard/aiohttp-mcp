@@ -39,7 +39,7 @@ def subapp(allowed_origins: Sequence[str] | None = None) -> web.Application:
 
 
 def custom_handler(allowed_origins: Sequence[str] | None = None) -> web.Application:
-    """An application whose own handler calls AppBuilder.streamable_http_handler, as CLAUDE.md shows for auth."""
+    """An application whose own handler calls AppBuilder.streamable_http_handler, as README.md shows for auth."""
     app_builder = AppBuilder(mcp=AiohttpMCP(), path=PATH, allowed_origins=allowed_origins)
     app = web.Application()
     app_builder.setup_routes(app, path="/unused")
