@@ -86,7 +86,7 @@ class Contract:
     json_types: dict[str, frozenset[str]]
     # The JSON Schema of the serialized return value, whatever its root; None if there is nothing to describe
     output_schema: dict[str, Any] | None
-    # The adapter of the return type; of Any if that is text or unknown
+    # The adapter of the return type; of Any without an output schema
     output_adapter: TypeAdapter[Any]
     # The return type is a content block, or a list, sequence or union that holds one
     returns_blocks: bool
@@ -130,9 +130,9 @@ class Contract:
     def result(self, value: Any) -> Result:
         """What the function returned, as a client gets it; raises if it does not match the output schema.
 
-        With an output schema the value is data: validated and serialized as the return type declares it. Without one,
-        content blocks go out as they are, and anything else as text. A field the return type does not declare stays
-        out in either case.
+        With an output schema the value is data: validated and serialized as the return type declares it, so a field
+        the type does not declare stays out. Without one no value is wrong, and nothing is left out: a model declared
+        next to a content block goes out with every field it has (#239).
         """
         if self.output_schema is not None:
             data = self._validated(value)
@@ -143,10 +143,8 @@ class Contract:
         if isinstance(value, list | tuple) and (
             self.returns_blocks or any(isinstance(item, _CONTENT_TYPES) for item in value)
         ):
-            if all(isinstance(item, _CONTENT_TYPES) for item in value):
-                return Result(list(value))
-            return Result([_block(item, data) for item, data in zip(value, self._serialized(value), strict=True)])
-        return Result([value if isinstance(value, _CONTENT_TYPES) else _block(value, self._serialized(value))])
+            return Result([_block(item) for item in value])
+        return Result([_block(value)])
 
     def _validated(self, value: Any) -> Any:
         """``value`` checked against the return type and converted to what JSON holds.
@@ -163,21 +161,16 @@ class Contract:
             warnings.simplefilter("error")
             return self.output_adapter.dump_python(validated, mode="json", by_alias=True)
 
-    def _serialized(self, value: Any) -> Any:
-        """``value`` converted to what JSON holds, for a function without a schema: no value is wrong.
 
-        A value outside the return type goes out by what it is, and an object pydantic cannot serialize as its
-        ``str()``.
-        """
-        with contextlib.suppress(Exception):
-            return self._validated(value)
-        return self.output_adapter.dump_python(value, mode="json", by_alias=True, fallback=str, warnings=False)
+def _block(value: Any) -> Content:
+    """The content block for a value no schema describes: a block or text as it is, anything else as its JSON.
 
-
-def _block(value: Any, data: Any) -> Content:
-    """The content block for ``value``, which JSON holds as ``data``: a block as it is, text as it is, or JSON."""
+    The value goes out by what it is, whatever the return type says, and an object pydantic cannot serialize as its
+    ``str()``.
+    """
     if isinstance(value, _CONTENT_TYPES):
         return value
+    data = _ANY.dump_python(value, mode="json", by_alias=True, fallback=str)
     return TextContent(text=data if isinstance(value, str | bytes) else _json(data))
 
 
@@ -223,7 +216,7 @@ def _output(signature: inspect.Signature, label: str) -> tuple[dict[str, Any] | 
         )
         return text
     if _returns_content_blocks(declared, adapter.core_schema):
-        return None, adapter, True
+        return None, _ANY, True
     # A text-like type the annotation does not show, such as a generic alias of str
     if not isinstance(declared, type) and _is_text_like_core_schema(adapter.core_schema):
         return text

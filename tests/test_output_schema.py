@@ -1218,11 +1218,6 @@ INTERNAL = Internal(name="a", secret="s")
         pytest.param(Public | None, INTERNAL, '{"name":"a"}', id="optional-model"),
         pytest.param(list[Public], [INTERNAL], '[{"name":"a"}]', id="list-of-models"),
         pytest.param(dict[str, Public], {"x": INTERNAL}, '{"x":{"name":"a"}}', id="dict-of-models"),
-        # Declared next to a content block, so without an output schema
-        pytest.param(Public | TextContent, INTERNAL, '{"name":"a"}', id="model-or-block"),
-        pytest.param(list[Public | TextContent], [INTERNAL], '{"name":"a"}', id="list-of-models-or-blocks"),
-        pytest.param(Iterable[Public | TextContent], [INTERNAL], '{"name":"a"}', id="iterable-of-models-or-blocks"),
-        pytest.param(list[Public] | TextContent, [INTERNAL], '{"name":"a"}', id="models-or-block"),
     ],
 )
 async def test_field_the_annotation_does_not_declare_stays_out(
@@ -1239,6 +1234,29 @@ async def test_field_the_annotation_does_not_declare_stays_out(
 
     content = result["content"] if isinstance(result, dict) else result
     assert content == [TextContent(text=text)]
+
+
+@pytest.mark.parametrize(
+    ("annotation", "value", "content"),
+    [
+        # The documented limit: next to a content block a model has no schema, so no field is left out (#239)
+        pytest.param(Public | TextContent, INTERNAL, ['{"name":"a","secret":"s"}'], id="model-or-block"),
+        pytest.param(list[TextContent], [HI, Public(name="a")], ["hi", '{"name":"a"}'], id="model-in-a-list-of-blocks"),
+        pytest.param(TextContent, Public(name="a"), ['{"name":"a"}'], id="model-for-a-block"),
+        pytest.param(int | TextContent, "42", ["42"], id="str-for-an-int"),
+    ],
+)
+async def test_value_of_a_tool_that_returns_blocks_goes_out_by_what_it_is(
+    annotation: Any, value: Any, content: list[str]
+) -> None:
+    def tool_fn() -> Any:
+        return value
+
+    tool_fn.__annotations__["return"] = annotation
+    mcp = AiohttpMCP()
+    mcp.add_tool(tool_fn, name="tool")
+
+    assert await mcp.call_tool("tool", {}) == [TextContent(text=text) for text in content]
 
 
 async def test_block_in_a_nested_list_is_data() -> None:
