@@ -433,7 +433,9 @@ class Registry:
             logger.warning("Prompt '%s' is already registered, overwriting", prompt_name)
 
         ctx_kwarg = find_context_kwarg(signature)
-        contract = Contract.of(fn, signature, label, skip_names=(ctx_kwarg,) if ctx_kwarg else ())
+        contract = Contract.of(
+            fn, signature, label, (ctx_kwarg,) if ctx_kwarg else (), ready=(PromptMessage, GetPromptResult)
+        )
         _check_argument_names(contract, [p for p in signature.parameters.values() if p.name != ctx_kwarg], label)
 
         self._prompts[prompt_name] = PromptDef(
@@ -479,10 +481,9 @@ class Registry:
         value = await call_awaiting(pd.fn, converted | _context_argument(pd.context_kwarg))
 
         checked = pd.contract.checked(value)
-        if isinstance(checked, GetPromptResult):
-            return checked
-        if isinstance(checked, list) and _are_messages(checked, pd.contract.output_schema):
-            return GetPromptResult(messages=checked)
+        # With an output schema the value is data, whatever class it has
+        if pd.contract.output_schema is None and (ready := _ready_prompt(checked)):
+            return ready
         return GetPromptResult(
             messages=[PromptMessage(role="user", content=block) for block in pd.contract.content(checked)]
         )
@@ -503,25 +504,24 @@ def _context_argument(name: str | None) -> dict[str, Any]:
         return {name: Context()}
 
 
-def _are_messages(items: list[Any], output_schema: dict[str, Any] | None) -> bool:
-    """Whether a list a prompt returned is its messages, not data.
+def _ready_prompt(value: Any) -> GetPromptResult | None:
+    """The result a prompt returned ready: whole, or as its messages, also as dicts. None for any other value."""
+    if isinstance(value, GetPromptResult):
+        return value
+    messages = [value] if isinstance(value, PromptMessage) else value
+    if isinstance(messages, list | tuple) and all(map(_is_message, messages)):
+        return GetPromptResult(messages=list(messages))
+    return None
 
-    The return type decides: only without an output schema is a dict with the keys of a message one, and an empty
-    list no messages, unless the schema is of ``PromptMessage``.
-    """
-    if output_schema is not None and not items:
-        return PromptMessage.__name__ in output_schema.get("$defs", {})
-    return all(
-        isinstance(item, PromptMessage)
-        or (output_schema is None and isinstance(item, dict) and {"role", "content"} <= item.keys())
-        for item in items
-    )
+
+def _is_message(item: Any) -> bool:
+    return isinstance(item, PromptMessage) or (isinstance(item, dict) and {"role", "content"} <= item.keys())
 
 
 def _check_argument_names(contract: Contract, parameters: Iterable[inspect.Parameter], label: str) -> None:
     """Refuse a parameter with an alias: a client knows it by the name in the URI or in the prompt's arguments."""
     for p in parameters:
-        if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY) and p.name not in contract.json_types:
+        if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY) and contract.hides_name(p.name):
             raise InvalidSignature(f"{label} parameter {p.name} has an alias, but a client sends it as {p.name!r}")
 
 

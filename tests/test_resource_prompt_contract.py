@@ -2,10 +2,12 @@
 
 import base64
 import datetime
+from collections.abc import Sequence
 from typing import Annotated, Any, NewType
 
 import pytest
-from pydantic import AfterValidator, BaseModel, Field, Json
+from pydantic import AfterValidator, AliasChoices, BaseModel, Field, Json
+from pydantic.json_schema import SkipJsonSchema
 from typing_extensions import TypedDict
 
 from aiohttp_mcp.protocol.context import Context
@@ -20,6 +22,7 @@ from aiohttp_mcp.protocol.models import (
     JSONRPCRequest,
     PromptMessage,
     TextContent,
+    TextResourceContents,
 )
 from aiohttp_mcp.protocol.registry import Registry
 from aiohttp_mcp.protocol.server import MCPServer
@@ -180,12 +183,21 @@ def test_parameter_of_a_type_pydantic_does_not_know_is_refused(variadic: bool) -
         registry.register_prompt(fn, name="p")
 
 
-@pytest.mark.parametrize("alias", ["alias", "validation_alias"])
-def test_parameter_with_an_alias_is_refused(alias: str) -> None:
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"alias": "other"},
+        {"validation_alias": "other"},
+        {"alias": "other", "validation_alias": "x"},
+        {"validation_alias": AliasChoices("x", "other")},
+        # The name of another parameter, whose value it would take without checking it
+        {"alias": "y", "gt": 10},
+    ],
+)
+def test_parameter_with_an_alias_is_refused(options: dict[str, Any]) -> None:
     """The URI and the prompt's arguments name the parameter, and the alias would hide it (review of PR #254)."""
-    options: dict[str, Any] = {alias: "other"}
 
-    def fn(x: int) -> int:
+    def fn(x: int, y: Annotated[int, Field(alias="x")] = 0) -> int:
         return x
 
     fn.__annotations__["x"] = Annotated[int, Field(**options)]
@@ -195,6 +207,22 @@ def test_parameter_with_an_alias_is_refused(alias: str) -> None:
         registry.register_resource(fn, uri="r://{x}")
     with pytest.raises(InvalidSignature, match="parameter x has an alias"):
         registry.register_prompt(fn, name="p")
+
+
+async def test_parameter_named_as_a_method_of_the_model_or_without_a_schema_is_accepted() -> None:
+    def fn(json: int, x: SkipJsonSchema[int]) -> str:
+        return repr((json, x))
+
+    registry = Registry()
+    registry.register_resource(fn, uri="r://{json}/{x}")
+    registry.register_prompt(fn, name="p")
+
+    [contents] = await registry.read_resource("r://1/2")
+    result = await registry.get_prompt("p", {"json": "1", "x": "2"})
+
+    assert isinstance(contents, TextResourceContents)
+    assert contents.text == "(1, 2)"
+    assert result.messages[0].content == TextContent(text="(1, 2)")
 
 
 async def test_context_is_not_an_argument_that_kwargs_collect() -> None:
@@ -312,6 +340,9 @@ MESSAGE = PromptMessage(role="assistant", content=HI)
         pytest.param(Any, [MESSAGE.model_dump(by_alias=True)], [MESSAGE], id="messages-as-dicts"),
         pytest.param(Any, [], [], id="no-messages"),
         pytest.param(list[PromptMessage], [], [], id="no-declared-messages"),
+        pytest.param(str | list[PromptMessage], [MESSAGE], [MESSAGE], id="string-or-messages"),
+        pytest.param(Sequence[PromptMessage], (MESSAGE,), [MESSAGE], id="sequence-of-messages"),
+        pytest.param(PromptMessage, MESSAGE, [MESSAGE], id="one-message"),
         pytest.param(list[PromptMessage], [MESSAGE.model_dump(by_alias=True)], [MESSAGE], id="dicts-for-messages"),
         pytest.param(list[str], [], [PromptMessage(role="user", content=TextContent(text="[]"))], id="no-strings"),
         pytest.param(ImageContent, IMAGE, [PromptMessage(role="user", content=IMAGE)], id="block"),
@@ -352,6 +383,33 @@ async def test_data_with_the_keys_of_a_message_is_data(version: str) -> None:
 
     text = '[{"role":"manager","content":"hi"}]'
     assert result["messages"] == [{"role": "user", "content": {"type": "text", "text": text}}]
+
+
+class InternalPrompt(GetPromptResult):
+    secret: str = "s"
+
+
+class Wrapper(BaseModel):
+    message: PromptMessage
+
+
+@pytest.mark.parametrize(
+    ("annotation", "value", "text"),
+    [
+        pytest.param(BaseModel, InternalPrompt(messages=[MESSAGE]), "{}", id="prompt-result-for-a-model"),
+        pytest.param(list[BaseModel], [MESSAGE], "[{}]", id="message-for-a-model"),
+        pytest.param(list[Wrapper], [], "[]", id="no-models-that-hold-a-message"),
+        pytest.param(list[GetPromptResult], [], "[]", id="no-prompt-results"),
+    ],
+)
+async def test_messages_a_prompt_does_not_declare_are_data(annotation: Any, value: Any, text: str) -> None:
+    """The return type tells messages from data, not the value (review of PR #254)."""
+    registry = Registry()
+    registry.register_prompt(_returning(annotation, value), name="p")
+
+    result = await registry.get_prompt("p")
+
+    assert result.messages == [PromptMessage(role="user", content=TextContent(text=text))]
 
 
 async def test_messages_that_do_not_match_the_annotation_are_an_error() -> None:
