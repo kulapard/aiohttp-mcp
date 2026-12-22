@@ -10,7 +10,7 @@ import logging
 import warnings
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
-from typing import Annotated, Any
+from typing import Annotated, Any, get_args, get_origin
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, WithJsonSchema, create_model
 from pydantic.errors import PydanticUndefinedAnnotation
@@ -178,19 +178,25 @@ def _json(data: Any) -> str:
 
 # -- The return type -------------------------------------------------------
 
+# Return types whose structuredContent would only repeat the text
+_TEXT_TYPES = (str, bytes, None, type(None), Any)
 # Marks what _KindGenerator finds in a schema it generates only to be read here, never published
 _KIND = "x-aiohttp-mcp-kind"
 
 
 class _KindGenerator(GenerateJsonSchema):
-    """Marks the schemas of content blocks and of the types that JSON text alone describes.
+    """Marks the schemas of content blocks, of other models and of the types in ``_TEXT_TYPES``.
 
     pydantic has then read through every alias, ``Annotated`` and forward reference, in the way it validates.
     """
 
+    def ser_schema(self, schema: Any) -> dict[str, Any] | None:
+        """No serializer counts: a type that only goes out as a string is not text."""
+        return None
+
     def model_schema(self, schema: Any) -> dict[str, Any]:
-        json_schema = super().model_schema(schema)
-        return {**json_schema, _KIND: "block"} if issubclass(schema["cls"], _CONTENT_TYPES) else json_schema
+        kind = "block" if issubclass(schema["cls"], _CONTENT_TYPES) else "data"
+        return {**super().model_schema(schema), _KIND: kind}
 
     def str_schema(self, schema: Any) -> dict[str, Any]:
         return {**super().str_schema(schema), _KIND: "text"}
@@ -216,13 +222,14 @@ def _output(signature: inspect.Signature, label: str) -> tuple[dict[str, Any] | 
     """
     no_schema = None, _ANY, False
     annotation = signature.return_annotation
-    if annotation is inspect.Parameter.empty:
+    declared = get_args(annotation)[0] if get_origin(annotation) is Annotated else annotation
+    if annotation is inspect.Parameter.empty or declared in _TEXT_TYPES:
         return no_schema
     try:
         adapter = TypeAdapter[Any](annotation)
         adapter.rebuild()  # builds what is deferred, and raises for a name a type leaves undefined
-        marked = adapter.json_schema(mode="serialization", schema_generator=_KindGenerator)
         schema = adapter.json_schema(mode="serialization")
+        kind = _kind(declared, adapter)
     except PydanticUndefinedAnnotation as e:
         raise InvalidSignature(
             f"{label} return annotation names a type whose annotation does not resolve: {e.message}"
@@ -232,11 +239,24 @@ def _output(signature: inspect.Signature, label: str) -> tuple[dict[str, Any] | 
             "Could not generate outputSchema for %s with return annotation %r", label, annotation, exc_info=True
         )
         return no_schema
+    if kind == "data":
+        return schema, adapter, False
+    return None, _ANY, kind == "block"
+
+
+def _kind(declared: Any, adapter: TypeAdapter[Any]) -> str:
+    """Whether a return type is a ``block``, ``text`` that JSON would only repeat, or ``data`` to describe.
+
+    A class decides by itself; pydantic reads through anything else, such as a union, a list or a type alias.
+    """
+    if isinstance(declared, type):
+        return "block" if issubclass(declared, _CONTENT_TYPES) else "data"
+    marked = adapter.json_schema(mode="serialization", schema_generator=_KindGenerator)
     if _holds_block(marked):
-        return None, _ANY, True
-    if _followed(marked, marked, set()).get(_KIND) == "text":
-        return no_schema
-    return schema, adapter, False
+        return "block"
+    root = _followed(marked, marked, set())
+    # A type pydantic reads as a string of a format, such as Path, is not text; bytes have the format binary
+    return "text" if root.get(_KIND) == "text" and root.get("format", "binary") == "binary" else "data"
 
 
 def _followed(schema: dict[str, Any], root: dict[str, Any], seen: set[str]) -> dict[str, Any]:
@@ -260,6 +280,8 @@ def _holds_block(root: dict[str, Any]) -> bool:
         schema = _followed(part, root, seen)
         if schema.get(_KIND) == "block":
             return True
+        if schema.get(_KIND) == "data":  # the blocks in a RootModel are its data
+            continue
         for keyword in ("anyOf", "oneOf", "prefixItems"):
             pending.extend(schema.get(keyword, ()))
         pending.append(schema.get("items"))

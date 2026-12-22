@@ -8,9 +8,10 @@ import inspect
 import json
 import logging
 import math
+import pathlib
 import sys
 from collections.abc import Callable, Iterable, Sequence
-from typing import Annotated, Any, Literal, TypedDict, cast
+from typing import Annotated, Any, Literal, NewType, TypedDict, cast
 
 import pytest
 import typing_extensions
@@ -19,6 +20,8 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    PlainSerializer,
+    RootModel,
     WithJsonSchema,
     field_serializer,
     model_validator,
@@ -898,6 +901,33 @@ def day() -> datetime.date:
     return datetime.date(2027, 1, 1)
 
 
+PathId = NewType("PathId", pathlib.PurePosixPath)
+Shout = Annotated[int, PlainSerializer(lambda n: "HI" + "!" * n, return_type=str)]
+
+
+class Label(RootModel[str]):
+    pass
+
+
+# Types that only go out as a string: they keep their schema, and their serializer is used
+
+
+def path() -> pathlib.PurePosixPath:
+    return pathlib.PurePosixPath("/a")
+
+
+def path_id() -> PathId:
+    return PathId(pathlib.PurePosixPath("/a"))
+
+
+def shout() -> Shout:
+    return 1
+
+
+def label() -> Label:
+    return Label("hi")
+
+
 # Tool, arguments, outputSchema and structuredContent at 2026-07-28, and the JSON text at every version
 NON_OBJECT_RESULTS = [
     pytest.param(maybe_count, {}, MAYBE_COUNT_SCHEMA, None, "null", id="none"),
@@ -908,6 +938,10 @@ NON_OBJECT_RESULTS = [
     pytest.param(maybe_name, {}, {"anyOf": [{"type": "string"}, {"type": "null"}]}, "hi", '"hi"', id="optional-str"),
     pytest.param(choice, {}, {"enum": ["a", "b"], "type": "string"}, "a", '"a"', id="literal"),
     pytest.param(color, {}, {"enum": ["red"], "title": "Color", "type": "string"}, "red", '"red"', id="str-enum"),
+    pytest.param(path, {}, {"format": "path", "type": "string"}, "/a", '"/a"', id="path"),
+    pytest.param(path_id, {}, {"format": "path", "type": "string"}, "/a", '"/a"', id="new-type-of-path"),
+    pytest.param(shout, {}, {"type": "string"}, "HI!", '"HI!"', id="serializer-to-str"),
+    pytest.param(label, {}, {"title": "Label", "type": "string"}, "hi", '"hi"', id="root-model-of-str"),
     pytest.param(day, {}, {"format": "date", "type": "string"}, "2027-01-01", '"2027-01-01"', id="date"),
 ]
 
@@ -957,7 +991,10 @@ TEXT_LIKE_RETURNS = [
     pytest.param(type(None), None, "null", id="none-type"),
     pytest.param(Any, 3, "3", id="any"),
 ]
-TEXT_LIKE_RETURNS += [pytest.param(typing_extensions.TypeAliasType("Text", str), "hi", "hi", id="extensions-alias")]
+TEXT_LIKE_RETURNS += [
+    pytest.param(typing_extensions.TypeAliasType("Text", str), "hi", "hi", id="extensions-alias"),
+    pytest.param(typing_extensions.TypeAliasType("Raw", bytes), b"hi", "hi", id="alias-of-bytes"),
+]
 if sys.version_info >= (3, 12):
     TEXT_LIKE_RETURNS += [
         pytest.param(TypeAliasType("Text", Annotated[str, "note"]), "hi", "hi", id="type-alias"),
@@ -1081,6 +1118,22 @@ class Note(BaseModel):
     body: TextContent
 
 
+class Blocks(RootModel[list[TextContent]]):
+    pass
+
+
+async def test_root_model_of_content_blocks_is_data() -> None:
+    mcp = AiohttpMCP()
+
+    @mcp.tool()
+    def blocks() -> Blocks | None:
+        return Blocks([HI])
+
+    result = await mcp.call_tool("blocks", {}, version="2026-07-28")
+
+    assert result["structuredContent"][0]["text"] == "hi"
+
+
 def nested_items_schema(levels: int) -> dict[str, Any]:
     schema: dict[str, Any] = {}
     for _ in range(levels):
@@ -1111,6 +1164,7 @@ async def test_hand_written_output_schema_is_published_as_it_is(schema: dict[str
     [
         pytest.param(dict[str, TextContent], {"note": HI}, id="dict"),
         pytest.param(Note, Note(body=HI), id="model-field"),
+        pytest.param(dict[str, Blocks], {"notes": Blocks([HI])}, id="root-model-in-a-dict"),
     ],
 )
 async def test_content_block_inside_an_object_keeps_its_object_schema(annotation: Any, value: Any) -> None:

@@ -14,7 +14,7 @@ Now a function with an output schema has its result validated and serialized by 
 
 - **Keep legacy results as they were** (#92, #101: "Legacy versions do not change", one text block per item of a list). Rejected: the served version then decides which fields leave the server. One block per item came from FastMCP; the specification does not ask for it.
 - **Wrap non-object results as `{"result": ...}` to publish a schema at 2025-06-18 and 2025-11-25**, as FastMCP does. Rejected in #92 and still: the same tool would describe two different values.
-- **Read the return type a second time to find content blocks**, through its annotation and pydantic's core schema, as before. Rejected: each spelling of a type (an alias, a generic alias, a validator) needed one of the two walks. A `GenerateJsonSchema` subclass, pydantic's documented extension point, marks the blocks in the schema pydantic builds anyway.
+- **Read the return type a second time to find content blocks**, through its annotation and pydantic's core schema, as before. Rejected: each spelling of a type (an alias, a generic alias, a validator) needed one of the two walks. A `GenerateJsonSchema` subclass, pydantic's documented extension point, marks the blocks in a schema pydantic builds, for every return type that is not a class; a class decides by itself. It ignores serializers: a type that only goes out as a string, such as `Path`, keeps its schema.
 
 ## Consequences
 
