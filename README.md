@@ -249,7 +249,7 @@ async def my_tool(query: str, ctx: Context) -> str:
 **Context capabilities:**
 
 - `ctx.request` — aiohttp `Request` (headers, cookies, client IP)
-- `ctx.app` — aiohttp `Application` for shared state (`ctx.app[db_pool]`, with the key the application stored it under; see [Tools with Shared Resources](#tools-with-shared-resources))
+- `ctx.app` — aiohttp `Application` for shared state (`ctx.app[db_pool]`, with the key the application stored it under; see [Tools with Shared Resources](#tools-with-shared-resources)). Under `setup_mcp_subapp()` it is the MCP sub-application: read what the parent application holds as [`ctx.request.config_dict[db_pool]`](#resources-of-a-parent-application)
 - `ctx.request_id` — JSON-RPC request ID
 - `ctx.protocol_version` — MCP protocol version the request is served at
 - `await ctx.log(level, msg)` / `info(msg)` / `debug()` / `warning()` / `error()` — send log to client; `log()` takes any of the eight log levels (`debug` to `emergency`) and raises `ValueError` for another; for the messages a 2026-07-28 request gets, see [Protocol 2026-07-28](#protocol-2026-07-28)
@@ -369,7 +369,7 @@ Tools read the verified user as `ctx.request["user_id"]`, which only this handle
 
 ### Tools with Shared Resources
 
-A tool that uses a database, an HTTP client or another resource gets it from the application whose router serves the MCP path, such as one from `build_mcp_app()` or the one in [Authentication](#authentication): create it once in `app.cleanup_ctx`, store it under a `web.AppKey`, and read it as `ctx.app[...]` with that key. For the order in which a shutdown cancels tools and closes resources, see [Shutdown](#shutdown). [`examples/server_context.py`](https://github.com/kulapard/aiohttp-mcp/blob/master/examples/server_context.py) sets up a stand-in database pool, API client and configuration in `cleanup_ctx` and reads them in tools.
+A tool that uses a database, an HTTP client or another resource gets it from the application whose router serves the MCP path, such as one from `build_mcp_app()` or the one in [Authentication](#authentication): create it once in `app.cleanup_ctx`, store it under a `web.AppKey`, and read it as `ctx.app[...]` with that key. Under `setup_mcp_subapp()` the resource belongs to the parent application and is read another way: see [Resources of a Parent Application](#resources-of-a-parent-application). For the order in which a shutdown cancels tools and closes resources, see [Shutdown](#shutdown). [`examples/server_context.py`](https://github.com/kulapard/aiohttp-mcp/blob/master/examples/server_context.py) sets up a stand-in database pool, API client and configuration in `cleanup_ctx` and reads them in tools.
 
 State that must outlive a call goes into that store, keyed by the identity that authentication verified for the request, such as the user that `authenticated_handler` records: the server keeps nothing between requests (see [No Sessions](#no-sessions)). Never key it by a header the client chooses, such as `X-User-ID`: any client can set it to any user. A write that must finish even when the client cancels the request goes under `asyncio.shield()` (see [Cancellation](#cancellation)).
 
@@ -444,6 +444,44 @@ async def latest_version(package: str, ctx: Context) -> str:
 
 app = build_mcp_app(mcp, path="/mcp")
 app.cleanup_ctx.append(http_client)
+web.run_app(app)
+```
+
+#### Resources of a Parent Application
+
+`ctx.app` is the application whose router serves the MCP path. Under `setup_mcp_subapp()` that is the MCP sub-application, not the parent you pass in, so `ctx.app[key]` raises `KeyError` for a resource that the parent's `cleanup_ctx` creates. Read it as `ctx.request.config_dict[key]`: aiohttp looks the key up in the MCP sub-application first, then in its parents. The PyPI tool above, in an existing application:
+
+```python
+from collections.abc import AsyncIterator
+
+import aiohttp
+from aiohttp import web
+
+from aiohttp_mcp import AiohttpMCP, Context, setup_mcp_subapp
+
+mcp = AiohttpMCP()
+http_session = web.AppKey("http_session", aiohttp.ClientSession)
+
+
+async def http_client(app: web.Application) -> AsyncIterator[None]:
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+        app[http_session] = session
+        yield
+
+
+@mcp.tool()
+async def latest_version(package: str, ctx: Context) -> str:
+    """Return the latest version of a package on PyPI."""
+    session = ctx.request.config_dict[http_session]
+    async with session.get(f"https://pypi.org/pypi/{package}/json") as response:
+        response.raise_for_status()
+        data = await response.json()
+    return str(data["info"]["version"])
+
+
+app = web.Application()
+app.cleanup_ctx.append(http_client)
+setup_mcp_subapp(app, mcp, prefix="/mcp")
 web.run_app(app)
 ```
 
@@ -553,7 +591,7 @@ A client of protocol 2025-03-26 (see [Protocol 2026-07-28](#protocol-2026-07-28)
 
 - **Sessions:** stateful mode is removed, with no deprecation period. Drop `stateless` from `build_mcp_app()`, `setup_mcp_subapp()` and `AppBuilder`, and `event_store` from `AiohttpMCP`, and stop importing `EventStore`; the 1.0 release candidates' `session_idle_timeout` and `InMemoryEventStore` are gone too. Passing them raises `TypeError`, importing them `ImportError`. In 0.7.x the Streamable HTTP transport was stateful unless given `stateless=True`, so an application that chose it without that argument loses its sessions as well: no `Mcp-Session-Id`, no `GET` stream, no `DELETE` and no `Last-Event-ID` (see [No Sessions](#no-sessions) and [HTTP Methods](#http-methods)).
 - **Transport:** Streamable HTTP is the only transport: `transport_mode`, `TransportMode`, `AppBuilder.sse_handler` and `AppBuilder.message_handler` are gone. 0.7.x served the HTTP+SSE transport by default (`TransportMode.SSE`), so an application that took the default now serves Streamable HTTP at the same path, and its clients must use Streamable HTTP.
-- **Context:** `ctx.request_context` is gone. Read the aiohttp request as `ctx.request` instead of `ctx.request_context.request`, and shared state as `ctx.app["x"]`, set up in `app.cleanup_ctx`, instead of `ctx.request_context.lifespan_context.x` from the removed `lifespan` (see [Context Access](#context-access)). A tool that still reads `ctx.request_context` fails when it is called, not when the application starts. `Context` takes no type parameters.
+- **Context:** `ctx.request_context` is gone. Read the aiohttp request as `ctx.request` instead of `ctx.request_context.request`, and shared state as `ctx.app["x"]`, set up in `app.cleanup_ctx`, instead of `ctx.request_context.lifespan_context.x` from the removed `lifespan` (see [Context Access](#context-access)). With `setup_mcp_subapp()`, read what the parent application sets up as `ctx.request.config_dict["x"]` (see [Resources of a Parent Application](#resources-of-a-parent-application)). A tool that still reads `ctx.request_context` fails when it is called, not when the application starts. `Context` takes no type parameters.
 - **API:** `build_mcp_app()` and `setup_mcp_subapp()` take the `AiohttpMCP` as `mcp=` instead of `mcp_registry=`. `AiohttpMCP` no longer takes `log_level`, and takes only `name`, `instructions` and `debug` positionally: pass `warn_on_duplicate_resources`, `warn_on_duplicate_tools` and `warn_on_duplicate_prompts` by keyword, since a call with four or more positional arguments raises `TypeError`. `mcp.tool()` and `mcp.add_tool()` no longer take `meta` or `structured_output`: a tool's `outputSchema` follows its return annotation (see [Structured Return Types](#structured-return-types)). The `aiohttp_mcp.types` module is gone: import `Context` and the models from `aiohttp_mcp`, or from `aiohttp_mcp.protocol.models`. `AiohttpMCP.completion()` and `AiohttpMCP.custom_route()` are gone, and `add_resource(fn, uri, **kwargs)` and `add_prompt(fn, **kwargs)` take the function instead of a FastMCP object.
 - **Browser clients:** a request whose `Origin` is not `http` or `https` on `localhost`, `127.0.0.1` or `[::1]` gets `403 Forbidden` unless `allowed_origins` lists it (see [Allowed Origins](#allowed-origins)).
 - **Custom handlers:** an application that routes to `AppBuilder.streamable_http_handler` from its own handler calls `app_builder.end_requests_on_shutdown(app)` (see [Shutdown](#shutdown)).

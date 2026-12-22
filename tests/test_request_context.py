@@ -11,8 +11,10 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-from aiohttp_mcp import AiohttpMCP, Context, build_mcp_app
+from aiohttp_mcp import AiohttpMCP, Context, build_mcp_app, setup_mcp_subapp
 from aiohttp_mcp.protocol.models import TextContent
+
+from .utils import rpc_headers
 
 logger = logging.getLogger(__name__)
 
@@ -264,6 +266,32 @@ class TestAppContextAccess:
 
         async with client_app.get("/mcp", headers=headers) as resp:
             assert resp.status in (200, 400, 405, 406)
+
+    async def test_parent_state_under_setup_mcp_subapp(self) -> None:
+        """State of the parent is read through config_dict; ctx.app is the sub-application (#228)."""
+        key = web.AppKey("resource", str)
+        mcp = AiohttpMCP()
+
+        @mcp.tool()
+        async def read_resource(ctx: Context) -> str:
+            assert ctx.request is not None
+            assert key not in ctx.app
+            return ctx.request.config_dict[key]
+
+        async def resource(app: web.Application) -> AsyncIterator[None]:
+            app[key] = "parent resource"
+            yield
+
+        parent = web.Application()
+        parent.cleanup_ctx.append(resource)
+        setup_mcp_subapp(parent, mcp, prefix="/mcp")
+        message = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "read_resource"}}
+
+        async with TestClient(TestServer(parent)) as client:
+            async with client.post("/mcp", json=message, headers=rpc_headers("2025-11-25", message)) as resp:
+                result = (await resp.json())["result"]
+
+        assert result == {"content": [{"type": "text", "text": "parent resource"}], "isError": False}
 
 
 class TestAuthenticationPatterns:
