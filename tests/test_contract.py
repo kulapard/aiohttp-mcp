@@ -229,7 +229,7 @@ async def test_x_mcp_header_is_refused_until_it_is_supported(fn: Callable[..., N
     the server "MUST validate that encoded header values [...] match the corresponding values in the request body"
     (2026-07-28, Streamable HTTP, Server Behavior for Custom Headers)."""
     with pytest.raises(InvalidSignature) as error:
-        contract(fn)
+        AiohttpMCP().add_tool(fn)
 
     assert str(error.value) == (
         f"Parameter {parameter} of {fn.__name__} has x-mcp-header in its input schema, which is not supported"
@@ -239,7 +239,11 @@ async def test_x_mcp_header_is_refused_until_it_is_supported(fn: Callable[..., N
 async def test_recursive_model_without_x_mcp_header_is_accepted() -> None:
     def walk(tree: Node, depth: int) -> None: ...
 
-    assert set(contract(walk).input_schema["properties"]) == {"tree", "depth"}
+    mcp = AiohttpMCP()
+    mcp.add_tool(walk)
+
+    [tool] = await mcp.list_tools()
+    assert set(tool.inputSchema["properties"]) == {"tree", "depth"}
 
 
 async def test_tool_with_x_mcp_header_is_not_registered() -> None:
@@ -288,7 +292,7 @@ def key_in_dependencies(item: NamedByDependency) -> None: ...
 )
 async def test_x_mcp_header_as_data_is_accepted(fn: Callable[..., None]) -> None:
     """Only the ``x-mcp-header`` keyword of a schema asks for a header, not a property or a value of that name."""
-    contract(fn)
+    AiohttpMCP().add_tool(fn)
 
 
 async def test_unresolvable_annotation_raises() -> None:
@@ -413,4 +417,8 @@ async def test_deeply_nested_schema_is_accepted() -> None:
 
     def deep(x: Annotated[list[Any], WithJsonSchema(schema)]) -> None: ...
 
-    assert set(contract(deep).input_schema["properties"]) == {"x"}
+    mcp = AiohttpMCP()
+    mcp.add_tool(deep)
+
+    [tool] = await mcp.list_tools()
+    assert set(tool.inputSchema["properties"]) == {"x"}

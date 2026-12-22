@@ -108,7 +108,6 @@ class Contract:
             schema = arg_model.clean_schema()
         except PydanticUserError as e:
             raise InvalidSignature(f"{label} has a parameter pydantic cannot describe: {e}") from e
-        _refuse_x_mcp_header(schema, get_fn_name(fn))
         definitions = schema.get("$defs", {})
         json_types = {
             name: _allowed_json_types(parameter_schema, definitions, set())
@@ -140,41 +139,23 @@ class Contract:
         return arguments
 
     def result(self, value: Any) -> Result:
-        """What the function returned, as a client gets it; raises if it does not match the output schema.
+        """What the function returned, as a client gets it from a tool; raises if it does not match the output schema.
 
         With an output schema the value is data: validated and serialized as the return type declares it, so a field
         the type does not declare stays out. Without one no value is wrong, and nothing is left out: a model declared
         next to a content block goes out with every field it has (#239).
         """
-        if self.output_schema is not None:
-            data = self._validated(value)
-            return Result([TextContent(text=_json(data))], data)
-        if isinstance(value, list | tuple) and (
-            self.returns_blocks or any(isinstance(item, _CONTENT_TYPES) for item in value)
-        ):
-            return Result([_block(item) for item in value])
-        return Result([_block(value)])
+        checked = self.checked(value)
+        if self.output_schema is None:
+            return Result(self._blocks(checked))
+        data = self._data(checked)
+        return Result([TextContent(text=_json(data))], data)
 
-    def text(self, value: Any) -> tuple[str, str]:
-        """What the function returned as one text, and the MIME type of that text.
+    def checked(self, value: Any) -> Any:
+        """What the function returned, validated and converted to what the return type declares.
 
-        A string goes out as it is, anything else as its JSON, checked as ``result`` does.
-        """
-        data = _serialized(value) if self.output_schema is None else self._validated(value)
-        if isinstance(value, str | bytes) and isinstance(data, str):
-            return data, "text/plain"
-        return _json(data), "application/json"
-
-    def body(self, value: Any) -> tuple[str | bytes, str]:
-        """What the function returned as bytes or as one text, and its MIME type."""
-        if isinstance(value, bytes):
-            checked = value if self.output_schema is None else self.output_adapter.validate_python(value)
-            if isinstance(checked, bytes):
-                return checked, "application/octet-stream"
-        return self.text(value)
-
-    def _validated(self, value: Any) -> Any:
-        """``value`` checked against the return type and converted to what JSON holds.
+        Without an output schema that is the value itself. ``content`` and ``body`` package what this returns, so that
+        a validator runs once and the packaging follows the declared type: ``Json[date]`` gives a date, not a string.
 
         An instance of a model or dataclass is not validated again: a model changed after construction, or a stdlib
         dataclass built with a value that breaks a field constraint, goes out with that value (#160).
@@ -182,13 +163,41 @@ class Contract:
         it does not cover ``model_construct()``, ``model_copy(update=...)``, a change inside a container field or a
         nested model without the setting.
         """
-        validated = self.output_adapter.validate_python(value)
+        return value if self.output_schema is None else self.output_adapter.validate_python(value)
+
+    def content(self, checked: Any) -> list[Content]:
+        """The ``checked`` value as content blocks, for a client that gets no structured data: a string stays bare."""
+        return self._blocks(checked) if self.output_schema is None else [TextContent(text=self._text(checked)[0])]
+
+    def body(self, checked: Any) -> tuple[str | bytes, str]:
+        """The ``checked`` value as bytes or as one text, and its MIME type."""
+        return (checked, "application/octet-stream") if isinstance(checked, bytes) else self._text(checked)
+
+    def _text(self, checked: Any) -> tuple[str, str]:
+        """The ``checked`` value as one text and its MIME type: a string or bytes as text, anything else as its JSON."""
+        data = self._data(checked)
+        if isinstance(checked, str | bytes) and isinstance(data, str):
+            return data, "text/plain"
+        return _json(data), "application/json"
+
+    def _blocks(self, value: Any) -> list[Content]:
+        """A value no schema describes as content blocks."""
+        if isinstance(value, list | tuple) and (
+            self.returns_blocks or any(isinstance(item, _CONTENT_TYPES) for item in value)
+        ):
+            return [_block(item) for item in value]
+        return [_block(value)]
+
+    def _data(self, checked: Any) -> Any:
+        """The ``checked`` value converted to what JSON holds."""
+        if self.output_schema is None:
+            return _serialized(checked)
         # Pydantic only warns when a model was mutated into a value its schema forbids
         with warnings.catch_warnings():
             warnings.simplefilter("error")
-            data = self.output_adapter.dump_python(validated, mode="json", by_alias=True)
+            data = self.output_adapter.dump_python(checked, mode="json", by_alias=True)
         # A schema a type writes itself may say object for a value that is none
-        if self.output_schema is not None and self.output_schema.get("type") == "object" and not isinstance(data, dict):
+        if self.output_schema.get("type") == "object" and not isinstance(data, dict):
             raise ValueError("not an object")
         return data
 
@@ -428,7 +437,7 @@ def _field_definition(param: inspect.Parameter) -> tuple[str, Any]:
     return field_name, annotated_type
 
 
-def _refuse_x_mcp_header(schema: dict[str, Any], fn_name: str) -> None:
+def refuse_x_mcp_header(schema: dict[str, Any], fn_name: str) -> None:
     """Refuse a parameter whose input schema asks clients to mirror a value into an ``Mcp-Param-{Name}`` header.
 
     2026-07-28, Streamable HTTP, Server Behavior for Custom Headers: the server "MUST validate that encoded header

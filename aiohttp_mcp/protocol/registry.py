@@ -15,7 +15,7 @@ from typing import Any
 from pydantic import AnyUrl, ValidationError
 
 from .context import Context, find_context_kwarg, get_current_context
-from .contract import Contract, Result
+from .contract import Contract, Result, refuse_x_mcp_header
 from .func_metadata import InvalidSignature, call_awaiting, resolved_signature
 from .models import (
     SUPPORTED_PROTOCOL_VERSIONS,
@@ -222,6 +222,7 @@ class Registry:
         skip_names = (ctx_kwarg,) if ctx_kwarg else ()
 
         contract = Contract.of(fn, signature, label, skip_names=skip_names)
+        refuse_x_mcp_header(contract.input_schema, get_fn_name(fn))
 
         self._tools[tool_name] = ToolDef(
             fn=fn,
@@ -323,6 +324,7 @@ class Registry:
         contract = Contract.of(
             fn, signature, label, skip_names=[p for p in signature.parameters if p not in uri_params]
         )
+        _check_argument_names(contract, [p for p in signature.parameters.values() if p.name in uri_params], label)
 
         if uri in self._resources and self._warn_on_duplicate_resources:
             logger.warning("Resource '%s' is already registered, overwriting", uri)
@@ -406,7 +408,7 @@ class Registry:
         self, rd: ResourceDef, uri: str, arguments: dict[str, Any]
     ) -> Iterable[ReadResourceContents]:
         value = await call_awaiting(rd.fn, arguments | _context_argument(rd.context_kwarg))
-        body, mime_type = rd.contract.body(value)
+        body, mime_type = rd.contract.body(rd.contract.checked(value))
         mime_type = rd.mime_type or mime_type
         if isinstance(body, bytes):
             blob = base64.b64encode(body).decode()
@@ -431,13 +433,15 @@ class Registry:
             logger.warning("Prompt '%s' is already registered, overwriting", prompt_name)
 
         ctx_kwarg = find_context_kwarg(signature)
+        contract = Contract.of(fn, signature, label, skip_names=(ctx_kwarg,) if ctx_kwarg else ())
+        _check_argument_names(contract, [p for p in signature.parameters.values() if p.name != ctx_kwarg], label)
 
         self._prompts[prompt_name] = PromptDef(
             fn=fn,
             name=prompt_name,
             title=title,
             description=description or fn.__doc__ or "",
-            contract=Contract.of(fn, signature, label, skip_names=(ctx_kwarg,) if ctx_kwarg else ()),
+            contract=contract,
             context_kwarg=ctx_kwarg,
             icons=icons,
         )
@@ -465,23 +469,23 @@ class Registry:
 
         raw = dict(arguments or {})
         pd.check_arguments(raw)
+        # A prompt with **kwargs takes any argument, but the Context is the server's
+        if pd.context_kwarg:
+            raw.pop(pd.context_kwarg, None)
         try:
             converted = pd.contract.arguments(raw)
         except ValidationError as e:
             raise PromptArgumentError(name, f"Invalid argument for prompt '{name}': {_problems(e)}") from e
         value = await call_awaiting(pd.fn, converted | _context_argument(pd.context_kwarg))
 
-        if isinstance(value, GetPromptResult):
-            return value
-        if isinstance(value, list) and all(map(_is_message, value)):
-            return GetPromptResult(messages=value)
-        # A string is one user message as it is, and so is each content block; anything else is the JSON of the value
-        content: Sequence[Content]
-        if isinstance(value, str | bytes):
-            content = [TextContent(text=pd.contract.text(value)[0])]
-        else:
-            content = pd.contract.result(value).content
-        return GetPromptResult(messages=[PromptMessage(role="user", content=block) for block in content])
+        checked = pd.contract.checked(value)
+        if isinstance(checked, GetPromptResult):
+            return checked
+        if isinstance(checked, list) and _are_messages(checked, pd.contract.output_schema):
+            return GetPromptResult(messages=checked)
+        return GetPromptResult(
+            messages=[PromptMessage(role="user", content=block) for block in pd.contract.content(checked)]
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -499,9 +503,26 @@ def _context_argument(name: str | None) -> dict[str, Any]:
         return {name: Context()}
 
 
-def _is_message(item: Any) -> bool:
-    """A prompt message, also as the dict of one."""
-    return isinstance(item, PromptMessage) or (isinstance(item, dict) and item.keys() >= {"role", "content"})
+def _are_messages(items: list[Any], output_schema: dict[str, Any] | None) -> bool:
+    """Whether a list a prompt returned is its messages, not data.
+
+    The return type decides: only without an output schema is a dict with the keys of a message one, and an empty
+    list no messages, unless the schema is of ``PromptMessage``.
+    """
+    if output_schema is not None and not items:
+        return PromptMessage.__name__ in output_schema.get("$defs", {})
+    return all(
+        isinstance(item, PromptMessage)
+        or (output_schema is None and isinstance(item, dict) and {"role", "content"} <= item.keys())
+        for item in items
+    )
+
+
+def _check_argument_names(contract: Contract, parameters: Iterable[inspect.Parameter], label: str) -> None:
+    """Refuse a parameter with an alias: a client knows it by the name in the URI or in the prompt's arguments."""
+    for p in parameters:
+        if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY) and p.name not in contract.json_types:
+            raise InvalidSignature(f"{label} parameter {p.name} has an alias, but a client sends it as {p.name!r}")
 
 
 def _problems(error: ValidationError) -> str:
