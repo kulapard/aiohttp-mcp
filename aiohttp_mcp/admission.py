@@ -420,14 +420,18 @@ def _accepted_types(request: web.Request) -> list[str]:
     return [media_type.strip() for media_type in request.headers.get("accept", "").split(",")]
 
 
-async def _read_body(request: web.Request) -> str | None:
+async def _read_body(request: web.Request) -> bytes | None:
     """The body of ``request``, or None when it is larger than the server takes.
 
     aiohttp enforces the application's ``client_max_size`` (1 MiB by default) while it reads the body, before
     ``MAXIMUM_MESSAGE_SIZE`` can be checked.
+
+    The bytes are not decoded here: the JSON parser reads them as UTF-8, whatever ``charset`` Content-Type declares,
+    and refuses other bytes as invalid JSON. 2026-07-28, Transports, Messages: "JSON-RPC messages MUST be UTF-8
+    encoded."
     """
     try:
-        body = await request.text()
+        body = await request.read()
     except web.HTTPRequestEntityTooLarge:
         return None
     return None if len(body) > MAXIMUM_MESSAGE_SIZE else body

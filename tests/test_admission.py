@@ -249,7 +249,7 @@ class StartsWith:
             id="post-over-4-mib",
         ),
         pytest.param(
-            # aiohttp's default client_max_size, which request.text() enforces before admission's own check
+            # aiohttp's default client_max_size, which request.read() enforces before admission's own check
             Case(body=b" " * (1024**2 + 1), client_max_size=1024**2),
             refused(
                 HTTPStatus.REQUEST_ENTITY_TOO_LARGE, INVALID_REQUEST, "Payload Too Large: Message exceeds maximum size"
@@ -260,6 +260,20 @@ class StartsWith:
             Case(body=b"{not json"),
             refused(HTTPStatus.BAD_REQUEST, PARSE_ERROR, StartsWith("Parse error: ")),
             id="post-not-json-text",
+        ),
+        pytest.param(
+            Case(body=b"\xff"),
+            refused(HTTPStatus.BAD_REQUEST, PARSE_ERROR, StartsWith("Parse error: ")),
+            id="post-not-utf-8",
+        ),
+        pytest.param(
+            # 2026-07-28, Transports, Messages: "JSON-RPC messages MUST be UTF-8 encoded."
+            Case(
+                headers={**rpc_headers("2025-11-25"), "Content-Type": "application/json; charset=utf-16"},
+                body=TOOLS_LIST,
+            ),
+            admitted("2025-11-25", TOOLS_LIST),
+            id="post-utf-8-with-another-charset-declared",
         ),
         pytest.param(
             Case(body={"jsonrpc": "2.0", "id": 7}),

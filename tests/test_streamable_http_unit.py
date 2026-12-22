@@ -42,7 +42,7 @@ def create_mock_request(headers: dict[str, str], body_text: str = "") -> MagicMo
     request = MagicMock()
     request.method = "POST"
     request.headers = CIMultiDictProxy(CIMultiDict(headers))
-    request.text = AsyncMock(return_value=body_text)
+    request.read = AsyncMock(return_value=body_text.encode())
     request.version = HttpVersion(1, 1)
     request.content_type = headers.get("content-type", "")
     return request
@@ -84,7 +84,7 @@ class TestErrorResponseIds:
 
     async def test_failure_before_parse_has_no_id(self, endpoint: StreamableHTTPEndpoint) -> None:
         request = create_mock_request(POST_HEADERS)
-        request.text = AsyncMock(side_effect=ConnectionResetError("reset"))
+        request.read = AsyncMock(side_effect=ConnectionResetError("reset"))
         response = await endpoint.handle_request(request)
 
         assert (response.status, error_body(response)) == (
