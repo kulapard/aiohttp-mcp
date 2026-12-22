@@ -315,9 +315,9 @@ async def build_user(data: UserData) -> UserResult:
     return UserResult(id="123", name=data.name, email=data.email)
 ```
 
-The return annotation decides what a client gets, at every protocol version: the value is checked against it and serialized as it declares, so a field the annotation does not declare stays out, such as those of a subclass of the model. The value goes out as one text block with its JSON: `["a","b"]` for a `list[str]`, `null` for `None`, `"hi"` with quotes for a `str | None`. A value that does not match the annotation is reported as a tool error.
+A tool whose return annotation has an output schema is checked against it at every protocol version, also at those that cannot publish the schema: the value is serialized as the annotation declares, so a field it does not declare stays out, such as those of a subclass of the model. The value goes out as one text block with its JSON: `["a","b"]` for a `list[str]`, `null` for `None`, `"hi"` with quotes for a `str | None`. A value that does not match the annotation is reported as a tool error.
 
-A tool without a return annotation, or with `str`, `bytes`, `None` or `Any`, has nothing to check: a string goes out as it is, and any other value as its JSON.
+A tool without an output schema (no return annotation, `str`, `bytes`, `None`, `Any`, or content blocks) is not checked, and its value goes out by what it is: a string or UTF-8 `bytes` as text, a content block unchanged, and any other value as its JSON. In a list that holds a content block, or is declared to, each item is a block of its own.
 
 `outputSchema` is the JSON Schema of the return annotation. Which tools publish it, and send the value as `structuredContent` next to the text, depends on the protocol version a client uses:
 

@@ -18,5 +18,5 @@ Now a function with an output schema has its result validated and serialized by 
 
 ## Consequences
 
-- A client at a legacy version gets different text from some tools: `["a","b"]` in one block instead of two blocks, `null` instead of `None`, `"hi"` with quotes from `-> str | None`. A value that does not match its annotation is a tool error everywhere.
+- A client at a legacy version gets different text from some tools: `["a","b"]` in one block instead of two blocks, `null` instead of `None`, `"hi"` with quotes from `-> str | None`. A value that does not match the output schema of its annotation is a tool error everywhere.
 - A tool without a schema follows the same text rule, but no value is an error and no field is left out. That includes a return type that names a model next to content blocks (`-> Public | TextContent`): checking such a value would need a contract for each item of a list, which its rarity does not justify (#239).
