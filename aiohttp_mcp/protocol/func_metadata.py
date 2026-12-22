@@ -106,13 +106,15 @@ def _pre_parsed(value: str, allowed: frozenset[str]) -> Any:
 _PRE_PARSED_TYPES = {list: "array", dict: "object", type(None): "null"}
 
 
-def _allowed_json_types(schema: dict[str, Any], definitions: dict[str, Any], seen: set[str]) -> frozenset[str]:
+def _allowed_json_types(schema: Any, definitions: dict[str, Any], seen: set[str]) -> frozenset[str]:
     """The types of ``_PRE_PARSED_TYPES`` that ``schema`` allows: all of them if it does not restrict the type.
 
     ``contentSchema`` does not count: it describes the text inside a string. A ``$ref`` that was read before adds
     nothing, which ends a cycle of references.
     """
     every_type = frozenset(_PRE_PARSED_TYPES.values())
+    if not isinstance(schema, dict):  # a boolean schema, which only a hand-written schema has
+        return every_type
     if "type" in schema:
         named = schema["type"]
         return every_type.intersection([named] if isinstance(named, str) else named)

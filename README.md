@@ -190,6 +190,10 @@ Registration raises `InvalidSignature` (`aiohttp_mcp.protocol.func_metadata`), w
 
 A callable instance whose `__call__` is a `functools.partial` behaves as Python makes it: up to Python 3.13 the partial is called as it is (3.13 warns), and from 3.14 it binds the instance as the first argument. Write `__call__ = staticmethod(functools.partial(fn))` for the same behaviour on every version.
 
+### JSON Strings as Arguments
+
+Some clients send an array or an object as a JSON string, `"[1,2]"` for a `list[int]`. When a string argument of a tool holds a JSON array, object or `null`, the server parses it if the parameter's schema in `inputSchema` allows that type, and otherwise passes it on as sent: `str | None` receives the text `{"a":1}`, and `Json[list[int]]` decodes the string itself. A parameter without an annotation is published as a string, so it receives the string.
+
 ### Server Name and Version
 
 `name` and `version`, the version of your server rather than of the MCP protocol, identify your server to clients:
@@ -556,7 +560,7 @@ A client of protocol 2025-03-26 (see [Protocol 2026-07-28](#protocol-2026-07-28)
 - **2026-07-28 clients:** the official `mcp` client uses 2026-07-28 by default. Replace every instance of a multi-instance deployment at once, and create the client with a `log_level` to get `ctx.info()` and the other log messages (see [Protocol 2026-07-28](#protocol-2026-07-28)). Work that must finish goes into `asyncio.shield()` (see [Cancellation](#cancellation)).
 - **Responses:** in SSE mode a request that sends no notification and answers within 15 s, such as `tools/list`, gets `Content-Type: application/json` instead of an SSE stream with one event (see [Response Modes](#response-modes)). At legacy versions a tool that returns a scalar or a list no longer sends `structuredContent` wrapped as `{"result": ...}`, as FastMCP did: a client that read it parses the text instead.
 - **Registration:** a positional-only parameter, a tool's `*args` or `**kwargs`, a callable without a signature, a resource whose function and URI do not match and an annotation that does not resolve in the module of its function, such as `-> list["Missing"]` or `Box["Payload"]` for a generic pydantic model, and one the library does not support, such as a `TypeVar` or a `Callable`, now raise `InvalidSignature` at registration (see [Callable Forms](#callable-forms)).
-- **Arguments:** a parameter without an annotation receives a string such as `"[1]"` as sent, not parsed as JSON. Annotate it, as `list[int]` or `Any`, to get the parsed value.
+- **Arguments:** a parameter without an annotation receives a string such as `"[1]"` as sent, not parsed as JSON. Annotate it, as `list[int]` or `Any`, to get the parsed value (see [JSON Strings as Arguments](#json-strings-as-arguments)).
 - **Requirements:** lift a pin below the lower bounds in [Requirements](#requirements); `pydantic`'s is the one 0.7.x already needed through `mcp`. `mcp` and `anyio` are no longer installed with aiohttp-mcp: install them yourself if your code imports them.
 
 ## Requirements

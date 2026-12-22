@@ -325,19 +325,25 @@ async def test_unresolvable_annotation_raises() -> None:
         metadata(f)
 
 
-async def test_pre_parse_json_aliased_parameter() -> None:
+@pytest.mark.parametrize(
+    ("annotation", "text", "expected"),
+    [
+        pytest.param(list[str], '["a", "b"]', ["a", "b"], id="list"),
+        pytest.param(dict[str, int], '{"a":1}', {"a": 1}, id="dict"),
+        pytest.param(Point, '{"x":1}', Point(x=1), id="model"),
+    ],
+)
+async def test_pre_parse_json_aliased_parameter(annotation: Any, text: str, expected: Any) -> None:
     """A parameter named after a BaseModel method is found by its alias and pre-parsed."""
 
-    def f(json: list[str]) -> list[str]:
+    def f(json: Any) -> Any:
         return json
 
-    meta = metadata(f)
-    result = await meta.call_fn_with_arg_validation(
-        fn=f,
-        arguments_to_validate={"json": '["a", "b"]'},
-        arguments_to_pass_directly=None,
+    f.__annotations__["json"] = annotation
+    result = await metadata(f).call_fn_with_arg_validation(
+        fn=f, arguments_to_validate={"json": text}, arguments_to_pass_directly=None
     )
-    assert result == ["a", "b"]
+    assert result == expected
 
 
 async def test_pre_parse_json_ignores_text_that_is_not_json() -> None:
@@ -393,6 +399,9 @@ async def test_json_string_of_a_type_the_schema_does_not_allow_stays_a_string(
         pytest.param(Point | str, '{"x":1}', Point(x=1), id="anyOf-ref"),
         pytest.param(Tree, "[1,[2]]", [1, [2]], id="ref-to-anyOf"),
         pytest.param(Any, "[1]", [1], id="no-restriction"),
+        pytest.param(
+            Annotated[Any, WithJsonSchema({"anyOf": [{"type": "string"}, True]})], "[1]", [1], id="boolean-schema"
+        ),
     ],
 )
 async def test_json_string_of_a_type_the_schema_allows_is_parsed(annotation: Any, text: str, expected: Any) -> None:
