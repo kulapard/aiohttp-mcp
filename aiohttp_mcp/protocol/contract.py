@@ -413,6 +413,9 @@ def _argument_model(
         if param.name.startswith("_"):
             raise InvalidSignature(f"Parameter {param.name} of {get_fn_name(fn)} cannot start with '_'")
         field_name, field_definition = _field_definition(param)
+        # ``json`` has the field ``field_json``, which would replace that of a parameter ``field_json``
+        if field_name in fields:
+            raise InvalidSignature(f"{label} parameter {param.name} collides with another one: rename {field_name}")
         fields[field_name] = field_definition
 
     model = create_model(f"{get_fn_name(fn)}Arguments", __base__=ArgModelBase, **fields)

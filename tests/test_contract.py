@@ -94,6 +94,19 @@ async def test_parameter_starting_with_underscore_raises() -> None:
         contract(f)
 
 
+def json_first(json: int, field_json: int) -> None: ...
+
+
+def json_last(field_json: int, json: int) -> None: ...
+
+
+@pytest.mark.parametrize("fn", [json_first, json_last])
+async def test_parameter_that_would_replace_another_is_refused(fn: Callable[..., None]) -> None:
+    """``json`` is the field ``field_json`` of the argument model: one of the two values was lost (PR #254)."""
+    with pytest.raises(InvalidSignature, match="rename field_json"):
+        contract(fn)
+
+
 async def test_alias_for_basemodel_attribute() -> None:
     """Parameters named after BaseModel methods (like 'json') get aliased."""
 

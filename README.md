@@ -176,7 +176,7 @@ The annotations of a resource or prompt decide what its function receives and wh
 | `bytes` | a base64 `blob`, `application/octet-stream` | one user message with the text they hold |
 | any other data | its JSON, `application/json` | one user message with its JSON |
 | a content block, or a list of them | its JSON, `application/json` | one user message for each block |
-| `GetPromptResult`, or a list of `PromptMessage` (`aiohttp_mcp.protocol.models`), declared so, also in a union, or without an annotation | its JSON, `application/json` | those messages |
+| `GetPromptResult`, a `PromptMessage` or a list of them (`aiohttp_mcp.protocol.models`), declared so, also in a union, or without an annotation | its JSON, `application/json` | those messages |
 
 A resource registered with a `mime_type` sends that one instead.
 
