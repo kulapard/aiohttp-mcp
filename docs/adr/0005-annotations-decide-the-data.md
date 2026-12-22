@@ -14,9 +14,9 @@ Now a function with an output schema has its result validated and serialized by 
 
 - **Keep legacy results as they were** (#92, #101: "Legacy versions do not change", one text block per item of a list). Rejected: the served version then decides which fields leave the server. One block per item came from FastMCP; the specification does not ask for it.
 - **Wrap non-object results as `{"result": ...}` to publish a schema at 2025-06-18 and 2025-11-25**, as FastMCP does. Rejected in #92 and still: the same tool would describe two different values.
-- **Read the return type a second time to find content blocks**, through its annotation and pydantic's core schema, as before. Rejected: each spelling of a type (an alias, a generic alias, a validator) needed one of the two walks. A `GenerateJsonSchema` subclass, pydantic's documented extension point, marks the blocks in a schema pydantic builds, for every return type that is not a class; a class decides by itself. It ignores serializers: a type that only goes out as a string, such as `Path`, keeps its schema.
+- **Find content blocks in a JSON Schema that marks them** (a `GenerateJsonSchema` subclass), instead of reading the annotation and then pydantic's core schema. Rejected after the review of PR #253: a list, a tuple and a set are all arrays there, and a type's own JSON Schema replaces the mark. `list[tuple[Public, TextContent]]` was taken for content, lost its schema and sent undeclared fields.
 
 ## Consequences
 
 - A client at a legacy version gets different text from some tools: `["a","b"]` in one block instead of two blocks, `null` instead of `None`, `"hi"` with quotes from `-> str | None`. A value that does not match its annotation is a tool error everywhere.
-- A tool without a schema (no return annotation, `Any`, `None`) follows the same text rule, but nothing is checked: a field no annotation leaves out goes out.
+- A tool without a schema follows the same text rule, but no value is an error. Where the return type names a model next to content blocks (`-> Public | TextContent`), the model still goes out as declared; without a return annotation, or with `Any`, everything the value holds goes out.

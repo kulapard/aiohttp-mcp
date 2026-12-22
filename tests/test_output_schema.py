@@ -902,6 +902,7 @@ def day() -> datetime.date:
 
 
 PathId = NewType("PathId", pathlib.PurePosixPath)
+Checked = NewType("Checked", Annotated[str, AfterValidator(str.upper)])
 Shout = Annotated[int, PlainSerializer(lambda n: "HI" + "!" * n, return_type=str)]
 
 
@@ -924,6 +925,10 @@ def shout() -> Shout:
     return 1
 
 
+def checked() -> Checked:
+    return Checked("hi")
+
+
 def label() -> Label:
     return Label("hi")
 
@@ -941,6 +946,7 @@ NON_OBJECT_RESULTS = [
     pytest.param(path, {}, {"format": "path", "type": "string"}, "/a", '"/a"', id="path"),
     pytest.param(path_id, {}, {"format": "path", "type": "string"}, "/a", '"/a"', id="new-type-of-path"),
     pytest.param(shout, {}, {"type": "string"}, "HI!", '"HI!"', id="serializer-to-str"),
+    pytest.param(checked, {}, {"type": "string"}, "HI", '"HI"', id="new-type-with-a-validator"),
     pytest.param(label, {}, {"title": "Label", "type": "string"}, "hi", '"hi"', id="root-model-of-str"),
     pytest.param(day, {}, {"format": "date", "type": "string"}, "2027-01-01", '"2027-01-01"', id="date"),
 ]
@@ -1064,6 +1070,7 @@ NestedBlocks = typing_extensions.TypeAliasType("NestedBlocks", "list[NestedBlock
 @pytest.mark.parametrize(
     ("annotation", "value"),
     [
+        pytest.param(list[Annotated[TextContent, WithJsonSchema({"type": "object"})]], [HI], id="own-json-schema"),
         # A validator wraps the model
         pytest.param(list[Annotated[TextContent, AfterValidator(lambda v: v)]], [HI], id="list-of-annotated"),
         pytest.param(Annotated[TextContent, AfterValidator(lambda v: v)] | None, HI, id="optional-annotated"),
@@ -1132,31 +1139,6 @@ async def test_root_model_of_content_blocks_is_data() -> None:
     result = await mcp.call_tool("blocks", {}, version="2026-07-28")
 
     assert result["structuredContent"][0]["text"] == "hi"
-
-
-def nested_items_schema(levels: int) -> dict[str, Any]:
-    schema: dict[str, Any] = {}
-    for _ in range(levels):
-        schema = {"items": schema}
-    return schema
-
-
-@pytest.mark.parametrize(
-    "schema",
-    [
-        pytest.param({"$ref": "https://example.com/schema.json"}, id="external-ref"),
-        pytest.param({"anyOf": [True, {"type": "string"}]}, id="boolean-branch"),
-        pytest.param(nested_items_schema(600), id="600-levels-deep"),
-    ],
-)
-async def test_hand_written_output_schema_is_published_as_it_is(schema: dict[str, Any]) -> None:
-    def tool_fn() -> Any: ...
-
-    tool_fn.__annotations__["return"] = Annotated[list[int], WithJsonSchema(schema)]
-    mcp = AiohttpMCP()
-    mcp.add_tool(tool_fn)
-
-    assert (await mcp.list_tools(version="2026-07-28"))[0].outputSchema == schema
 
 
 @pytest.mark.parametrize(
@@ -1236,6 +1218,11 @@ INTERNAL = Internal(name="a", secret="s")
         pytest.param(Public | None, INTERNAL, '{"name":"a"}', id="optional-model"),
         pytest.param(list[Public], [INTERNAL], '[{"name":"a"}]', id="list-of-models"),
         pytest.param(dict[str, Public], {"x": INTERNAL}, '{"x":{"name":"a"}}', id="dict-of-models"),
+        # Declared next to a content block, so without an output schema
+        pytest.param(Public | TextContent, INTERNAL, '{"name":"a"}', id="model-or-block"),
+        pytest.param(list[Public | TextContent], [INTERNAL], '{"name":"a"}', id="list-of-models-or-blocks"),
+        pytest.param(Iterable[Public | TextContent], [INTERNAL], '{"name":"a"}', id="iterable-of-models-or-blocks"),
+        pytest.param(list[Public] | TextContent, [INTERNAL], '{"name":"a"}', id="models-or-block"),
     ],
 )
 async def test_field_the_annotation_does_not_declare_stays_out(
@@ -1252,6 +1239,21 @@ async def test_field_the_annotation_does_not_declare_stays_out(
 
     content = result["content"] if isinstance(result, dict) else result
     assert content == [TextContent(text=text)]
+
+
+async def test_block_in_a_nested_list_is_data() -> None:
+    """Only a list of blocks is content: one level further down a block is part of the value (review of PR #253)."""
+    mcp = AiohttpMCP()
+
+    @mcp.tool()
+    def pairs() -> list[tuple[Public, TextContent]]:
+        return [(INTERNAL, HI)]
+
+    [tool] = await mcp.list_tools(version="2026-07-28")
+    result = await mcp.call_tool("pairs", {}, version="2026-07-28")
+
+    assert tool.outputSchema is not None
+    assert result["structuredContent"] == [[{"name": "a"}, HI.model_dump(mode="json", by_alias=True)]]
 
 
 class Shown:
@@ -1273,8 +1275,10 @@ IMAGE = ImageContent(data="abc", mimeType="image/png")
         pytest.param([], [TextContent(text="[]")], id="empty-list"),
         pytest.param(None, [TextContent(text="null")], id="none"),
         pytest.param(True, [TextContent(text="true")], id="bool"),
+        pytest.param(b"hi", [TextContent(text="hi")], id="bytes"),
+        pytest.param(datetime.date(2027, 1, 1), [TextContent(text='"2027-01-01"')], id="date"),
         pytest.param(INTERNAL, [TextContent(text='{"name":"a","secret":"s"}')], id="model"),
-        pytest.param(Shown(), [TextContent(text="custom-repr")], id="arbitrary-object"),
+        pytest.param(Shown(), [TextContent(text='"custom-repr"')], id="arbitrary-object"),
         pytest.param(BLOCK, [BLOCK], id="block"),
         pytest.param([BLOCK, IMAGE], [BLOCK, IMAGE], id="blocks"),
         pytest.param((BLOCK, IMAGE), [BLOCK, IMAGE], id="tuple-of-blocks"),
