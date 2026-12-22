@@ -78,21 +78,24 @@ class FuncMetadata(BaseModel):
         arguments_parsed_dict |= arguments_to_pass_directly or {}
         return await call_awaiting(fn, arguments_parsed_dict)
 
+    @functools.cached_property
+    def _json_types_by_key(self) -> dict[str, frozenset[str]]:
+        """Container JSON types accepted by each parameter's published schema, including aliases."""
+        schema = self.arg_model.clean_schema()
+        properties = schema.get("properties", {})
+        definitions = schema.get("$defs", {})
+        return {
+            key: _schema_json_types(properties.get(info.alias or key, False), definitions, frozenset())
+            for key, info in self._field_info_by_key().items()
+        }
+
     def _pre_parse_json(self, data: dict[str, Any]) -> dict[str, Any]:
-        """Pre-parse string values that should be JSON.
-
-        Handles cases like '["a", "b"]' being passed as a string instead of a list.
-        """
+        """Pre-parse string containers only when the parameter's schema accepts their type."""
         new_data = data.copy()
-
-        key_to_field_info = self._field_info_by_key()
-        for data_key, data_value in data.items():
-            if data_key not in key_to_field_info:
-                continue
-            field_info = key_to_field_info[data_key]
-            if isinstance(data_value, str) and field_info.annotation is not str:
-                new_data[data_key] = _pre_parsed(data_value)
-
+        for key, value in data.items():
+            allowed = self._json_types_by_key.get(key)
+            if isinstance(value, str) and allowed:
+                new_data[key] = _pre_parsed(value, allowed)
         return new_data
 
     def _field_info_by_key(self) -> dict[str, FieldInfo]:
@@ -105,18 +108,57 @@ class FuncMetadata(BaseModel):
         return key_to_field_info
 
 
-def _pre_parsed(value: str) -> Any:
-    """``value`` parsed if it is a JSON array, object or null.
+_JSON_CONTAINER_TYPES = frozenset({"array", "object", "null"})
 
-    A JSON string, number or boolean, or text that is not JSON, gives ``value`` itself.
-    """
+
+def _declared_json_types(value: Any) -> frozenset[str]:
+    """The container types in a schema's ``type`` string or list."""
+    if isinstance(value, str):
+        return _JSON_CONTAINER_TYPES.intersection({value})
+    if isinstance(value, list):
+        return _JSON_CONTAINER_TYPES.intersection(value)
+    return frozenset()
+
+
+def _referenced_json_types(ref: str, definitions: dict[str, Any], seen: frozenset[str]) -> frozenset[str]:
+    """Read a local definition at most once along a branch, ending recursive references."""
+    if ref in seen or not ref.startswith("#/$defs/"):
+        return frozenset()
+    name = ref.removeprefix("#/$defs/").replace("~1", "/").replace("~0", "~")
+    return _schema_json_types(definitions.get(name, False), definitions, seen | {ref})
+
+
+def _schema_json_types(schema: Any, definitions: dict[str, Any], seen: frozenset[str]) -> frozenset[str]:
+    """Container types described by the top-level input schema, not its ``contentSchema``."""
+    if not isinstance(schema, dict):
+        return _JSON_CONTAINER_TYPES if schema is True else frozenset()
+    if "type" in schema:
+        return _declared_json_types(schema["type"])
+    if isinstance(ref := schema.get("$ref"), str):
+        return _referenced_json_types(ref, definitions, seen)
+    branches = schema.get("anyOf", schema.get("oneOf"))
+    if branches is not None:
+        return frozenset().union(*(_schema_json_types(branch, definitions, seen) for branch in branches))
+    return _JSON_CONTAINER_TYPES
+
+
+def _json_container_type(value: Any) -> str | None:
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, dict):
+        return "object"
+    if value is None:
+        return "null"
+    return None
+
+
+def _pre_parsed(value: str, allowed: frozenset[str]) -> Any:
+    """Parse an allowed array, object or null; leave other JSON or text unchanged."""
     try:
-        pre_parsed = json.loads(value)
+        parsed = json.loads(value)
     except json.JSONDecodeError:
         return value
-    if isinstance(pre_parsed, str | int | float):
-        return value
-    return pre_parsed
+    return parsed if _json_container_type(parsed) in allowed else value
 
 
 async def call_awaiting(fn: Callable[..., Any], kwargs: dict[str, Any]) -> Any:

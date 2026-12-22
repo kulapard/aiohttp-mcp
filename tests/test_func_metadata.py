@@ -4,7 +4,7 @@ from collections.abc import Callable
 from typing import Annotated, Any
 
 import pytest
-from pydantic import BaseModel, ConfigDict, Field, WithJsonSchema
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, Json, WithJsonSchema
 
 from aiohttp_mcp import AiohttpMCP
 from aiohttp_mcp.protocol.func_metadata import FuncMetadata, InvalidSignature, func_metadata, resolved_signature
@@ -316,6 +316,69 @@ async def test_pre_parse_json_aliased_parameter() -> None:
         arguments_to_pass_directly=None,
     )
     assert result == ["a", "b"]
+
+
+class PreparsePayload(BaseModel):
+    a: int
+
+
+JsonNullable = Json[int | None]
+
+
+@pytest.mark.parametrize(
+    ("annotation", "sent", "expected"),
+    [
+        (Json[list[int]], "[1,2]", [1, 2]),
+        (Json[list[int]] | None, "[1,2]", [1, 2]),
+        (Json[PreparsePayload], '{"a":1}', PreparsePayload(a=1)),
+        (JsonNullable, "null", None),
+        (str | None, '{"a":1}', '{"a":1}'),
+        (str | dict[str, int], "[1]", "[1]"),
+        (str | dict[str, int], '{"a":1}', {"a": 1}),
+        (list[int] | None, "[1,2]", [1, 2]),
+        (dict[str, int], '{"a":1}', {"a": 1}),
+        (PreparsePayload, '{"a":1}', PreparsePayload(a=1)),
+        (PreparsePayload | str, '{"a":1}', PreparsePayload(a=1)),
+        (str | None, "null", None),
+        (Any, "[1]", [1]),
+        (Any, "true", "true"),
+        (Annotated[str | list[int], WithJsonSchema({"type": ["string", "array"]})], "[1]", [1]),
+        (Annotated[str | list[int], WithJsonSchema({"oneOf": [{"type": "string"}, {"type": "array"}]})], "[1]", [1]),
+    ],
+)
+async def test_pre_parse_uses_published_schema(annotation: Any, sent: str, expected: Any) -> None:
+    # ``json`` also exercises a field named after a BaseModel method, advertised by its alias.
+    def f(json: Any) -> Any:
+        return json
+
+    f.__annotations__["json"] = annotation
+    meta = metadata(f)
+    result = await meta.call_fn_with_arg_validation(f, {"json": sent}, None)
+    assert result == expected
+
+
+async def test_pre_parse_unannotated_parameter_keeps_string() -> None:
+    def f(x: Any) -> Any:
+        return x
+
+    del f.__annotations__["x"]
+    meta = metadata(f)
+    assert await meta.call_fn_with_arg_validation(f, {"x": "[1]"}, None) == "[1]"
+
+
+async def test_pre_parse_validates_once_per_call() -> None:
+    seen: list[Any] = []
+
+    def record(value: Any) -> Any:
+        seen.append(value)
+        return value
+
+    def f(x: Annotated[Json[list[int]], BeforeValidator(record)]) -> list[int]:
+        return x
+
+    meta = metadata(f)
+    assert await meta.call_fn_with_arg_validation(f, {"x": "[1,2]"}, None) == [1, 2]
+    assert seen == ["[1,2]"]
 
 
 async def test_pre_parse_json_ignores_text_that_is_not_json() -> None:
