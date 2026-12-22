@@ -7,7 +7,13 @@ import pytest
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, Json, WithJsonSchema
 
 from aiohttp_mcp import AiohttpMCP
-from aiohttp_mcp.protocol.func_metadata import FuncMetadata, InvalidSignature, func_metadata, resolved_signature
+from aiohttp_mcp.protocol.func_metadata import (
+    FuncMetadata,
+    InvalidSignature,
+    _schema_json_types,
+    func_metadata,
+    resolved_signature,
+)
 
 from .utils import Node
 
@@ -355,6 +361,24 @@ async def test_pre_parse_uses_published_schema(annotation: Any, sent: str, expec
     meta = metadata(f)
     result = await meta.call_fn_with_arg_validation(f, {"json": sent}, None)
     assert result == expected
+
+
+@pytest.mark.parametrize(
+    ("schema", "definitions", "expected"),
+    [
+        (True, {}, {"array", "object", "null"}),
+        (False, {}, set()),
+        ({"type": None}, {}, set()),
+        ({"$ref": "https://example.invalid/schema"}, {}, set()),
+        (
+            {"$ref": "#/$defs/Recursive"},
+            {"Recursive": {"anyOf": [{"type": "array"}, {"$ref": "#/$defs/Recursive"}]}},
+            {"array"},
+        ),
+    ],
+)
+def test_pre_parse_schema_container_detection(schema: Any, definitions: dict[str, Any], expected: set[str]) -> None:
+    assert _schema_json_types(schema, definitions, frozenset()) == expected
 
 
 async def test_pre_parse_unannotated_parameter_keeps_string() -> None:
