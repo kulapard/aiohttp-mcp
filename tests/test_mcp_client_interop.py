@@ -488,21 +488,20 @@ def build_structured_app_builder(*, json_response: bool) -> AppBuilder:
     return AppBuilder(mcp=mcp, path=PATH, json_response=json_response)
 
 
-# Tool name, arguments, outputSchema at 2026-07-28, legacy text, 2026-07-28 text and structuredContent
-STRUCTURED_CALLS: list[tuple[str, dict[str, Any], dict[str, Any] | None, list[str], list[str], dict[str, Any]]] = [
-    ("count", {}, {"type": "integer"}, ["3"], ["3"], {"structuredContent": 3}),
+# Tool name, arguments, outputSchema at 2026-07-28, the text at every version, and structuredContent there
+STRUCTURED_CALLS: list[tuple[str, dict[str, Any], dict[str, Any] | None, list[str], dict[str, Any]]] = [
+    ("count", {}, {"type": "integer"}, ["3"], {"structuredContent": 3}),
     (
         "tags",
         {},
         {"items": {"type": "string"}, "type": "array"},
-        ["a", "b"],
         ['["a","b"]'],
         {"structuredContent": ["a", "b"]},
     ),
-    ("maybe_count", {}, MAYBE_COUNT_SCHEMA, ["None"], ["null"], {"structuredContent": None}),
-    ("maybe_count", {"n": 3}, MAYBE_COUNT_SCHEMA, ["3"], ["3"], {"structuredContent": 3}),
-    ("tree", {}, NODE_SCHEMA, [NODE_TEXT], [NODE_TEXT], {"structuredContent": NODE}),
-    ("blocks", {}, None, ["hi"], ["hi"], {}),
+    ("maybe_count", {}, MAYBE_COUNT_SCHEMA, ["null"], {"structuredContent": None}),
+    ("maybe_count", {"n": 3}, MAYBE_COUNT_SCHEMA, ["3"], {"structuredContent": 3}),
+    ("tree", {}, NODE_SCHEMA, [NODE_TEXT], {"structuredContent": NODE}),
+    ("blocks", {}, None, ["hi"], {}),
 ]
 
 
@@ -532,19 +531,14 @@ async def test_non_object_return_is_structured_over_http_only_at_2026_07_28(prot
 
     expected_schemas = {name: schema if modern else None for name, _, schema, *_ in STRUCTURED_CALLS}
     expected = [
-        {"content": text(modern_text), **structured, "isError": False}
-        if modern
-        else {"content": text(legacy_text), "isError": False}
-        for _, _, _, legacy_text, modern_text, structured in STRUCTURED_CALLS
+        {"content": text(texts), **(structured if modern else {}), "isError": False}
+        for _, _, _, texts, structured in STRUCTURED_CALLS
     ]
     wrong_count = results.pop()
     assert schemas == {**expected_schemas, "wrong_count": {"type": "integer"} if modern else None}
     assert results == expected
-    if modern:
-        assert wrong_count["isError"] is True
-        assert wrong_count["content"][0]["text"].startswith("Tool output does not match its output schema:")
-    else:
-        assert wrong_count == {"content": text(["many"]), "isError": False}
+    assert wrong_count["isError"] is True
+    assert wrong_count["content"][0]["text"].startswith("Tool output does not match its output schema:")
 
 
 @pytest.mark.parametrize(
@@ -571,19 +565,19 @@ async def test_official_client_accepts_structured_results_of_non_object_types(
     schemas = {name: schema if modern else None for name, _, schema, *_ in STRUCTURED_CALLS}
     expected = [
         (
-            [TextContent(type="text", text=t) for t in (modern_text if modern else legacy_text)],
+            [TextContent(type="text", text=t) for t in texts],
             "structuredContent" in structured if modern else False,
             structured.get("structuredContent") if modern else None,
             False,
         )
-        for _, _, _, legacy_text, modern_text, structured in STRUCTURED_CALLS
+        for _, _, _, texts, structured in STRUCTURED_CALLS
     ]
     assert protocol_version == expected_version
     assert {t.name: t.output_schema for t in tools.tools} == {**schemas, "wrong_count": schemas["count"]}
     assert [
         (r.content, "structured_content" in r.model_fields_set, r.structured_content, r.is_error) for r in results
     ] == expected
-    assert (wrong_count.is_error, wrong_count.structured_content) == (modern, None)
+    assert (wrong_count.is_error, wrong_count.structured_content) == (True, None)
 
 
 def build_content_block_app() -> web.Application:
@@ -682,13 +676,14 @@ async def test_official_client_receives_a_content_block_tool_result_as_the_block
     ]
 
 
-async def test_client_without_output_schema_gets_plain_content_for_mismatched_output() -> None:
+async def test_mismatched_output_is_a_tool_error_for_a_client_without_the_output_schema() -> None:
     app_builder = build_app_builder(json_response=True)
 
     async with TestClient(TestServer(app_builder.build())) as http:
         result = await call_tool_over_http(http, "broken_user", None)
 
-    assert result == {"content": [{"type": "text", "text": "not a user"}], "isError": False}
+    assert result["isError"] is True
+    assert "does not match its output schema" in result["content"][0]["text"]
 
 
 async def test_standalone_get_is_not_allowed() -> None:

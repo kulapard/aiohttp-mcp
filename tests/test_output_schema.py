@@ -8,9 +8,10 @@ import inspect
 import json
 import logging
 import math
+import pathlib
 import sys
 from collections.abc import Callable, Iterable, Sequence
-from typing import Annotated, Any, Literal, TypedDict, cast
+from typing import Annotated, Any, Literal, NewType, TypedDict, cast
 
 import pytest
 import typing_extensions
@@ -19,14 +20,16 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
-    TypeAdapter,
+    PlainSerializer,
+    RootModel,
+    WithJsonSchema,
     field_serializer,
     model_validator,
 )
 
 from aiohttp_mcp import AiohttpMCP, CallToolResult
-from aiohttp_mcp.protocol.models import Content, TextContent
-from aiohttp_mcp.protocol.registry import Registry, ToolError, _build_structured_content
+from aiohttp_mcp.protocol.models import Content, ImageContent, TextContent
+from aiohttp_mcp.protocol.registry import Registry, ToolError
 
 from .utils import CONTENT_BLOCKS, MAYBE_COUNT_SCHEMA, NODE_SCHEMA, RESOURCE_LINK_AS_TEXT, Node, content_block_tool
 
@@ -202,7 +205,7 @@ def _no_annotation_tool(msg: str):  # type: ignore[no-untyped-def]
 
 
 class TestErrorPaths:
-    """Test error/failure paths in _build_output_adapter and call_tool serialization."""
+    """Return types without a schema, and values that do not match theirs."""
 
     async def test_unsupported_annotation_returns_no_schema(self, caplog: pytest.LogCaptureFixture) -> None:
         """A class pydantic has no schema for gives a tool no outputSchema, with a warning (#217's table)."""
@@ -220,15 +223,14 @@ class TestErrorPaths:
         assert tool.outputSchema is None
         assert "Could not generate outputSchema for Tool 'tool_fn'" in caplog.text
 
-    async def test_dump_json_failure_raises_tool_error(self) -> None:
-        """If dump_json fails at runtime, it should raise ToolError, not internal error."""
+    async def test_object_that_is_no_model_raises_tool_error(self) -> None:
         mcp = AiohttpMCP()
 
         @mcp.tool()
         def get_user() -> UserModel:
             return object()  # type: ignore[return-value]
 
-        with pytest.raises(ToolError, match="Failed to serialize tool output"):
+        with pytest.raises(ToolError, match="does not match its output schema"):
             await mcp.call_tool("get_user", {})
 
 
@@ -378,7 +380,7 @@ class TestBackwardCompatibility:
         assert isinstance(content, TextContent)
         assert json.loads(content.text) == {"key": "value"}
 
-    async def test_list_return_unchanged(self) -> None:
+    async def test_list_return_is_one_json_text(self) -> None:
         mcp = AiohttpMCP()
 
         @mcp.tool()
@@ -386,24 +388,18 @@ class TestBackwardCompatibility:
             return ["a", "b"]
 
         result = await mcp.call_tool("items", {})
-        assert len(result) == 2
-        assert all(isinstance(c, TextContent) for c in result)
-        assert result[0].text == "a"  # type: ignore[union-attr]
-        assert result[1].text == "b"  # type: ignore[union-attr]
+        assert result == [TextContent(text='["a","b"]')]
 
-    async def test_tool_returning_str_even_with_model_annotation(self) -> None:
-        """If the tool has a model annotation but returns a string, it should still work."""
+    @pytest.mark.parametrize("value", ["raw string", TextContent(text="custom")], ids=["str", "content-block"])
+    async def test_value_that_is_not_the_annotated_model_is_a_tool_error(self, value: Any) -> None:
         mcp = AiohttpMCP()
 
         @mcp.tool()
         def get_user() -> UserModel:
-            return "raw string fallback"  # type: ignore[return-value]
+            return cast("UserModel", value)
 
-        result = await mcp.call_tool("get_user", {})
-        assert len(result) == 1
-        content = result[0]
-        assert isinstance(content, TextContent)
-        assert content.text == "raw string fallback"
+        with pytest.raises(ToolError, match="does not match its output schema"):
+            await mcp.call_tool("get_user", {})
 
     async def test_tool_returning_dict_even_with_model_annotation(self) -> None:
         """If the tool has a model annotation but returns a dict, it should still work."""
@@ -445,7 +441,7 @@ class TestBackwardCompatibility:
         assert len(result) == 1
         content = result[0]
         assert isinstance(content, TextContent)
-        assert content.text == "None"
+        assert content.text == "null"
 
     async def test_optional_dataclass_return_serialized(self) -> None:
         """Optional[dataclass] should serialize the dataclass to JSON."""
@@ -462,7 +458,7 @@ class TestBackwardCompatibility:
         assert json.loads(content.text) == {"name": "Bob", "email": "b@b.com"}
 
     async def test_list_basemodel_return_serialized(self) -> None:
-        """list[BaseModel] should serialize each model to JSON."""
+        """list[BaseModel] is one text with a JSON array."""
         mcp = AiohttpMCP()
 
         @mcp.tool()
@@ -470,24 +466,12 @@ class TestBackwardCompatibility:
             return [UserModel(name="Alice", email="a@b.com"), UserModel(name="Bob", email="b@b.com")]
 
         result = await mcp.call_tool("get_users", {})
-        assert len(result) == 2
-        assert all(isinstance(c, TextContent) for c in result)
-        assert json.loads(result[0].text) == {"name": "Alice", "email": "a@b.com"}  # type: ignore[union-attr]
-        assert json.loads(result[1].text) == {"name": "Bob", "email": "b@b.com"}  # type: ignore[union-attr]
-
-    async def test_tool_returning_content_type_with_model_annotation(self) -> None:
-        """If the tool has a model annotation but returns a Content type, it should pass through."""
-        mcp = AiohttpMCP()
-
-        @mcp.tool()
-        def get_user() -> UserModel:
-            return TextContent(text="custom")  # type: ignore[return-value]
-
-        result = await mcp.call_tool("get_user", {})
         assert len(result) == 1
-        content = result[0]
-        assert isinstance(content, TextContent)
-        assert content.text == "custom"
+        assert isinstance(result[0], TextContent)
+        assert json.loads(result[0].text) == [
+            {"name": "Alice", "email": "a@b.com"},
+            {"name": "Bob", "email": "b@b.com"},
+        ]
 
 
 @pytest.mark.parametrize("block", [block for block, _ in CONTENT_BLOCKS.values()], ids=list(CONTENT_BLOCKS))
@@ -710,7 +694,7 @@ async def test_forward_reference_to_a_typing_typed_dict_before_python_3_12_has_n
 
     tools = await registry.list_tools(version)
     assert tools[0].outputSchema is None
-    assert await registry.call_tool_result("own", {}, version) == {"content": [TextContent(text='{"text": "hi"}')]}
+    assert await registry.call_tool_result("own", {}, version) == {"content": [TextContent(text='{"text":"hi"}')]}
     assert "typing_extensions.TypedDict" in caplog.text
 
 
@@ -917,31 +901,60 @@ def day() -> datetime.date:
     return datetime.date(2027, 1, 1)
 
 
-# Tool, arguments, outputSchema at 2026-07-28, legacy content, structuredContent and its JSON text at 2026-07-28
+PathId = NewType("PathId", pathlib.PurePosixPath)
+Checked = NewType("Checked", Annotated[str, AfterValidator(str.upper)])
+Shout = Annotated[int, PlainSerializer(lambda n: "HI" + "!" * n, return_type=str)]
+
+
+class Label(RootModel[str]):
+    pass
+
+
+# Types that only go out as a string: they keep their schema, and their serializer is used
+
+
+def path() -> pathlib.PurePosixPath:
+    return pathlib.PurePosixPath("/a")
+
+
+def path_id() -> PathId:
+    return PathId(pathlib.PurePosixPath("/a"))
+
+
+def shout() -> Shout:
+    return 1
+
+
+def checked() -> Checked:
+    return Checked("hi")
+
+
+def label() -> Label:
+    return Label("hi")
+
+
+# Tool, arguments, outputSchema and structuredContent at 2026-07-28, and the JSON text at every version
 NON_OBJECT_RESULTS = [
-    pytest.param(maybe_count, {}, MAYBE_COUNT_SCHEMA, ["None"], None, "null", id="none"),
-    pytest.param(maybe_count, {"n": 3}, MAYBE_COUNT_SCHEMA, ["3"], 3, "3", id="int"),
-    pytest.param(
-        tags, {}, {"items": {"type": "string"}, "type": "array"}, ["a", "b"], ["a", "b"], '["a","b"]', id="list"
-    ),
-    pytest.param(flag, {}, {"type": "boolean"}, ["True"], True, "true", id="bool"),
+    pytest.param(maybe_count, {}, MAYBE_COUNT_SCHEMA, None, "null", id="none"),
+    pytest.param(maybe_count, {"n": 3}, MAYBE_COUNT_SCHEMA, 3, "3", id="int"),
+    pytest.param(tags, {}, {"items": {"type": "string"}, "type": "array"}, ["a", "b"], '["a","b"]', id="list"),
+    pytest.param(flag, {}, {"type": "boolean"}, True, "true", id="bool"),
     # Only str itself is left without a schema: types whose value is a string get one, and quoted JSON text
-    pytest.param(
-        maybe_name, {}, {"anyOf": [{"type": "string"}, {"type": "null"}]}, ["hi"], "hi", '"hi"', id="optional-str"
-    ),
-    pytest.param(choice, {}, {"enum": ["a", "b"], "type": "string"}, ["a"], "a", '"a"', id="literal"),
-    pytest.param(
-        color, {}, {"enum": ["red"], "title": "Color", "type": "string"}, ["red"], "red", '"red"', id="str-enum"
-    ),
-    pytest.param(
-        day, {}, {"format": "date", "type": "string"}, ["2027-01-01"], "2027-01-01", '"2027-01-01"', id="date"
-    ),
+    pytest.param(maybe_name, {}, {"anyOf": [{"type": "string"}, {"type": "null"}]}, "hi", '"hi"', id="optional-str"),
+    pytest.param(choice, {}, {"enum": ["a", "b"], "type": "string"}, "a", '"a"', id="literal"),
+    pytest.param(color, {}, {"enum": ["red"], "title": "Color", "type": "string"}, "red", '"red"', id="str-enum"),
+    pytest.param(path, {}, {"format": "path", "type": "string"}, "/a", '"/a"', id="path"),
+    pytest.param(path_id, {}, {"format": "path", "type": "string"}, "/a", '"/a"', id="new-type-of-path"),
+    pytest.param(shout, {}, {"type": "string"}, "HI!", '"HI!"', id="serializer-to-str"),
+    pytest.param(checked, {}, {"type": "string"}, "HI", '"HI"', id="new-type-with-a-validator"),
+    pytest.param(label, {}, {"title": "Label", "type": "string"}, "hi", '"hi"', id="root-model-of-str"),
+    pytest.param(day, {}, {"format": "date", "type": "string"}, "2027-01-01", '"2027-01-01"', id="date"),
 ]
 
 
-@pytest.mark.parametrize(("fn", "arguments", "schema", "legacy_text", "structured", "text"), NON_OBJECT_RESULTS)
+@pytest.mark.parametrize(("fn", "arguments", "schema", "structured", "text"), NON_OBJECT_RESULTS)
 async def test_non_object_return_is_structured_only_at_2026_07_28(
-    fn: Callable[..., Any], arguments: dict[str, Any], schema: Any, legacy_text: list[str], structured: Any, text: str
+    fn: Callable[..., Any], arguments: dict[str, Any], schema: Any, structured: Any, text: str
 ) -> None:
     mcp = AiohttpMCP()
     mcp.add_tool(fn, name="tool")
@@ -951,7 +964,7 @@ async def test_non_object_return_is_structured_only_at_2026_07_28(
     modern = await mcp.call_tool("tool", arguments, version="2026-07-28")
 
     assert schemas == [None, None, None, None, schema]
-    assert legacy == [{"content": [TextContent(text=t) for t in legacy_text]}] * 3
+    assert legacy == [{"content": [TextContent(text=text)]}] * 3
     assert modern == {"content": [TextContent(text=text)], "structuredContent": structured}
 
 
@@ -979,12 +992,15 @@ async def test_recursive_model_is_structured_only_at_2026_07_28() -> None:
 TEXT_LIKE_RETURNS = [
     pytest.param(str, "hi", "hi", id="str"),
     pytest.param(Annotated[str, "note"], "hi", "hi", id="annotated-str"),
-    pytest.param(bytes, b"hi", "b'hi'", id="bytes"),
-    pytest.param(None, None, "None", id="none"),
-    pytest.param(type(None), None, "None", id="none-type"),
+    pytest.param(bytes, b"hi", "hi", id="bytes"),
+    pytest.param(None, None, "null", id="none"),
+    pytest.param(type(None), None, "null", id="none-type"),
     pytest.param(Any, 3, "3", id="any"),
 ]
-TEXT_LIKE_RETURNS += [pytest.param(typing_extensions.TypeAliasType("Text", str), "hi", "hi", id="extensions-alias")]
+TEXT_LIKE_RETURNS += [
+    pytest.param(typing_extensions.TypeAliasType("Text", str), "hi", "hi", id="extensions-alias"),
+    pytest.param(typing_extensions.TypeAliasType("Raw", bytes), b"hi", "hi", id="alias-of-bytes"),
+]
 if sys.version_info >= (3, 12):
     TEXT_LIKE_RETURNS += [
         pytest.param(TypeAliasType("Text", Annotated[str, "note"]), "hi", "hi", id="type-alias"),
@@ -1047,17 +1063,18 @@ async def test_content_blocks_in_a_list_or_union_go_to_content_unchanged(annotat
     assert results == [{"content": [HI]}] * 4
 
 
-# A recursive alias Python 3.11 can spell: its core schema refers to itself through a definition
+# A recursive alias Python 3.11 can spell
 NestedBlocks = typing_extensions.TypeAliasType("NestedBlocks", "list[NestedBlocks] | TextContent")
 
 
 @pytest.mark.parametrize(
     ("annotation", "value"),
     [
-        # The validator wraps the model in the core schema, so only reading through Annotated finds the block
+        pytest.param(list[Annotated[TextContent, WithJsonSchema({"type": "object"})]], [HI], id="own-json-schema"),
+        # A validator wraps the model
         pytest.param(list[Annotated[TextContent, AfterValidator(lambda v: v)]], [HI], id="list-of-annotated"),
         pytest.param(Annotated[TextContent, AfterValidator(lambda v: v)] | None, HI, id="optional-annotated"),
-        # Found by following the definition, past the reference back to it
+        # The schema refers back to itself
         pytest.param(NestedBlocks, HI, id="recursive-extensions-alias"),
     ],
 )
@@ -1079,18 +1096,16 @@ async def test_content_block_below_annotated_or_a_reference_goes_to_content_unch
     assert results == [{"content": [HI]}] * 4
 
 
-async def test_value_not_matching_a_non_object_schema_is_a_tool_error_only_at_2026_07_28() -> None:
+async def test_value_not_matching_its_schema_is_a_tool_error_at_every_version() -> None:
     mcp = AiohttpMCP()
 
     @mcp.tool()
     def count() -> int:
         return "many"  # type: ignore[return-value]
 
-    legacy = [await mcp.call_tool("count", {}, version=v) for v in LEGACY_VERSIONS]
-    with pytest.raises(ToolError, match="does not match its output schema"):
-        await mcp.call_tool("count", {}, version="2026-07-28")
-
-    assert legacy == [{"content": [TextContent(text="many")]}] * 3
+    for version in [None, *LEGACY_VERSIONS, "2026-07-28"]:
+        with pytest.raises(ToolError, match="does not match its output schema"):
+            await mcp.call_tool("count", {}, version=version)
 
 
 @pytest.mark.parametrize("method", ["list_tools", "call_tool"])
@@ -1110,11 +1125,28 @@ class Note(BaseModel):
     body: TextContent
 
 
+class Blocks(RootModel[list[TextContent]]):
+    pass
+
+
+async def test_root_model_of_content_blocks_is_data() -> None:
+    mcp = AiohttpMCP()
+
+    @mcp.tool()
+    def blocks() -> Blocks | None:
+        return Blocks([HI])
+
+    result = await mcp.call_tool("blocks", {}, version="2026-07-28")
+
+    assert result["structuredContent"][0]["text"] == "hi"
+
+
 @pytest.mark.parametrize(
     ("annotation", "value"),
     [
         pytest.param(dict[str, TextContent], {"note": HI}, id="dict"),
         pytest.param(Note, Note(body=HI), id="model-field"),
+        pytest.param(dict[str, Blocks], {"notes": Blocks([HI])}, id="root-model-in-a-dict"),
     ],
 )
 async def test_content_block_inside_an_object_keeps_its_object_schema(annotation: Any, value: Any) -> None:
@@ -1152,9 +1184,166 @@ async def test_recursive_type_alias_is_structured_only_at_2026_07_28() -> None:
     assert modern == {"content": [TextContent(text="[1,[2]]")], "structuredContent": [1, [2]]}
 
 
-def test_structured_content_must_be_an_object() -> None:
+@pytest.mark.parametrize("version", [None, *LEGACY_VERSIONS, "2026-07-28"])
+async def test_value_that_is_no_object_breaks_a_hand_written_object_schema(version: str | None) -> None:
+    mcp = AiohttpMCP()
+
+    @mcp.tool()
+    def items() -> Annotated[list[int], WithJsonSchema({"type": "object"})]:
+        return [1]
+
     with pytest.raises(ToolError, match="not an object"):
-        _build_structured_content(TypeAdapter(list[int]), [1], object_only=True)
+        await mcp.call_tool("items", {}, version=version)
+
+
+# -- Tests: the annotation decides the data at every version (issue #251) --
+
+
+class Public(BaseModel):
+    name: str
+
+
+class Internal(Public):
+    secret: str
+
+
+INTERNAL = Internal(name="a", secret="s")
+
+
+@pytest.mark.parametrize("version", [None, *LEGACY_VERSIONS, "2026-07-28"])
+@pytest.mark.parametrize(
+    ("annotation", "value", "text"),
+    [
+        pytest.param(Public, INTERNAL, '{"name":"a"}', id="model"),
+        pytest.param(Public | None, INTERNAL, '{"name":"a"}', id="optional-model"),
+        pytest.param(list[Public], [INTERNAL], '[{"name":"a"}]', id="list-of-models"),
+        pytest.param(dict[str, Public], {"x": INTERNAL}, '{"x":{"name":"a"}}', id="dict-of-models"),
+    ],
+)
+async def test_field_the_annotation_does_not_declare_stays_out(
+    annotation: Any, value: Any, text: str, version: str | None
+) -> None:
+    def tool_fn() -> Any:
+        return value
+
+    tool_fn.__annotations__["return"] = annotation
+    mcp = AiohttpMCP()
+    mcp.add_tool(tool_fn, name="tool")
+
+    result = await mcp.call_tool("tool", {}, version=version)
+
+    content = result["content"] if isinstance(result, dict) else result
+    assert content == [TextContent(text=text)]
+
+
+@pytest.mark.parametrize(
+    ("annotation", "value", "content"),
+    [
+        # The documented limit: next to a content block a model has no schema, so no field is left out (#239)
+        pytest.param(Public | TextContent, INTERNAL, ['{"name":"a","secret":"s"}'], id="model-or-block"),
+        pytest.param(list[TextContent], [HI, Public(name="a")], ["hi", '{"name":"a"}'], id="model-in-a-list-of-blocks"),
+        pytest.param(TextContent, Public(name="a"), ['{"name":"a"}'], id="model-for-a-block"),
+        pytest.param(int | TextContent, "42", ["42"], id="str-for-an-int"),
+    ],
+)
+async def test_value_of_a_tool_that_returns_blocks_goes_out_by_what_it_is(
+    annotation: Any, value: Any, content: list[str]
+) -> None:
+    def tool_fn() -> Any:
+        return value
+
+    tool_fn.__annotations__["return"] = annotation
+    mcp = AiohttpMCP()
+    mcp.add_tool(tool_fn, name="tool")
+
+    assert await mcp.call_tool("tool", {}) == [TextContent(text=text) for text in content]
+
+
+async def test_block_in_a_nested_list_is_data() -> None:
+    """Only a list of blocks is content: one level further down a block is part of the value (review of PR #253)."""
+    mcp = AiohttpMCP()
+
+    @mcp.tool()
+    def pairs() -> list[tuple[Public, TextContent]]:
+        return [(INTERNAL, HI)]
+
+    [tool] = await mcp.list_tools(version="2026-07-28")
+    result = await mcp.call_tool("pairs", {}, version="2026-07-28")
+
+    assert tool.outputSchema is not None
+    assert result["structuredContent"] == [[{"name": "a"}, HI.model_dump(mode="json", by_alias=True)]]
+
+
+class Shown:
+    def __str__(self) -> str:
+        return "custom-repr"
+
+
+BLOCK = TextContent(text="block")
+IMAGE = ImageContent(data="abc", mimeType="image/png")
+
+
+@pytest.mark.parametrize("version", [None, *LEGACY_VERSIONS, "2026-07-28"])
+@pytest.mark.parametrize(
+    ("value", "content"),
+    [
+        pytest.param("hello", [TextContent(text="hello")], id="str"),
+        pytest.param({"key": "\u00e9"}, [TextContent(text='{"key":"\u00e9"}')], id="dict"),
+        pytest.param(["hello", 42], [TextContent(text='["hello",42]')], id="list"),
+        pytest.param([], [TextContent(text="[]")], id="empty-list"),
+        pytest.param(None, [TextContent(text="null")], id="none"),
+        pytest.param(True, [TextContent(text="true")], id="bool"),
+        pytest.param(b"hi", [TextContent(text="hi")], id="bytes"),
+        pytest.param(datetime.date(2027, 1, 1), [TextContent(text='"2027-01-01"')], id="date"),
+        pytest.param(INTERNAL, [TextContent(text='{"name":"a","secret":"s"}')], id="model"),
+        pytest.param(Shown(), [TextContent(text='"custom-repr"')], id="arbitrary-object"),
+        pytest.param(BLOCK, [BLOCK], id="block"),
+        pytest.param([BLOCK, IMAGE], [BLOCK, IMAGE], id="blocks"),
+        pytest.param((BLOCK, IMAGE), [BLOCK, IMAGE], id="tuple-of-blocks"),
+        pytest.param([BLOCK, "x", 1], [BLOCK, TextContent(text="x"), TextContent(text="1")], id="blocks-and-values"),
+    ],
+)
+async def test_content_of_a_tool_without_a_return_annotation(
+    value: Any, content: list[Content], version: str | None
+) -> None:
+    def tool_fn():  # type: ignore[no-untyped-def]
+        return value
+
+    mcp = AiohttpMCP()
+    mcp.add_tool(tool_fn, name="tool")
+
+    result = await mcp.call_tool("tool", {}, version=version)
+
+    assert result == (content if version is None else {"content": content})
+
+
+async def test_non_finite_float_without_a_return_annotation_is_a_tool_error() -> None:
+    mcp = AiohttpMCP()
+
+    @mcp.tool()
+    def ratio():  # type: ignore[no-untyped-def]
+        return math.nan
+
+    with pytest.raises(ToolError, match="Failed to serialize tool output"):
+        await mcp.call_tool("ratio", {})
+
+
+@pytest.mark.parametrize(
+    ("value", "content"),
+    [
+        pytest.param([], [], id="no-blocks"),
+        pytest.param(["a", BLOCK], [TextContent(text="a"), BLOCK], id="str-and-block"),
+        pytest.param(["a", "b"], [TextContent(text="a"), TextContent(text="b")], id="only-str"),
+    ],
+)
+async def test_items_of_a_list_declared_to_hold_blocks_are_one_block_each(value: Any, content: list[Content]) -> None:
+    mcp = AiohttpMCP()
+
+    @mcp.tool()
+    def parts() -> list[str | TextContent]:
+        return cast("list[str | TextContent]", value)
+
+    assert await mcp.call_tool("parts", {}) == content
 
 
 # -- Tests: NaN and Infinity in a structured result (issue #158) --
@@ -1166,18 +1355,16 @@ class Reading(BaseModel):
     x: float
 
 
-async def test_non_finite_float_result_is_a_tool_error_at_2026_07_28() -> None:
+async def test_non_finite_float_result_is_a_tool_error_at_every_version() -> None:
     mcp = AiohttpMCP()
 
     @mcp.tool()
     def ratio() -> float:
         return math.nan
 
-    legacy = [await mcp.call_tool("ratio", {}, version=v) for v in LEGACY_VERSIONS]
-    with pytest.raises(ToolError, match="does not match its output schema"):
-        await mcp.call_tool("ratio", {}, version="2026-07-28")
-
-    assert legacy == [{"content": [TextContent(text="nan")]}] * 3
+    for version in [None, *LEGACY_VERSIONS, "2026-07-28"]:
+        with pytest.raises(ToolError, match="does not match its output schema"):
+            await mcp.call_tool("ratio", {}, version=version)
 
 
 @pytest.mark.parametrize("version", STRUCTURED_VERSIONS)
