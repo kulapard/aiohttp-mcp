@@ -708,16 +708,16 @@ async def test_cancelled_request_leaves_no_task() -> None:
     app_builder = build_app_builder(json_response=True)
     body_requested = asyncio.Event()
 
-    async def blocked_body() -> str:
+    async def blocked_body() -> bytes:
         body_requested.set()
         await asyncio.Event().wait()
-        return ""
+        return b""
 
     request = MagicMock()
     request.method = "POST"
     # No Origin: past the Origin check
     request.headers = CIMultiDict({"accept": "application/json, text/event-stream", "content-type": "application/json"})
-    request.text = blocked_body
+    request.read = blocked_body
 
     before = asyncio.all_tasks()
     handler = asyncio.create_task(app_builder.streamable_http_handler(request))
