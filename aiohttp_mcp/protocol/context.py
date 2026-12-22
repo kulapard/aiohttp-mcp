@@ -83,6 +83,10 @@ class Context:
                 ctx = get_current_context()
                 db_pool = ctx.app["db_pool"]
                 ...
+
+        It is the application whose router serves the MCP path: under ``setup_mcp_subapp()``, the MCP
+        sub-application and not its parent. Read state the parent holds as ``ctx.request.config_dict["db_pool"]``,
+        which looks in the sub-application first, then in its parents.
         """
         request = self._request_context.request
         if request is None:
