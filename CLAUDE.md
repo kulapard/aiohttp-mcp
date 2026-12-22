@@ -323,3 +323,7 @@ The five default labels: `needs-triage`, `needs-info`, `ready-for-agent`, `ready
 ### Domain docs
 
 Single-context: `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.
+
+### Briefs for workers
+
+Before dispatching a worker, start its spec from `docs/agents/worker-brief.md` (implement an issue) or `docs/agents/review-brief.md` (review a PR).
