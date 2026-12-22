@@ -8,7 +8,7 @@ What a function receives and what a client gets follow from the function's annot
 
 The versions differ in what they let a server publish. 2025-03-26 has neither field, 2025-06-18 and 2025-11-25 allow only a schema with `type: "object"` at the root and an object in `structuredContent`, and 2026-07-28 allows any (`outputSchema` and `structuredContent` in `schema.ts` of each version). Until 1.0.0rc5 the library checked a result against its schema only where it could publish that schema (#92, #101). So `-> Public | None` returning a subclass of `Public` sent the subclass's own fields to every client before 2026-07-28 and only `Public`'s to the others, and a value that did not match its annotation was a tool error at one version and text at another (#251).
 
-Now a function with an output schema has its result validated and serialized by that schema at every version, and data is one text block with its JSON. pydantic builds the schemas, validates, converts and serializes. The library tells it only what it cannot know: which return types are content blocks, which go out as they are.
+Now a function with an output schema has its result validated and serialized by that schema at every version, and data is one text block with its JSON. pydantic builds the schemas, validates, converts and serializes. The library tells it only what it cannot know: which return types are content blocks or, in a prompt, messages, which go out as they are.
 
 ## Considered Options
 
@@ -20,3 +20,4 @@ Now a function with an output schema has its result validated and serialized by 
 
 - A client at a legacy version gets different text from some tools: `["a","b"]` in one block instead of two blocks, `null` instead of `None`, `"hi"` with quotes from `-> str | None`. A value that does not match the output schema of its annotation is a tool error everywhere.
 - A tool without a schema follows the same text rule, but no value is an error and no field is left out. That includes a return type that names a model next to content blocks (`-> Public | TextContent`): checking such a value would need a contract for each item of a list, which its rarity does not justify (#239).
+- The return type also tells a prompt's messages from data (#252). Looking at the value instead let a subclass of `GetPromptResult` returned from `-> BaseModel` send its undeclared fields.

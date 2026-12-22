@@ -14,14 +14,15 @@ import typing
 import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from types import GenericAlias
 from typing import Annotated, Any, Union, get_args, get_origin
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, WithJsonSchema, create_model
-from pydantic.errors import PydanticUndefinedAnnotation
+from pydantic.errors import PydanticUndefinedAnnotation, PydanticUserError
 from pydantic.json_schema import GenerateJsonSchema, JsonSchemaMode
 
 from .func_metadata import InvalidSignature
-from .models import AudioContent, Content, EmbeddedResource, ImageContent, ResourceLink, TextContent
+from .models import AudioContent, Content, EmbeddedResource, GetPromptResult, ImageContent, ResourceLink, TextContent
 from .typedefs import get_fn_name
 
 logger = logging.getLogger(__name__)
@@ -78,37 +79,59 @@ class Result:
 class Contract:
     """The annotations of a function, applied to its arguments and to what it returns. Built once, at registration.
 
-    It knows neither what the function is registered as nor the served version, so neither changes the data.
+    It does not know the served version, so the version does not change the data.
     """
 
     arg_model: type[ArgModelBase]
     # Of array, object and null, the types the published schema of each parameter allows, by the parameter's name there
     json_types: dict[str, frozenset[str]]
+    # Converts what ``**kwargs`` collects, by its annotation, and the JSON types of one such argument; None without it
+    extra_arguments: tuple[TypeAdapter[dict[str, Any]], frozenset[str]] | None
     # The JSON Schema of the serialized return value, whatever its root; None if there is nothing to describe
     output_schema: dict[str, Any] | None
     # The adapter of the return type; of Any without an output schema
     output_adapter: TypeAdapter[Any]
-    # The return type is a content block, or a list, sequence or union that holds one
+    # The return type is a content block (or a prompt's message), or a list, sequence or union that holds one
     returns_blocks: bool
 
     @classmethod
     def of(
-        cls, fn: Callable[..., Any], signature: inspect.Signature, label: str, skip_names: Sequence[str] = ()
+        cls,
+        fn: Callable[..., Any],
+        signature: inspect.Signature,
+        label: str,
+        skip_names: Sequence[str] = (),
+        ready: tuple[type, ...] = (),
     ) -> "Contract":
         """The contract of ``fn`` with ``signature``, resolved (``resolved_signature``).
 
         ``label`` names what is registered in a refusal, as ``Tool 'name'``. ``skip_names`` are parameters a client
-        does not pass, such as the ``Context``.
+        does not pass, such as the ``Context``. ``ready`` are types that go out as they are, next to content blocks:
+        the messages of a prompt.
         """
-        arg_model = _argument_model(fn, signature, label, skip_names)
-        schema = arg_model.clean_schema()
-        _refuse_x_mcp_header(schema, get_fn_name(fn))
+        try:
+            arg_model = _argument_model(fn, signature, label, skip_names)
+            schema = arg_model.clean_schema()
+        except PydanticUserError as e:
+            raise InvalidSignature(f"{label} has a parameter pydantic cannot describe: {e}") from e
         definitions = schema.get("$defs", {})
         json_types = {
             name: _allowed_json_types(parameter_schema, definitions, set())
             for name, parameter_schema in schema.get("properties", {}).items()
         }
-        return cls(arg_model, json_types, *_output(signature, label))
+        return cls(
+            arg_model,
+            json_types,
+            _extra_arguments(signature, label),
+            *_output(signature, label, _CONTENT_TYPES + ready),
+        )
+
+    def hides_name(self, parameter: str) -> bool:
+        """Whether an alias of ``parameter`` differs from its name, so that a value sent by the name misses it."""
+        fields = self.arg_model.model_fields
+        # A parameter named as a method of BaseModel has a field of another name, with its own as the alias
+        field = fields[parameter] if parameter in fields else fields[f"field_{parameter}"]
+        return any(alias not in (None, parameter) for alias in (field.alias, field.validation_alias))
 
     @property
     def input_schema(self) -> dict[str, Any]:
@@ -120,34 +143,37 @@ class Contract:
         Some clients send '["a", "b"]' for a list: a string that holds a JSON array, object or null is parsed first,
         if the parameter's schema allows that type. A parameter whose schema does not, such as ``Json[list[str]]`` or,
         for an object, ``str | None``, needs the string itself (#244).
+
+        An argument no parameter names goes to ``**kwargs``, and is dropped without it.
         """
+        adapter, extra_types = self.extra_arguments or (None, frozenset[str]())
         parsed = {
-            key: _pre_parsed(value, self.json_types.get(key, frozenset())) if isinstance(value, str) else value
+            key: _pre_parsed(value, self.json_types.get(key, extra_types)) if isinstance(value, str) else value
             for key, value in raw.items()
         }
-        return self.arg_model.model_validate(parsed).model_dump_one_level()
+        arguments = self.arg_model.model_validate(parsed).model_dump_one_level()
+        if adapter is not None:
+            arguments |= adapter.validate_python({key: v for key, v in parsed.items() if key not in arguments})
+        return arguments
 
     def result(self, value: Any) -> Result:
-        """What the function returned, as a client gets it; raises if it does not match the output schema.
+        """What the function returned, as a client gets it from a tool; raises if it does not match the output schema.
 
         With an output schema the value is data: validated and serialized as the return type declares it, so a field
         the type does not declare stays out. Without one no value is wrong, and nothing is left out: a model declared
         next to a content block goes out with every field it has (#239).
         """
-        if self.output_schema is not None:
-            data = self._validated(value)
-            # A schema a type writes itself may say object for a value that is none
-            if self.output_schema.get("type") == "object" and not isinstance(data, dict):
-                raise ValueError("not an object")
-            return Result([TextContent(text=_json(data))], data)
-        if isinstance(value, list | tuple) and (
-            self.returns_blocks or any(isinstance(item, _CONTENT_TYPES) for item in value)
-        ):
-            return Result([_block(item) for item in value])
-        return Result([_block(value)])
+        checked = self.checked(value)
+        if self.output_schema is None:
+            return Result(self._blocks(checked))
+        data = self._data(checked)
+        return Result([TextContent(text=_json(data))], data)
 
-    def _validated(self, value: Any) -> Any:
-        """``value`` checked against the return type and converted to what JSON holds.
+    def checked(self, value: Any) -> Any:
+        """What the function returned, validated and converted to what the return type declares.
+
+        Without an output schema that is the value itself. ``content`` and ``body`` package what this returns, so that
+        a validator runs once and the packaging follows the declared type: ``Json[date]`` gives a date, not a string.
 
         An instance of a model or dataclass is not validated again: a model changed after construction, or a stdlib
         dataclass built with a value that breaks a field constraint, goes out with that value (#160).
@@ -155,23 +181,60 @@ class Contract:
         it does not cover ``model_construct()``, ``model_copy(update=...)``, a change inside a container field or a
         nested model without the setting.
         """
-        validated = self.output_adapter.validate_python(value)
+        return value if self.output_schema is None else self.output_adapter.validate_python(value)
+
+    def content(self, checked: Any) -> list[Content]:
+        """The ``checked`` value as content blocks, for a client that gets no structured data: a string stays bare."""
+        return self._blocks(checked) if self.output_schema is None else [TextContent(text=self._text(checked)[0])]
+
+    def body(self, checked: Any) -> tuple[str | bytes, str]:
+        """The ``checked`` value as bytes or as one text, and its MIME type."""
+        return (checked, "application/octet-stream") if isinstance(checked, bytes) else self._text(checked)
+
+    def _text(self, checked: Any) -> tuple[str, str]:
+        """The ``checked`` value as one text and its MIME type: a string or bytes as text, anything else as its JSON."""
+        data = self._data(checked)
+        if isinstance(checked, str | bytes) and isinstance(data, str):
+            return data, "text/plain"
+        return _json(data), "application/json"
+
+    def _blocks(self, value: Any) -> list[Content]:
+        """A value no schema describes as content blocks."""
+        if isinstance(value, list | tuple) and (
+            self.returns_blocks or any(isinstance(item, _CONTENT_TYPES) for item in value)
+        ):
+            return [_block(item) for item in value]
+        return [_block(value)]
+
+    def _data(self, checked: Any) -> Any:
+        """The ``checked`` value converted to what JSON holds."""
+        if self.output_schema is None:
+            return _serialized(checked)
         # Pydantic only warns when a model was mutated into a value its schema forbids
         with warnings.catch_warnings():
             warnings.simplefilter("error")
-            return self.output_adapter.dump_python(validated, mode="json", by_alias=True)
+            data = self.output_adapter.dump_python(checked, mode="json", by_alias=True)
+        # A schema a type writes itself may say object for a value that is none
+        if self.output_schema.get("type") == "object" and not isinstance(data, dict):
+            raise ValueError("not an object")
+        return data
 
 
 def _block(value: Any) -> Content:
-    """The content block for a value no schema describes: a block or text as it is, anything else as its JSON.
+    """The content block for a value no schema describes: a block or text as it is, anything else as its JSON."""
+    if isinstance(value, _CONTENT_TYPES):
+        return value
+    data = _serialized(value)
+    return TextContent(text=data if isinstance(value, str | bytes) else _json(data))
+
+
+def _serialized(value: Any) -> Any:
+    """What JSON holds for a value no schema describes.
 
     The value goes out by what it is, whatever the return type says, and an object pydantic cannot serialize as its
     ``str()``.
     """
-    if isinstance(value, _CONTENT_TYPES):
-        return value
-    data = _ANY.dump_python(value, mode="json", by_alias=True, fallback=str)
-    return TextContent(text=data if isinstance(value, str | bytes) else _json(data))
+    return _ANY.dump_python(value, mode="json", by_alias=True, fallback=str)
 
 
 def _json(data: Any) -> str:
@@ -188,11 +251,14 @@ def _json(data: Any) -> str:
 _TEXT_LIKE_TYPES = (str, bytes, None, type(None), Any)
 
 
-def _output(signature: inspect.Signature, label: str) -> tuple[dict[str, Any] | None, TypeAdapter[Any], bool]:
+def _output(
+    signature: inspect.Signature, label: str, ready: tuple[type, ...]
+) -> tuple[dict[str, Any] | None, TypeAdapter[Any], bool]:
     """The output schema of the return annotation of ``signature``, the adapter, and whether it returns blocks.
 
     ``str``, ``bytes``, ``None`` and ``Any`` get no schema, since ``structuredContent`` would only repeat the text, and
-    neither does a content block, alone or in a list, sequence or union: it is content, not data to describe.
+    neither does a type of ``ready``, such as a content block, alone or in a list, sequence or union: it is content, not
+    data to describe.
 
     A name pydantic finds undefined in a type the annotation names, such as a field of a ``TypedDict``, raises
     ``InvalidSignature`` (#217). Any other failure to build a schema leaves the function without one, with a warning.
@@ -212,10 +278,10 @@ def _output(signature: inspect.Signature, label: str) -> tuple[dict[str, Any] | 
         ) from e
     except Exception:
         logger.warning(
-            "Could not generate outputSchema for %s with return annotation %r", label, annotation, exc_info=True
+            "Could not generate an output schema for %s with return annotation %r", label, annotation, exc_info=True
         )
         return text
-    if _returns_content_blocks(declared, adapter.core_schema):
+    if _returns_ready(declared, adapter.core_schema, ready):
         return None, _ANY, True
     # A text-like type the annotation does not show, such as a generic alias of str
     if not isinstance(declared, type) and _is_text_like_core_schema(adapter.core_schema):
@@ -223,19 +289,19 @@ def _output(signature: inspect.Signature, label: str) -> tuple[dict[str, Any] | 
     return schema, adapter, False
 
 
-def _returns_content_blocks(return_type: Any, core_schema: Mapping[str, Any]) -> bool:
-    """Whether a tool's return type is a content block, or a list, sequence or union that holds one, however spelled.
+def _returns_ready(return_type: Any, core_schema: Mapping[str, Any], ready: tuple[type, ...]) -> bool:
+    """Whether a return type is one of ``ready``, or a list, sequence or union that holds one, however spelled.
 
     The resolved return type decides where it can be read, and a class always decides: that holds
     when a validator or a pydantic release before 2.4 wraps the model in its core schema. Anything
     else, such as a generic type alias or a forward reference inside an alias, is settled by
     pydantic's core schema.
     """
-    if _holds_content_block(return_type, set()):
+    if _holds_ready(return_type, ready, set()):
         return True
     if isinstance(return_type, type):
         return False
-    return _core_holds_content_block(core_schema, {}, set())
+    return _core_holds_ready(core_schema, ready, {}, set())
 
 
 def _read_through(tp: Any, seen_aliases: set[int]) -> Any:
@@ -266,37 +332,45 @@ def _alias_value(tp: Any, seen_aliases: set[int]) -> Any:
     return tp
 
 
-def _holds_content_block(tp: Any, seen_aliases: set[int]) -> bool:
-    """Whether a type is a content block, or a list, sequence or union that holds one.
+def _as_items(ready: tuple[type, ...]) -> tuple[type, ...]:
+    """The types of ``ready`` that go out as they are in a list too: not the whole result of a prompt."""
+    return tuple(tp for tp in ready if not issubclass(tp, GetPromptResult))
+
+
+def _holds_ready(tp: Any, ready: tuple[type, ...], seen_aliases: set[int]) -> bool:
+    """Whether a type is one of ``ready``, or a list, sequence or union that holds one.
 
     Reads through ``Annotated`` and type aliases, each alias once.
     """
     tp = _read_through(tp, seen_aliases)
     origin = get_origin(tp)
     if origin is Union or origin is types.UnionType:
-        return any(_holds_content_block(arg, seen_aliases) for arg in get_args(tp))
+        return any(_holds_ready(arg, ready, seen_aliases) for arg in get_args(tp))
     if origin in (list, Sequence, Iterable):
         args = get_args(tp)
-        return bool(args) and _holds_content_block(args[0], seen_aliases)
-    return isinstance(tp, type) and issubclass(tp, _CONTENT_TYPES)
+        return bool(args) and _holds_ready(args[0], _as_items(ready), seen_aliases)
+    return isinstance(tp, type) and issubclass(tp, ready)
 
 
-def _core_holds_content_block(
-    schema: Mapping[str, Any], definitions: dict[str, Mapping[str, Any]], seen_refs: set[str]
+def _core_holds_ready(
+    schema: Mapping[str, Any],
+    ready: tuple[type, ...],
+    definitions: dict[str, Mapping[str, Any]],
+    seen_refs: set[str],
 ) -> bool:
-    """Whether a pydantic core schema is a content block model, or a list, optional or union that holds one."""
+    """Whether a pydantic core schema is a model of ``ready``, or a list, optional or union that holds one."""
     schema, definitions = _core_followed(schema, definitions, seen_refs)
     match schema["type"]:
         case "model":
-            return issubclass(schema["cls"], _CONTENT_TYPES)
+            return issubclass(schema["cls"], ready)
         case "list" | "generator":
             items = schema.get("items_schema")
-            return items is not None and _core_holds_content_block(items, definitions, seen_refs)
+            return items is not None and _core_holds_ready(items, _as_items(ready), definitions, seen_refs)
         case "nullable":
-            return _core_holds_content_block(schema["schema"], definitions, seen_refs)
+            return _core_holds_ready(schema["schema"], ready, definitions, seen_refs)
         case "union":
             choices = [choice[0] if isinstance(choice, tuple) else choice for choice in schema["choices"]]
-            return any(_core_holds_content_block(choice, definitions, seen_refs) for choice in choices)
+            return any(_core_holds_ready(choice, ready, definitions, seen_refs) for choice in choices)
     return False
 
 
@@ -334,11 +408,14 @@ def _argument_model(
     """The pydantic model of the parameters of ``fn``, without ``skip_names``."""
     fields: dict[str, Any] = {}
     for param in signature.parameters.values():
+        if param.name in skip_names or param.kind in (param.VAR_POSITIONAL, param.VAR_KEYWORD):
+            continue
         if param.name.startswith("_"):
             raise InvalidSignature(f"Parameter {param.name} of {get_fn_name(fn)} cannot start with '_'")
-        if param.name in skip_names:
-            continue
         field_name, field_definition = _field_definition(param)
+        # ``json`` has the field ``field_json``, which would replace that of a parameter ``field_json``
+        if field_name in fields:
+            raise InvalidSignature(f"{label} parameter {param.name} collides with another one: rename {field_name}")
         fields[field_name] = field_definition
 
     model = create_model(f"{get_fn_name(fn)}Arguments", __base__=ArgModelBase, **fields)
@@ -350,6 +427,24 @@ def _argument_model(
             f"{label} parameter annotations name a type whose annotation does not resolve: {e.message}"
         ) from e
     return model
+
+
+def _extra_arguments(
+    signature: inspect.Signature, label: str
+) -> tuple[TypeAdapter[dict[str, Any]], frozenset[str]] | None:
+    """The adapter of what ``**kwargs`` collects and the JSON types of one such argument, or None without it."""
+    for param in signature.parameters.values():
+        if param.kind is param.VAR_KEYWORD:
+            collected: Any = GenericAlias(dict, (str, Any if param.annotation is param.empty else param.annotation))
+            try:
+                adapter = TypeAdapter[dict[str, Any]](collected)
+                schema = adapter.json_schema()
+            except (PydanticUserError, PydanticUndefinedAnnotation) as e:
+                raise InvalidSignature(f"{label} has an unsupported annotation of **{param.name}: {e}") from e
+            item = schema.get("additionalProperties", {})
+            types = _allowed_json_types(item, schema.get("$defs", {}), set()) if isinstance(item, dict) else frozenset()
+            return adapter, types
+    return None
 
 
 def _field_definition(param: inspect.Parameter) -> tuple[str, Any]:
@@ -374,7 +469,7 @@ def _field_definition(param: inspect.Parameter) -> tuple[str, Any]:
     return field_name, annotated_type
 
 
-def _refuse_x_mcp_header(schema: dict[str, Any], fn_name: str) -> None:
+def refuse_x_mcp_header(schema: dict[str, Any], fn_name: str) -> None:
     """Refuse a parameter whose input schema asks clients to mirror a value into an ``Mcp-Param-{Name}`` header.
 
     2026-07-28, Streamable HTTP, Server Behavior for Custom Headers: the server "MUST validate that encoded header

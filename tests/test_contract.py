@@ -94,6 +94,19 @@ async def test_parameter_starting_with_underscore_raises() -> None:
         contract(f)
 
 
+def json_first(json: int, field_json: int) -> None: ...
+
+
+def json_last(field_json: int, json: int) -> None: ...
+
+
+@pytest.mark.parametrize("fn", [json_first, json_last])
+async def test_parameter_that_would_replace_another_is_refused(fn: Callable[..., None]) -> None:
+    """``json`` is the field ``field_json`` of the argument model: one of the two values was lost (PR #254)."""
+    with pytest.raises(InvalidSignature, match="rename field_json"):
+        contract(fn)
+
+
 async def test_alias_for_basemodel_attribute() -> None:
     """Parameters named after BaseModel methods (like 'json') get aliased."""
 
@@ -229,7 +242,7 @@ async def test_x_mcp_header_is_refused_until_it_is_supported(fn: Callable[..., N
     the server "MUST validate that encoded header values [...] match the corresponding values in the request body"
     (2026-07-28, Streamable HTTP, Server Behavior for Custom Headers)."""
     with pytest.raises(InvalidSignature) as error:
-        contract(fn)
+        AiohttpMCP().add_tool(fn)
 
     assert str(error.value) == (
         f"Parameter {parameter} of {fn.__name__} has x-mcp-header in its input schema, which is not supported"
@@ -239,7 +252,11 @@ async def test_x_mcp_header_is_refused_until_it_is_supported(fn: Callable[..., N
 async def test_recursive_model_without_x_mcp_header_is_accepted() -> None:
     def walk(tree: Node, depth: int) -> None: ...
 
-    assert set(contract(walk).input_schema["properties"]) == {"tree", "depth"}
+    mcp = AiohttpMCP()
+    mcp.add_tool(walk)
+
+    [tool] = await mcp.list_tools()
+    assert set(tool.inputSchema["properties"]) == {"tree", "depth"}
 
 
 async def test_tool_with_x_mcp_header_is_not_registered() -> None:
@@ -288,7 +305,7 @@ def key_in_dependencies(item: NamedByDependency) -> None: ...
 )
 async def test_x_mcp_header_as_data_is_accepted(fn: Callable[..., None]) -> None:
     """Only the ``x-mcp-header`` keyword of a schema asks for a header, not a property or a value of that name."""
-    contract(fn)
+    AiohttpMCP().add_tool(fn)
 
 
 async def test_unresolvable_annotation_raises() -> None:
@@ -413,4 +430,8 @@ async def test_deeply_nested_schema_is_accepted() -> None:
 
     def deep(x: Annotated[list[Any], WithJsonSchema(schema)]) -> None: ...
 
-    assert set(contract(deep).input_schema["properties"]) == {"x"}
+    mcp = AiohttpMCP()
+    mcp.add_tool(deep)
+
+    [tool] = await mcp.list_tools()
+    assert set(tool.inputSchema["properties"]) == {"x"}
