@@ -4,7 +4,8 @@ from collections.abc import Callable
 from typing import Annotated, Any
 
 import pytest
-from pydantic import BaseModel, ConfigDict, Field, WithJsonSchema
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, Json, WithJsonSchema
+from typing_extensions import TypeAliasType
 
 from aiohttp_mcp import AiohttpMCP
 from aiohttp_mcp.protocol.func_metadata import FuncMetadata, InvalidSignature, func_metadata, resolved_signature
@@ -29,6 +30,27 @@ def metadata(fn: Callable[..., Any], skip_names: tuple[str, ...] = ()) -> FuncMe
     """``func_metadata`` of ``fn`` as registration calls it, with the resolved signature of a tool named after it."""
     label = f"Tool {fn.__name__!r}"
     return func_metadata(fn, resolved_signature(fn, label), label, skip_names)
+
+
+class Point(BaseModel):
+    x: int
+
+
+# Recursive aliases: their published schemas are a $ref that leads back to itself
+Tree = TypeAliasType("Tree", "list[Tree] | int")
+Loop = TypeAliasType("Loop", "Loop | str")  # type: ignore[misc]  # pydantic accepts it
+
+
+async def received(annotation: Any, value: Any) -> Any:
+    """What a tool whose one parameter has ``annotation`` receives when the client sends ``value``."""
+
+    def f(x: Any) -> Any:
+        return x
+
+    f.__annotations__["x"] = annotation
+    return await metadata(f).call_fn_with_arg_validation(
+        fn=f, arguments_to_validate={"x": value}, arguments_to_pass_directly=None
+    )
 
 
 async def test_basic_function_metadata() -> None:
@@ -319,7 +341,7 @@ async def test_pre_parse_json_aliased_parameter() -> None:
 
 
 async def test_pre_parse_json_ignores_text_that_is_not_json() -> None:
-    """A string that is not JSON is passed on as is, for a parameter that is not a plain ``str``."""
+    """A string that is not JSON is passed on as is, also when its type allows ``null``."""
 
     def f(name: str | None) -> str | None:
         return name
@@ -331,6 +353,73 @@ async def test_pre_parse_json_ignores_text_that_is_not_json() -> None:
         arguments_to_pass_directly=None,
     )
     assert result == "hello"
+
+
+@pytest.mark.parametrize(
+    ("annotation", "text", "expected"),
+    [
+        pytest.param(Json[list[int]], "[1,2]", [1, 2], id="type-json-list"),
+        pytest.param(Json[Point], '{"x":1}', Point(x=1), id="type-json-model"),
+        pytest.param(Json[int | None], "null", None, id="type-json-null"),  # type: ignore[misc]
+        pytest.param(Json[list[int]] | None, "[1,2]", [1, 2], id="anyOf-json-list"),
+        pytest.param(str | None, '{"a":1}', '{"a":1}', id="anyOf-object"),
+        pytest.param(str | dict[str, int], "[1]", "[1]", id="anyOf-array"),
+        pytest.param(str | list[int], "null", "null", id="anyOf-null"),
+        pytest.param(Tree | str, '{"a":1}', '{"a":1}', id="ref"),
+        pytest.param(Loop, "[1]", "[1]", id="ref-to-itself"),
+    ],
+)
+async def test_json_string_of_a_type_the_schema_does_not_allow_stays_a_string(
+    annotation: Any, text: str, expected: Any
+) -> None:
+    """The parameter gets the string as sent, which ``Json[...]`` then decodes itself (#244)."""
+    assert await received(annotation, text) == expected
+
+
+@pytest.mark.parametrize(
+    ("annotation", "text", "expected"),
+    [
+        pytest.param(list[int], "[1,2]", [1, 2], id="type"),
+        pytest.param(
+            Annotated[Any, WithJsonSchema({"type": ["array", "null"]})], "[1,2]", [1, 2], id="type-list-of-types"
+        ),
+        pytest.param(list[int] | None, "[1,2]", [1, 2], id="anyOf-array"),
+        pytest.param(str | dict[str, int], '{"a":1}', {"a": 1}, id="anyOf-object"),
+        pytest.param(str | None, "null", None, id="anyOf-null"),
+        pytest.param(
+            Annotated[Any, WithJsonSchema({"oneOf": [{"type": "string"}, {"type": "array"}]})], "[1]", [1], id="oneOf"
+        ),
+        pytest.param(Point, '{"x":1}', Point(x=1), id="ref"),
+        pytest.param(Point | str, '{"x":1}', Point(x=1), id="anyOf-ref"),
+        pytest.param(Tree, "[1,[2]]", [1, [2]], id="ref-to-anyOf"),
+        pytest.param(Any, "[1]", [1], id="no-restriction"),
+    ],
+)
+async def test_json_string_of_a_type_the_schema_allows_is_parsed(annotation: Any, text: str, expected: Any) -> None:
+    assert await received(annotation, text) == expected
+
+
+async def test_json_string_for_an_unannotated_parameter_stays_a_string() -> None:
+    """Its published schema is ``"type": "string"``."""
+
+    def f(x):  # type: ignore[no-untyped-def]
+        return x
+
+    result = await metadata(f).call_fn_with_arg_validation(
+        fn=f, arguments_to_validate={"x": "[1]"}, arguments_to_pass_directly=None
+    )
+    assert result == "[1]"
+
+
+async def test_json_string_argument_is_validated_once() -> None:
+    seen: list[Any] = []
+
+    def record(value: Any) -> Any:
+        seen.append(value)
+        return value
+
+    await received(Annotated[str | list[int], AfterValidator(record)], "[1]")
+    assert seen == [[1]]
 
 
 async def test_pre_parse_json_ignores_unknown_key() -> None:
