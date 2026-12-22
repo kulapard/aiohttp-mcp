@@ -15,7 +15,6 @@ from typing import Annotated, Any, ForwardRef, Literal, Union, get_args, get_ori
 import typing_extensions  # not declared: every pydantic>=2.11.0,<3 requires it (2.11.0: >=4.12.2)
 from pydantic import BaseModel, ConfigDict, Field, WithJsonSchema, create_model
 from pydantic.errors import PydanticUndefinedAnnotation
-from pydantic.fields import FieldInfo
 from pydantic.json_schema import GenerateJsonSchema, JsonSchemaMode
 
 from .typedefs import get_fn_name
@@ -64,6 +63,8 @@ class FuncMetadata(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     arg_model: Annotated[type[ArgModelBase], WithJsonSchema(None)]
+    # Of array, object and null, the types the published schema of each parameter allows, by the parameter's name there
+    json_types: dict[str, frozenset[str]]
 
     async def call_fn_with_arg_validation(
         self,
@@ -79,44 +80,54 @@ class FuncMetadata(BaseModel):
         return await call_awaiting(fn, arguments_parsed_dict)
 
     def _pre_parse_json(self, data: dict[str, Any]) -> dict[str, Any]:
-        """Pre-parse string values that should be JSON.
+        """Parse each string that holds a JSON array, object or null, if its parameter's schema allows that type.
 
-        Handles cases like '["a", "b"]' being passed as a string instead of a list.
+        Some clients send '["a", "b"]' for a list. A parameter whose schema does not allow the type, such as
+        ``Json[list[str]]`` or, for an object, ``str | None``, needs the string itself (#244).
         """
-        new_data = data.copy()
-
-        key_to_field_info = self._field_info_by_key()
-        for data_key, data_value in data.items():
-            if data_key not in key_to_field_info:
-                continue
-            field_info = key_to_field_info[data_key]
-            if isinstance(data_value, str) and field_info.annotation is not str:
-                new_data[data_key] = _pre_parsed(data_value)
-
-        return new_data
-
-    def _field_info_by_key(self) -> dict[str, FieldInfo]:
-        """Each field of the argument model by its name and, if it has one, by its alias."""
-        key_to_field_info: dict[str, FieldInfo] = {}
-        for field_name, field_info in self.arg_model.model_fields.items():
-            key_to_field_info[field_name] = field_info
-            if field_info.alias:
-                key_to_field_info[field_info.alias] = field_info
-        return key_to_field_info
+        return {
+            key: _pre_parsed(value, self.json_types.get(key, frozenset())) if isinstance(value, str) else value
+            for key, value in data.items()
+        }
 
 
-def _pre_parsed(value: str) -> Any:
-    """``value`` parsed if it is a JSON array, object or null.
-
-    A JSON string, number or boolean, or text that is not JSON, gives ``value`` itself.
-    """
+def _pre_parsed(value: str, allowed: frozenset[str]) -> Any:
+    """``value`` parsed if it is a JSON array, object or null and ``allowed`` has that type, else ``value`` itself."""
+    if not allowed:
+        return value
     try:
         pre_parsed = json.loads(value)
     except json.JSONDecodeError:
         return value
-    if isinstance(pre_parsed, str | int | float):
-        return value
-    return pre_parsed
+    return pre_parsed if _PRE_PARSED_TYPES.get(type(pre_parsed)) in allowed else value
+
+
+# The JSON types a string argument is parsed to, by the Python type json.loads gives
+_PRE_PARSED_TYPES = {list: "array", dict: "object", type(None): "null"}
+
+
+def _allowed_json_types(schema: Any, definitions: dict[str, Any], seen: set[str]) -> frozenset[str]:
+    """The types of ``_PRE_PARSED_TYPES`` that ``schema`` allows: all of them if it does not restrict the type.
+
+    ``contentSchema`` does not count: it describes the text inside a string. A ``$ref`` that was read before adds
+    nothing, which ends a cycle of references.
+    """
+    every_type = frozenset(_PRE_PARSED_TYPES.values())
+    if not isinstance(schema, dict):  # a boolean schema, which only a hand-written schema has
+        return every_type
+    if "type" in schema:
+        named = schema["type"]
+        return every_type.intersection([named] if isinstance(named, str) else named)
+    if "$ref" in schema:
+        ref = schema["$ref"]
+        if ref in seen:
+            return frozenset()
+        seen.add(ref)
+        return _allowed_json_types(definitions.get(ref.removeprefix("#/$defs/"), {}), definitions, seen)
+    branches = schema.get("anyOf", schema.get("oneOf"))
+    if branches is None:
+        return every_type
+    return frozenset().union(*(_allowed_json_types(branch, definitions, seen) for branch in branches))
 
 
 async def call_awaiting(fn: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
@@ -326,8 +337,14 @@ def func_metadata(
             f"{label} parameter annotations name a type whose annotation does not resolve: {e.message}"
         ) from e
 
-    _refuse_x_mcp_header(arguments_model, get_fn_name(func))
-    return FuncMetadata(arg_model=arguments_model)
+    schema = arguments_model.clean_schema()
+    _refuse_x_mcp_header(schema, get_fn_name(func))
+    definitions = schema.get("$defs", {})
+    json_types = {
+        name: _allowed_json_types(parameter_schema, definitions, set())
+        for name, parameter_schema in schema.get("properties", {}).items()
+    }
+    return FuncMetadata(arg_model=arguments_model, json_types=json_types)
 
 
 def _field_definition(param: inspect.Parameter) -> tuple[str, Any]:
@@ -352,14 +369,13 @@ def _field_definition(param: inspect.Parameter) -> tuple[str, Any]:
     return field_name, annotated_type
 
 
-def _refuse_x_mcp_header(arguments_model: type[ArgModelBase], fn_name: str) -> None:
+def _refuse_x_mcp_header(schema: dict[str, Any], fn_name: str) -> None:
     """Refuse a parameter whose input schema asks clients to mirror a value into an ``Mcp-Param-{Name}`` header.
 
     2026-07-28, Streamable HTTP, Server Behavior for Custom Headers: the server "MUST validate that encoded header
     values [...] match the corresponding values in the request body". Until the server does (#191), a tool that
     asks for such a header would let a gateway route on a value the tool never sees.
     """
-    schema = arguments_model.clean_schema()
     definitions = schema.get("$defs", {})
     for parameter, parameter_schema in schema.get("properties", {}).items():
         if _has_x_mcp_header(parameter_schema, definitions, set()):
