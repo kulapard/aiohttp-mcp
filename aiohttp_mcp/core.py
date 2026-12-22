@@ -14,9 +14,9 @@ from .protocol.models import (
     GetPromptResult,
     Icon,
     Prompt,
+    ReadResourceContents,
     Resource,
     ResourceTemplate,
-    TextResourceContents,
     Tool,
     ToolAnnotations,
 )
@@ -217,7 +217,7 @@ class AiohttpMCP:
             return await self._registry.call_tool(name, arguments)
         return await self._registry.call_tool_result(name, arguments, version)
 
-    async def read_resource(self, uri: AnyUrl | str) -> Iterable[TextResourceContents]:
+    async def read_resource(self, uri: AnyUrl | str) -> Iterable[ReadResourceContents]:
         """Read a resource by URI."""
         return await self._registry.read_resource(uri)
 

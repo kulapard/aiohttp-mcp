@@ -1,0 +1,283 @@
+"""Resources and prompts convert their arguments and results by the annotations, as tools do (issue #252, ADR 0005)."""
+
+import base64
+import datetime
+from typing import Annotated, Any, NewType
+
+import pytest
+from pydantic import AfterValidator, BaseModel, Json
+
+from aiohttp_mcp.protocol.func_metadata import InvalidSignature
+from aiohttp_mcp.protocol.models import (
+    INTERNAL_ERROR,
+    INVALID_PARAMS,
+    VERSION_RULES,
+    GetPromptResult,
+    ImageContent,
+    JSONRPCError,
+    JSONRPCRequest,
+    PromptMessage,
+    TextContent,
+)
+from aiohttp_mcp.protocol.registry import Registry
+from aiohttp_mcp.protocol.server import MCPServer
+
+VERSIONS = list(VERSION_RULES)
+
+
+class Public(BaseModel):
+    name: str
+
+
+class Internal(Public):
+    secret: str = "s"
+
+
+Upper = NewType("Upper", Annotated[str, AfterValidator(str.upper)])
+INTERNAL = Internal(name="a")
+HI = TextContent(text="hi")
+IMAGE = ImageContent(data="aGk=", mimeType="image/png")
+
+
+async def _send(registry: Registry, method: str, params: dict[str, Any], version: str) -> Any:
+    """The result of a request, or its error."""
+    response = await MCPServer(registry=registry).handle_request(
+        JSONRPCRequest(id=1, method=method, params=params), version
+    )
+    return response.error if isinstance(response, JSONRPCError) else response.result
+
+
+def _returning(annotation: Any, value: Any) -> Any:
+    def fn() -> Any:
+        return value
+
+    fn.__annotations__["return"] = annotation
+    return fn
+
+
+# -- Arguments -------------------------------------------------------------
+
+
+ARGUMENTS = [
+    pytest.param(int, "5", 5, id="int"),
+    pytest.param(bool, "true", True, id="bool"),
+    pytest.param(datetime.date, "2027-01-01", datetime.date(2027, 1, 1), id="date"),
+    pytest.param(str, "5", "5", id="str"),
+    pytest.param(Any, "5", "5", id="any"),
+]
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize("variadic", [False, True], ids=["named", "kwargs"])
+@pytest.mark.parametrize(("annotation", "sent", "received"), ARGUMENTS)
+async def test_argument_is_converted_to_its_annotation(
+    annotation: Any, sent: str, received: Any, variadic: bool, version: str
+) -> None:
+    calls: list[Any] = []
+
+    def named(x: Any) -> None:
+        calls.append(x)
+
+    def collected(**x: Any) -> None:
+        calls.append(x["x"])
+
+    fn = collected if variadic else named
+    fn.__annotations__["x"] = annotation
+    registry = Registry()
+    registry.register_resource(fn, uri="r://{x}")
+    registry.register_prompt(fn, name="p")
+
+    await _send(registry, "resources/read", {"uri": f"r://{sent}"}, version)
+    await _send(registry, "prompts/get", {"name": "p", "arguments": {"x": sent}}, version)
+
+    assert calls == [received, received]
+    assert [type(call) for call in calls] == [type(received)] * 2
+
+
+async def test_json_string_argument_of_a_prompt_is_parsed() -> None:
+    """A prompt's arguments are strings, so a list or a model comes as its JSON, also in ``**kwargs``."""
+    registry = Registry()
+
+    def prompt(user: Public, **tags: list[int]) -> str:
+        return f"{user.name} {tags}"
+
+    registry.register_prompt(prompt, name="p")
+
+    result = await registry.get_prompt("p", {"user": '{"name":"a"}', "x": "[1,2]"})
+
+    assert result.messages[0].content == TextContent(text="a {'x': [1, 2]}")
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+async def test_prompt_argument_that_does_not_convert_is_invalid_params(version: str) -> None:
+    """Prompts, Implementation Considerations: "Servers SHOULD validate prompt arguments before processing"."""
+    registry = Registry()
+
+    def prompt(n: int) -> str:
+        raise AssertionError("not called")
+
+    registry.register_prompt(prompt, name="p")
+
+    error = await _send(registry, "prompts/get", {"name": "p", "arguments": {"n": "abc"}}, version)
+
+    assert error.code == INVALID_PARAMS
+    assert error.message == (
+        "Invalid argument for prompt 'p': n: Input should be a valid integer, unable to parse string as an integer"
+    )
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+async def test_uri_parameter_that_does_not_convert_names_no_resource(version: str) -> None:
+    registry = Registry()
+
+    def user(n: int) -> str:
+        raise AssertionError("not called")
+
+    registry.register_resource(user, uri="users://{n}")
+
+    error = await _send(registry, "resources/read", {"uri": "users://abc"}, version)
+
+    assert error.code == VERSION_RULES[version].unknown_resource_code
+    assert error.message == "Unknown resource: users://abc"
+
+
+async def test_uri_goes_to_the_next_template_when_a_parameter_does_not_convert() -> None:
+    registry = Registry()
+
+    def by_id(n: int) -> str:
+        return "id"
+
+    def by_name(name: str) -> str:
+        return "name"
+
+    registry.register_resource(by_id, uri="users://{n}")
+    registry.register_resource(by_name, uri="users://{name}")
+
+    [by_number] = await registry.read_resource("users://1")
+    [by_text] = await registry.read_resource("users://abc")
+
+    assert [getattr(c, "text", None) for c in (by_number, by_text)] == ["id", "name"]
+
+
+class Opaque:
+    pass
+
+
+@pytest.mark.parametrize("variadic", [False, True], ids=["named", "kwargs"])
+def test_parameter_of_a_type_pydantic_does_not_know_is_refused(variadic: bool) -> None:
+    def named(x: Opaque) -> None: ...
+
+    def collected(**x: Opaque) -> None: ...
+
+    fn = collected if variadic else named
+    registry = Registry()
+
+    with pytest.raises(InvalidSignature, match=r"^Resource 'r://\{x\}' has "):
+        registry.register_resource(fn, uri="r://{x}")
+    with pytest.raises(InvalidSignature, match=r"^Prompt 'p' has "):
+        registry.register_prompt(fn, name="p")
+
+
+# -- Results ---------------------------------------------------------------
+
+
+RESULTS = [
+    pytest.param(Public, INTERNAL, '{"name":"a"}', "application/json", id="model"),
+    pytest.param(list[Public], [INTERNAL], '[{"name":"a"}]', "application/json", id="list-of-models"),
+    pytest.param(Public | None, None, "null", "application/json", id="none"),
+    pytest.param(Any, {"a": 1}, '{"a":1}', "application/json", id="any"),
+    pytest.param(datetime.date, datetime.date(2027, 1, 1), '"2027-01-01"', "application/json", id="date"),
+    pytest.param(str, "hi", "hi", "text/plain", id="str"),
+    pytest.param(str | None, "hi", "hi", "text/plain", id="optional-str"),
+    pytest.param(str | None, b"hi", "hi", "text/plain", id="bytes-for-a-str"),
+    pytest.param(Upper, "hi", "HI", "text/plain", id="str-with-a-validator"),
+    pytest.param(Json[Public], '{"name":"a","secret":"s"}', '{"name":"a"}', "application/json", id="json-string"),
+]
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize(("annotation", "value", "text", "mime_type"), RESULTS)
+async def test_result_goes_out_by_its_annotation(
+    annotation: Any, value: Any, text: str, mime_type: str, version: str
+) -> None:
+    """A string is the text itself, also from ``str | None``; any other data is its JSON without undeclared fields."""
+    registry = Registry()
+    fn = _returning(annotation, value)
+    registry.register_resource(fn, uri="r://x")
+    registry.register_prompt(fn, name="p")
+
+    resource = await _send(registry, "resources/read", {"uri": "r://x"}, version)
+    prompt = await _send(registry, "prompts/get", {"name": "p"}, version)
+
+    assert resource["contents"] == [{"uri": "r://x", "mimeType": mime_type, "text": text}]
+    assert prompt["messages"] == [{"role": "user", "content": {"type": "text", "text": text}}]
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize("annotation", [bytes, Any, bytes | None, Public | bytes])
+async def test_bytes_of_a_resource_are_a_blob(annotation: Any, version: str) -> None:
+    """Resources, Binary Content."""
+    registry = Registry()
+    registry.register_resource(_returning(annotation, b"\xff\x00"), uri="r://x")
+
+    result = await _send(registry, "resources/read", {"uri": "r://x"}, version)
+
+    blob = base64.b64encode(b"\xff\x00").decode()
+    assert result["contents"] == [{"uri": "r://x", "mimeType": "application/octet-stream", "blob": blob}]
+
+
+@pytest.mark.parametrize("value", [b"hi", "hi", {"a": 1}])
+async def test_mime_type_of_the_registration_wins(value: Any) -> None:
+    registry = Registry()
+    registry.register_resource(_returning(Any, value), uri="r://x", mime_type="image/png")
+
+    [contents] = await registry.read_resource("r://x")
+
+    assert contents.mimeType == "image/png"
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize("value", [3, "text", b"bytes"])
+async def test_result_that_does_not_match_its_annotation_is_an_internal_error(value: Any, version: str) -> None:
+    """Resources and Prompts, Error Handling: "Internal errors: -32603"."""
+    registry = Registry()
+    fn = _returning(Public, value)
+    registry.register_resource(fn, uri="r://x")
+    registry.register_prompt(fn, name="p")
+
+    resource = await _send(registry, "resources/read", {"uri": "r://x"}, version)
+    prompt = await _send(registry, "prompts/get", {"name": "p"}, version)
+
+    assert [resource.code, prompt.code] == [INTERNAL_ERROR, INTERNAL_ERROR]
+
+
+MESSAGE = PromptMessage(role="assistant", content=HI)
+
+
+@pytest.mark.parametrize(
+    ("annotation", "value", "messages"),
+    [
+        pytest.param(GetPromptResult, GetPromptResult(messages=[MESSAGE]), [MESSAGE], id="prompt-result"),
+        pytest.param(list[PromptMessage], [MESSAGE], [MESSAGE], id="messages"),
+        pytest.param(Any, [MESSAGE.model_dump(by_alias=True)], [MESSAGE], id="messages-as-dicts"),
+        pytest.param(Any, [], [], id="no-messages"),
+        pytest.param(ImageContent, IMAGE, [PromptMessage(role="user", content=IMAGE)], id="block"),
+        pytest.param(
+            list[TextContent | ImageContent],
+            [HI, IMAGE],
+            [PromptMessage(role="user", content=HI), PromptMessage(role="user", content=IMAGE)],
+            id="blocks",
+        ),
+        pytest.param(
+            list[str], ["a", "b"], [PromptMessage(role="user", content=TextContent(text='["a","b"]'))], id="strings"
+        ),
+    ],
+)
+async def test_messages_of_a_prompt(annotation: Any, value: Any, messages: list[PromptMessage]) -> None:
+    """Messages stay as they are, and a content block is one user message."""
+    registry = Registry()
+    registry.register_prompt(_returning(annotation, value), name="p")
+
+    result = await registry.get_prompt("p")
+
+    assert result.messages == messages

@@ -9,6 +9,7 @@ from aiohttp_mcp.protocol.models import (
     GetPromptResult,
     PromptMessage,
     TextContent,
+    TextResourceContents,
 )
 from aiohttp_mcp.protocol.registry import (
     PromptArgumentError,
@@ -117,6 +118,7 @@ async def test_sync_resource_call(registry: Registry) -> None:
     result = await registry.read_resource("res://sync")
     contents = list(result)
     assert len(contents) == 1
+    assert isinstance(contents[0], TextResourceContents)
     assert contents[0].text == "sync-data"
 
 
@@ -129,6 +131,7 @@ async def test_resource_with_context_fallback(registry: Registry) -> None:
     registry.register_resource(ctx_resource, uri="res://ctx")
     result = await registry.read_resource("res://ctx")
     contents = list(result)
+    assert isinstance(contents[0], TextResourceContents)
     assert contents[0].text == "has-context"
 
 
@@ -139,6 +142,7 @@ async def test_resource_template_matching(registry: Registry) -> None:
     registry.register_resource(template_resource, uri="data://{name}")
     result = await registry.read_resource("data://world")
     contents = list(result)
+    assert isinstance(contents[0], TextResourceContents)
     assert contents[0].text == "hello-world"
 
 

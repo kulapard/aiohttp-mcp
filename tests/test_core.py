@@ -7,7 +7,13 @@ from aiohttp import web
 from pydantic import ValidationError
 
 from aiohttp_mcp import AiohttpMCP, Annotations, Icon, Tool, ToolError
-from aiohttp_mcp.protocol.models import SERVER_INFO_META_KEY, JSONRPCRequest, JSONRPCResponse, TextContent
+from aiohttp_mcp.protocol.models import (
+    SERVER_INFO_META_KEY,
+    JSONRPCRequest,
+    JSONRPCResponse,
+    TextContent,
+    TextResourceContents,
+)
 
 from .utils import register_mcp_resources
 
@@ -95,6 +101,7 @@ async def test_read_resource(mcp: AiohttpMCP) -> None:
     contents = list(static_resource)
     assert len(contents) == 1
     content = contents[0]
+    assert isinstance(content, TextResourceContents)
     assert content.text == "This is a config resource"
     assert content.mimeType == "text/plain"
 
@@ -102,6 +109,7 @@ async def test_read_resource(mcp: AiohttpMCP) -> None:
     contents = list(template_resource)
     assert len(contents) == 1
     content = contents[0]
+    assert isinstance(content, TextResourceContents)
     assert content.text == "Resource echo: test-message"
     assert content.mimeType == "text/plain"
 
@@ -300,6 +308,7 @@ async def test_add_resource_directly() -> None:
     assert str(resources[0].uri) == "res://direct"
 
     result = list(await mcp.read_resource("res://direct"))
+    assert isinstance(result[0], TextResourceContents)
     assert result[0].text == "resource-data"
 
 

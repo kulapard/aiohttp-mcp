@@ -313,14 +313,14 @@ async def test_generator_as_tool(fn: Callable[..., Any], version: str) -> None:
 @pytest.mark.parametrize("version", VERSIONS)
 @pytest.mark.parametrize("fn", GENERATORS.values(), ids=GENERATORS.keys())
 async def test_generator_as_resource(fn: Callable[..., Any], version: str) -> None:
-    """A resource's value becomes its text with ``str()``, a list's too."""
+    """A resource's list becomes its JSON, and one it yields too."""
     registry = Registry()
     registry.register_resource(fn, uri="r://{x}", name="r")
     server = MCPServer(registry=registry)
 
     result = await _handle(server, "resources/read", {"uri": "r://a"}, version)
 
-    assert [c["text"] for c in result["contents"]] == ["['a!']"]
+    assert [c["text"] for c in result["contents"]] == ['["a!"]']
 
 
 def message_generator(x: str) -> Any:

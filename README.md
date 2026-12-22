@@ -166,7 +166,19 @@ def review_code(code: str, language: str = "Python") -> str:
 web.run_app(build_mcp_app(mcp, path="/mcp"))
 ```
 
-A tool's parameters, except an injected `Context` (see [Context Access](#context-access)), become its input schema, from their type hints. A resource URI with `{name}` in it is a template, whose parts fill the parameters of the same name. A prompt's parameters that a client passes by name, which leaves out `*args`, `**kwargs` and an injected `Context`, become its arguments, required when they have no default; a prompt that returns a string answers `prompts/get` with it as one user message, and one that returns a list of `PromptMessage` (`aiohttp_mcp.protocol.models`) with those messages.
+A tool's parameters, except an injected `Context` (see [Context Access](#context-access)), become its input schema, from their type hints. A resource URI with `{name}` in it is a template, whose parts fill the parameters of the same name. A prompt's parameters that a client passes by name, which leaves out `*args`, `**kwargs` and an injected `Context`, become its arguments, required when they have no default.
+
+The annotations of a resource or prompt decide what its function receives and what a client gets, as those of a tool do (see [Structured Return Types](#structured-return-types)). URI parameters and prompt arguments arrive as strings and are converted: `n: int` gets `5` for `"5"`, and a list or a model is read from its JSON. A prompt argument that does not convert gets `-32602`; a URI whose parameter does not convert matches no resource, unless a template registered later takes it. A result whose annotation has an output schema is checked against it and sent without the fields the annotation does not declare, and one that does not match gets `-32603`. What each kind of value becomes:
+
+| The function returns | A resource sends | A prompt sends |
+|---|---|---|
+| a string | the string, `text/plain` | one user message with the string |
+| `bytes` | a base64 `blob`, `application/octet-stream` | one user message with the text they hold |
+| any other data | its JSON, `application/json` | one user message with its JSON |
+| a content block, or a list of them | its JSON, `application/json` | one user message for each block |
+| `GetPromptResult`, or a list of `PromptMessage` (`aiohttp_mcp.protocol.models`) | its JSON, `application/json` | those messages |
+
+A resource registered with a `mime_type` sends that one instead.
 
 ### Callable Forms
 

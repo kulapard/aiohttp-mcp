@@ -221,7 +221,7 @@ class TestErrorPaths:
 
         [tool] = await registry.list_tools("2026-07-28")
         assert tool.outputSchema is None
-        assert "Could not generate outputSchema for Tool 'tool_fn'" in caplog.text
+        assert "Could not generate an output schema for Tool 'tool_fn'" in caplog.text
 
     async def test_object_that_is_no_model_raises_tool_error(self) -> None:
         mcp = AiohttpMCP()

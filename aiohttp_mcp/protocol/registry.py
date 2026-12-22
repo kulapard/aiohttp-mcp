@@ -4,14 +4,15 @@ Manages registration, listing, and execution of MCP primitives.
 Replaces FastMCP's internal tool/resource/prompt management.
 """
 
+import base64
 import inspect
 import logging
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
-from pydantic import AnyUrl
+from pydantic import AnyUrl, ValidationError
 
 from .context import Context, find_context_kwarg, get_current_context
 from .contract import Contract, Result
@@ -20,6 +21,7 @@ from .models import (
     SUPPORTED_PROTOCOL_VERSIONS,
     VERSION_RULES,
     Annotations,
+    BlobResourceContents,
     CallToolResult,
     Content,
     GetPromptResult,
@@ -27,6 +29,7 @@ from .models import (
     Prompt,
     PromptArgument,
     PromptMessage,
+    ReadResourceContents,
     Resource,
     ResourceLink,
     ResourceTemplate,
@@ -95,10 +98,10 @@ class ResourceDef:
     description: str | None
     mime_type: str | None
     is_template: bool
+    contract: Contract
     context_kwarg: str | None
     icons: list[Icon] | None = None
     annotations: Annotations | None = None
-    uri_params: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -107,6 +110,7 @@ class PromptDef:
     name: str
     title: str | None
     description: str | None
+    contract: Contract
     context_kwarg: str | None
     icons: list[Icon] | None = None
 
@@ -280,15 +284,8 @@ class Registry:
         if td is None:
             raise ToolError(f"Unknown tool: {name}")
 
-        context: dict[str, Any] = {}
-        if td.context_kwarg:
-            try:
-                context[td.context_kwarg] = get_current_context()
-            except ValueError:
-                context[td.context_kwarg] = Context()
-
         try:
-            value = await call_awaiting(td.fn, td.contract.arguments(arguments) | context)
+            value = await call_awaiting(td.fn, td.contract.arguments(arguments) | _context_argument(td.context_kwarg))
         except ToolError:
             raise
         except Exception as e:
@@ -322,6 +319,10 @@ class Registry:
         uri_params = _extract_uri_params(uri) if is_template else []
         ctx_kwarg = find_context_kwarg(signature)
         _check_uri_parameters(signature, label, uri_params, ctx_kwarg)
+        # A parameter the URI does not name keeps its default
+        contract = Contract.of(
+            fn, signature, label, skip_names=[p for p in signature.parameters if p not in uri_params]
+        )
 
         if uri in self._resources and self._warn_on_duplicate_resources:
             logger.warning("Resource '%s' is already registered, overwriting", uri)
@@ -334,10 +335,10 @@ class Registry:
             description=description or fn.__doc__ or "",
             mime_type=mime_type,
             is_template=is_template,
+            contract=contract,
             context_kwarg=ctx_kwarg,
             icons=icons,
             annotations=annotations,
-            uri_params=uri_params,
         )
 
     async def list_resources(self) -> list[Resource]:
@@ -374,7 +375,12 @@ class Registry:
                 )
         return templates
 
-    async def read_resource(self, uri: AnyUrl | str) -> Iterable[TextResourceContents]:
+    async def read_resource(self, uri: AnyUrl | str) -> Iterable[ReadResourceContents]:
+        """The contents of the resource at ``uri``.
+
+        A template matches if its parameters convert to what the function declares: ``r://{n}`` with ``n: int`` has no
+        resource at ``r://abc``, and a template registered after it may.
+        """
         uri_str = str(uri)
 
         # Try exact match first (static resources)
@@ -386,29 +392,26 @@ class Registry:
         for rd in self._resources.values():
             if rd.is_template:
                 params = _match_uri(rd.uri, uri_str)
-                if params is not None:
-                    return await self._call_resource(rd, uri_str, params)
+                if params is None:
+                    continue
+                try:
+                    arguments = rd.contract.arguments(params)
+                except ValidationError:
+                    continue
+                return await self._call_resource(rd, uri_str, arguments)
 
         raise ResourceNotFoundError(uri_str)
 
-    async def _call_resource(self, rd: ResourceDef, uri: str, params: dict[str, str]) -> Iterable[TextResourceContents]:
-        kwargs: dict[str, Any] = dict(params)
-        if rd.context_kwarg:
-            try:
-                kwargs[rd.context_kwarg] = get_current_context()
-            except ValueError:
-                kwargs[rd.context_kwarg] = Context()
-
-        result = await call_awaiting(rd.fn, kwargs)
-
-        content = str(result)
-        return [
-            TextResourceContents(
-                uri=AnyUrl(uri),
-                text=content,
-                mimeType=rd.mime_type or "text/plain",
-            )
-        ]
+    async def _call_resource(
+        self, rd: ResourceDef, uri: str, arguments: dict[str, Any]
+    ) -> Iterable[ReadResourceContents]:
+        value = await call_awaiting(rd.fn, arguments | _context_argument(rd.context_kwarg))
+        body, mime_type = rd.contract.body(value)
+        mime_type = rd.mime_type or mime_type
+        if isinstance(body, bytes):
+            blob = base64.b64encode(body).decode()
+            return [BlobResourceContents(uri=AnyUrl(uri), blob=blob, mimeType=mime_type)]
+        return [TextResourceContents(uri=AnyUrl(uri), text=body, mimeType=mime_type)]
 
     # -- Prompt registration ------------------------------------------------
 
@@ -434,6 +437,7 @@ class Registry:
             name=prompt_name,
             title=title,
             description=description or fn.__doc__ or "",
+            contract=Contract.of(fn, signature, label, skip_names=(ctx_kwarg,) if ctx_kwarg else ()),
             context_kwarg=ctx_kwarg,
             icons=icons,
         )
@@ -459,37 +463,50 @@ class Registry:
         if pd is None:
             raise PromptNotFoundError(name)
 
-        kwargs = dict(arguments or {})
-        pd.check_arguments(kwargs)
-        if pd.context_kwarg:
-            try:
-                kwargs[pd.context_kwarg] = get_current_context()
-            except ValueError:
-                kwargs[pd.context_kwarg] = Context()
+        raw = dict(arguments or {})
+        pd.check_arguments(raw)
+        try:
+            converted = pd.contract.arguments(raw)
+        except ValidationError as e:
+            raise PromptArgumentError(name, f"Invalid argument for prompt '{name}': {_problems(e)}") from e
+        value = await call_awaiting(pd.fn, converted | _context_argument(pd.context_kwarg))
 
-        result = await call_awaiting(pd.fn, kwargs)
-
-        # Convert result to PromptMessage
-        if isinstance(result, GetPromptResult):
-            return result
-        if isinstance(result, list):
-            return GetPromptResult(messages=result)
-
-        # Simple string result -> user message
-        text = str(result)
-        return GetPromptResult(
-            messages=[
-                PromptMessage(
-                    role="user",
-                    content=TextContent(text=text),
-                )
-            ]
-        )
+        if isinstance(value, GetPromptResult):
+            return value
+        if isinstance(value, list) and all(map(_is_message, value)):
+            return GetPromptResult(messages=value)
+        # A string is one user message as it is, and so is each content block; anything else is the JSON of the value
+        content: Sequence[Content]
+        if isinstance(value, str | bytes):
+            content = [TextContent(text=pd.contract.text(value)[0])]
+        else:
+            content = pd.contract.result(value).content
+        return GetPromptResult(messages=[PromptMessage(role="user", content=block) for block in content])
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _context_argument(name: str | None) -> dict[str, Any]:
+    """The ``Context`` for the parameter ``name``, or nothing for a function without one."""
+    if name is None:
+        return {}
+    try:
+        return {name: get_current_context()}
+    except ValueError:
+        return {name: Context()}
+
+
+def _is_message(item: Any) -> bool:
+    """A prompt message, also as the dict of one."""
+    return isinstance(item, PromptMessage) or (isinstance(item, dict) and item.keys() >= {"role", "content"})
+
+
+def _problems(error: ValidationError) -> str:
+    """What is wrong with each argument, without the values, on one line."""
+    return "; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in error.errors())
 
 
 def _check_callable(signature: inspect.Signature, label: str, *, variadic: bool) -> None:
