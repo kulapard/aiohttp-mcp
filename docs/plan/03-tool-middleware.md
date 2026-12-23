@@ -31,6 +31,7 @@ from aiohttp_mcp import AiohttpMCP, Handler, ToolError, get_current_context
 
 mcp = AiohttpMCP()
 
+
 @mcp.middleware
 async def require_auth(handler: Handler) -> Any:
     ctx = get_current_context()
@@ -38,6 +39,7 @@ async def require_auth(handler: Handler) -> Any:
     if not request or not validate(request.headers.get("Authorization", "")):
         raise ToolError("Unauthorized")
     return await handler()
+
 
 @mcp.middleware
 async def log_calls(handler: Handler) -> Any:
@@ -47,9 +49,11 @@ async def log_calls(handler: Handler) -> Any:
     await ctx.info("Done")
     return result
 
+
 @mcp.tool()
 async def secure_op(data: str) -> str:
     return f"Processed: {data}"  # auth + logging already handled
+
 
 @mcp.resource("config://app")
 def get_config() -> str:
@@ -72,19 +76,20 @@ Middlewares execute in registration order (outermost first). Each can:
 Handler = Callable[[], Awaitable[Any]]
 Middleware = Callable[[Handler], Awaitable[Any]]
 
+
 # Registration — applies to all primitives by default
 @mcp.middleware
-async def auth(handler: Handler) -> Any:
-    ...
+async def auth(handler: Handler) -> Any: ...
+
 
 # With scope — only specific primitives
 @mcp.middleware(scope=["tool"])
-async def log_tools(handler: Handler) -> Any:
-    ...
+async def log_tools(handler: Handler) -> Any: ...
+
 
 @mcp.middleware(scope=["tool", "resource"])
-async def audit(handler: Handler) -> Any:
-    ...
+async def audit(handler: Handler) -> Any: ...
+
 
 # Also available as a method call
 mcp.add_middleware(auth_fn)
@@ -124,14 +129,18 @@ Middleware = Callable[[Handler], Awaitable[Any]]
 3. **Private helper `_run_with_middlewares()`** — shared by `call_tool`, `_call_resource`, `get_prompt`:
    ```python
    async def _run_with_middlewares(
-       self, primitive: str, invoke: Handler,
+       self,
+       primitive: str,
+       invoke: Handler,
    ) -> Any:
        handler = invoke
        for mw, scope in reversed(self._middlewares):
            if scope is None or primitive in scope:
                prev = handler
+
                async def make_handler(m=mw, p=prev):
                    return await m(p)
+
                handler = make_handler
        return await handler()
    ```
@@ -140,6 +149,7 @@ Middleware = Callable[[Handler], Awaitable[Any]]
    ```python
    async def invoke():
        return await td.fn_metadata.call_fn_with_arg_validation(...)
+
 
    result = await self._run_with_middlewares("tool", invoke)
    return _convert_to_content(result)
@@ -155,12 +165,15 @@ Add decorator and method:
 ```python
 def middleware(self, fn=None, *, scope=None):
     """Decorator to register middleware. aiohttp-style."""
+
     def decorator(fn):
         self._registry.add_middleware(fn, scope=scope)
         return fn
+
     if fn is not None:
         return decorator(fn)
     return decorator
+
 
 def add_middleware(self, middleware, scope=None):
     """Register middleware directly."""

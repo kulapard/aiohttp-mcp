@@ -11,6 +11,7 @@ There's also no way to verify tool/resource/prompt **configuration** — that de
 ```python
 from aiohttp_mcp.protocol.models import TextContent
 
+
 async def test_my_tool():
     mcp = AiohttpMCP()
 
@@ -22,6 +23,7 @@ async def test_my_tool():
     assert len(result) == 1
     assert isinstance(result[0], TextContent)
     assert result[0].text == "result-42"
+
 
 async def test_tool_config():
     tools = await mcp.list_tools()
@@ -37,6 +39,7 @@ async def test_tool_config():
 ```python
 from aiohttp_mcp.testing import MCPTestClient
 
+
 async def test_my_tool():
     mcp = AiohttpMCP()
 
@@ -48,6 +51,7 @@ async def test_my_tool():
     result = await client.call_tool("my_tool", x=42)
     assert result.text == "result-42"
     assert not result.is_error
+
 
 async def test_tool_config():
     client = MCPTestClient(mcp)
@@ -73,6 +77,7 @@ async def test_tool_config():
     assert "config://app" in await client.list_resource_uris()
     assert "summarize" in await client.list_prompt_names()
 
+
 async def test_middleware_config():
     client = MCPTestClient(mcp)
 
@@ -80,6 +85,7 @@ async def test_middleware_config():
     assert client.has_middleware(require_auth)
     assert client.middleware_scope(require_auth) is None  # all primitives
     assert client.middleware_scope(log_tools) == {"tool"}
+
 
 async def test_tool_tags():
     client = MCPTestClient(mcp)

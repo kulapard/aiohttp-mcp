@@ -18,9 +18,11 @@ async def get_user(user_id: str) -> str:
 ```python
 from pydantic import BaseModel
 
+
 class UserResult(BaseModel):
     name: str
     email: str
+
 
 @mcp.tool()
 async def get_user(user_id: str) -> UserResult:
@@ -33,10 +35,12 @@ Works with dataclasses too:
 ```python
 import dataclasses
 
+
 @dataclasses.dataclass
 class UserResult:
     name: str
     email: str
+
 
 @mcp.tool()
 async def get_user(user_id: str) -> UserResult:
@@ -50,16 +54,19 @@ async def get_user(user_id: str) -> UserResult:
 import dataclasses
 from pydantic import BaseModel
 
+
 @dataclasses.dataclass
 class UserData:
     name: str
     email: str
     age: int = 25
 
+
 class UserResult(BaseModel):
     id: str
     name: str
     email: str
+
 
 @mcp.tool()
 async def create_user(data: UserData) -> UserResult:

@@ -10,11 +10,15 @@ No way to organize tools by category or apply bulk configuration (annotations, m
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
 def list_users() -> str: ...
 
+
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
 def get_user(id: str) -> str: ...
 
+
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
 def search_users(query: str) -> str: ...
+
+
 # Same annotations repeated on every read-only tool
 ```
 
@@ -24,11 +28,14 @@ def search_users(query: str) -> str: ...
 @mcp.tool(tags=["users", "read"])
 def list_users() -> str: ...
 
+
 @mcp.tool(tags=["users", "read"])
 def get_user(id: str) -> str: ...
 
+
 @mcp.tool(tags=["users", "write"])
 def create_user(name: str) -> str: ...
+
 
 # Apply annotations to all "read" tagged tools at once
 mcp.configure_tools(tags=["read"], annotations=ToolAnnotations(readOnlyHint=True))
@@ -66,10 +73,7 @@ mcp.add_middleware(require_auth, tags=["write"])
    ```python
    # Each middleware stored as (middleware_fn, tags_or_none)
    # If tags is None → applies to all; if set → only matching tools
-   applicable = [
-       mw for mw, mw_tags in self._tool_middlewares
-       if mw_tags is None or (set(mw_tags) & set(td.tags))
-   ]
+   applicable = [mw for mw, mw_tags in self._tool_middlewares if mw_tags is None or (set(mw_tags) & set(td.tags))]
    ```
 
 ### `aiohttp_mcp/core.py`

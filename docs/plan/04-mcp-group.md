@@ -11,15 +11,19 @@ This feature subsumes [Feature 5 (Tool Tags)](05-tool-tags.md) — groups provid
 ```python
 mcp = AiohttpMCP()
 
+
 # All tools are flat — no grouping, no shared config
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
 def invoice_get(invoice_id: str) -> str: ...
 
+
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
 def invoice_list(limit: int = 10) -> str: ...
 
+
 @mcp.tool()
 def user_get(user_id: str) -> str: ...
+
 
 # Auth must be global or duplicated per-tool
 ```
@@ -40,6 +44,7 @@ invoices = McpGroup(
     tags=["billing"],
 )
 
+
 @invoices.middleware
 async def billing_auth(handler: Handler) -> Any:
     ctx = get_current_context()
@@ -47,35 +52,39 @@ async def billing_auth(handler: Handler) -> Any:
         raise ToolError("Billing access required")
     return await handler()
 
+
 @invoices.tool()
 def get(invoice_id: str) -> str:
     """Get invoice by ID."""
     ...  # → tool name: "invoice_get"
+
 
 @invoices.tool()
 def list_all(limit: int = 10) -> str:
     """List invoices."""
     ...  # → tool name: "invoice_list_all"
 
+
 @invoices.resource("invoice://{id}")
-def data(id: str) -> str:
-    ...
+def data(id: str) -> str: ...
+
 
 # --- User group ---
 users = McpGroup(prefix="user")
 
+
 @users.tool()
-def get(user_id: str) -> str:
-    ...  # → tool name: "user_get"
+def get(user_id: str) -> str: ...  # → tool name: "user_get"
+
 
 # --- Compose ---
 mcp.include(invoices)
 mcp.include(users)
 
+
 # Global middleware still applies to everything
 @mcp.middleware
-async def global_logging(handler: Handler) -> Any:
-    ...
+async def global_logging(handler: Handler) -> Any: ...
 ```
 
 ## DI Compatibility
@@ -96,6 +105,7 @@ def create_invoice_tools(service: InvoiceService) -> McpGroup:
 
     return group
 
+
 mcp.include(create_invoice_tools(container.resolve(InvoiceService)))
 ```
 
@@ -103,6 +113,7 @@ mcp.include(create_invoice_tools(container.resolve(InvoiceService)))
 
 ```python
 invoices = McpGroup(prefix="invoice")
+
 
 @invoices.tool()
 async def get(invoice_id: str) -> str:
@@ -185,8 +196,8 @@ def include(self, group: McpGroup) -> None:
     """Include all primitives and middleware from a group."""
     for fn, kwargs in group.tools:
         name = f"{group.prefix}_{kwargs.pop('name', None) or get_fn_name(fn)}"
-        tags = (group.tags or []) + (kwargs.pop('tags', None) or [])
-        annotations = kwargs.pop('annotations', None) or group.annotations
+        tags = (group.tags or []) + (kwargs.pop("tags", None) or [])
+        annotations = kwargs.pop("annotations", None) or group.annotations
         self._registry.register_tool(fn, name=name, tags=tags, annotations=annotations, **kwargs)
 
     for fn, kwargs in group.resources:

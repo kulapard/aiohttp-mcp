@@ -10,6 +10,7 @@ Returning non-text content requires manual base64 encoding and constructing prot
 import base64
 from aiohttp_mcp.protocol.models import ImageContent
 
+
 @mcp.tool()
 async def generate_chart(query: str) -> ImageContent:
     png_bytes = await render_chart(query)
@@ -24,6 +25,7 @@ async def generate_chart(query: str) -> ImageContent:
 ```python
 from aiohttp_mcp import PNG
 
+
 @mcp.tool()
 async def generate_chart(query: str) -> PNG:
     return PNG(data=await render_chart(query))
@@ -37,16 +39,16 @@ Specific classes for common formats (no `mime_type` parameter needed):
 from aiohttp_mcp import PNG, JPEG, GIF, WAV, MP3, PDF
 
 # Images
-PNG(data=b"...")        # image/png
-JPEG(data=b"...")       # image/jpeg
-GIF(data=b"...")        # image/gif
+PNG(data=b"...")  # image/png
+JPEG(data=b"...")  # image/jpeg
+GIF(data=b"...")  # image/gif
 
 # Audio
-WAV(data=b"...")        # audio/wav
-MP3(data=b"...")        # audio/mpeg
+WAV(data=b"...")  # audio/wav
+MP3(data=b"...")  # audio/mpeg
 
 # Documents (returned as EmbeddedResource with blob)
-PDF(data=b"...")        # application/pdf
+PDF(data=b"...")  # application/pdf
 ```
 
 Generic classes for rare/custom formats:
@@ -70,6 +72,7 @@ import dataclasses
 @dataclasses.dataclass(frozen=True, slots=True)
 class Image:
     """Image content from raw bytes. Base64 encoding is handled automatically."""
+
     data: bytes
     mime_type: str
 
@@ -77,6 +80,7 @@ class Image:
 @dataclasses.dataclass(frozen=True, slots=True)
 class Audio:
     """Audio content from raw bytes. Base64 encoding is handled automatically."""
+
     data: bytes
     mime_type: str
 
@@ -109,6 +113,7 @@ class MP3(Audio):
 @dataclasses.dataclass(frozen=True, slots=True)
 class Blob:
     """Binary content returned as EmbeddedResource. Base64 encoding is handled automatically."""
+
     data: bytes
     mime_type: str
     uri: str = "blob://result"
