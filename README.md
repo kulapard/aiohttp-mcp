@@ -355,7 +355,7 @@ A function returns the same classes whatever version the client uses. The server
 
 The classes refuse a field they do not declare, such as `TextContent(text="hi", score=1)` or `mimetype=` for `mimeType=`, with `pydantic.ValidationError`. Put your own data into `_meta`, as `TextContent(text="hi", _meta={"example.com/score": 1})`: its contents are not changed
 
-With `AiohttpMCP(debug=True)`, or the logger `aiohttp_mcp.protocol.versions` at `DEBUG`, each removed field and replaced block is logged by its path in the result, such as `Protocol 2025-06-18: removed content[0].icons`, without its value. The own fields of a subclass of a nested model, such as of `Annotations` in a content block, do not reach a client either, but are not logged.
+With `AiohttpMCP(debug=True)`, or the logger `aiohttp_mcp.protocol.versions` at `DEBUG`, each removed field and replaced block is logged by its path in the result, such as `Protocol 2025-06-18: removed content[0].icons`, without its value.
 
 ### Response Modes
 

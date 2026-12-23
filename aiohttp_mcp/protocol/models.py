@@ -4,9 +4,10 @@ Defines all JSON-RPC and MCP entity types needed for the protocol,
 replacing imports from the `mcp` package.
 """
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import date, datetime
 from enum import StrEnum
 from http import HTTPStatus
 from typing import Annotated, Any, Literal, get_args
@@ -235,6 +236,9 @@ class Icon(BaseModel):
     theme: Literal["light", "dark"] | None = None
 
 
+_ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
 class Annotations(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -242,6 +246,14 @@ class Annotations(BaseModel):
     priority: Annotated[float, Field(ge=0.0, le=1.0)] | None = None
     # The schema has a string that should be ISO 8601: a datetime checks the value, and goes out as such a string
     lastModified: datetime | None = None
+
+    @field_validator("lastModified", mode="before")
+    @classmethod
+    def _starts_with_a_date(cls, value: Any) -> Any:
+        """Pydantic reads a number as a Unix time, also in a string: "2025" would be a moment in 1970."""
+        if value is None or isinstance(value, date) or (isinstance(value, str) and _ISO_DATE.match(value)):
+            return value
+        raise ValueError('expected a datetime, or an ISO 8601 string such as "2025-01-12T15:00:58Z"')
 
 
 class ToolAnnotations(BaseModel):

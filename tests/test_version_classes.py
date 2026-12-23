@@ -307,6 +307,45 @@ def test_undeclared_field_is_refused(cls: type[BaseModel], fields: dict[str, Any
         cls.model_validate(fields)
 
 
+class MaskedText(TextContent):
+    @field_serializer("text")
+    def mask(self, value: str) -> str:
+        return "***"
+
+
+class MaskedContents(TextResourceContents):
+    @field_serializer("text")
+    def mask(self, value: str) -> str:
+        return "***"
+
+
+class Scored(Annotations):
+    score: int
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize(
+    "content",
+    [MaskedText(text="secret"), EmbeddedResource(resource=MaskedContents(uri=URI, text="secret"))],
+    ids=["block", "contents"],
+)
+def test_nested_subclass_serializes_itself(content: Content, version: str) -> None:
+    result = GetPromptResult(messages=[PromptMessage(role="user", content=content)])
+
+    dumped = json.dumps(dump_for_version(result, version))
+
+    assert "***" in dumped
+    assert "secret" not in dumped
+
+
+def test_field_of_a_nested_subclass_is_removed_and_logged(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG, logger="aiohttp_mcp.protocol.versions")
+    block = TextContent(text="hi", annotations=Scored(priority=1, score=5))
+
+    assert dump_for_version(block, "2026-07-28", "content[0]")["annotations"] == {"priority": 1.0}
+    assert [r.getMessage() for r in caplog.records] == ["Protocol 2026-07-28: removed content[0].annotations.score"]
+
+
 class MaskedResource(EmbeddedResource):
     @field_serializer("resource")
     def mask(self, value: Any) -> dict[str, str]:
@@ -360,8 +399,10 @@ def test_last_modified_is_checked() -> None:
     parsed = Annotations.model_validate({"lastModified": "2027-01-01T00:00:00Z"})
 
     assert parsed.lastModified == datetime(2027, 1, 1, tzinfo=UTC)
-    with pytest.raises(ValidationError, match="lastModified"):
-        Annotations.model_validate({"lastModified": "yesterday"})
+    # Pydantic alone reads the numbers as Unix times
+    for value in ("yesterday", "2025", "2025-01", 2025, 0, b"2025-01-12"):
+        with pytest.raises(ValidationError, match="lastModified"):
+            Annotations.model_validate({"lastModified": value})
 
 
 @pytest.mark.parametrize("version", VERSIONS)

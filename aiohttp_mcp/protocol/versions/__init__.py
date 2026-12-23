@@ -72,7 +72,8 @@ def dump_for_version(obj: BaseModel, version: str, path: str = "") -> dict[str, 
     ``inputSchema``, ``outputSchema`` and ``_meta`` hold is not touched. ``path`` is where the object is in the result,
     for the log.
 
-    The object serializes itself first, so the serializers and exclusions of an application's subclass apply. The JSON
+    The object serializes itself first, so the serializers and exclusions of an application's subclass apply, also of
+    a nested one: pydantic would serialize that by the class its field declares, and show what it hides. The JSON
     then says what each nested model is: a block by its ``type``, embedded contents by ``text`` or ``blob``, as the
     public classes take no undeclared field.
 
@@ -83,7 +84,7 @@ def dump_for_version(obj: BaseModel, version: str, path: str = "") -> dict[str, 
     if target is None:
         raise TypeError(f"{type(obj).__name__} has no class at protocol version {version}")
     adapter = _ADAPTERS[version][target]
-    full = obj.model_dump(mode="json", by_alias=True, exclude_none=True)
+    full = obj.model_dump(mode="json", by_alias=True, exclude_none=True, serialize_as_any=True)
     dumped: dict[str, Any] = adapter.dump_python(
         adapter.validate_python(full), mode="json", by_alias=True, exclude_none=True
     )
