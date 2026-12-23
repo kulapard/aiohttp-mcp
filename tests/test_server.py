@@ -248,7 +248,7 @@ class TestToolsCall:
         [
             pytest.param({"n": "many"}, "valid integer", id="wrong-type"),
             pytest.param({}, "Field required", id="missing"),
-            pytest.param([1], "valid dictionary", id="list"),
+            pytest.param([1], "input_value=[1], input_type=list", id="list"),
             pytest.param(None, "valid dictionary", id="null"),
         ],
     )
