@@ -54,6 +54,7 @@ LOG_LEVELS = ["debug", "info", "notice", "warning", "error", "critical", "alert"
 INVALID_LOG_LEVEL_MESSAGE = f"Invalid params: params._meta {LOG_LEVEL_KEY} must be one of {', '.join(LOG_LEVELS)}"
 INVALID_REQUEST_ID_MESSAGE = "Invalid Request: id must be a string or an integer"
 NOT_ACCEPTABLE_POST = "Not Acceptable: Client must accept both application/json and text/event-stream"
+NOT_JSON_CONTENT = "Unsupported Media Type: Content-Type must be application/json"
 WEATHER = "get_weather"
 NOTES = "file:///notes.txt"
 RESOURCES_READ: dict[str, Any] = {
@@ -233,13 +234,31 @@ class StartsWith:
             id="post-without-accept",
         ),
         pytest.param(
-            Case(headers={**rpc_headers("2025-11-25"), "Content-Type": "text/plain"}, body=TOOLS_LIST),
-            refused(
-                HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
-                INVALID_REQUEST,
-                "Unsupported Media Type: Content-Type must be application/json",
+            Case(
+                headers={**rpc_headers("2025-11-25"), "Accept": "application/json,text/event-stream"}, body=TOOLS_LIST
             ),
+            admitted("2025-11-25", TOOLS_LIST),
+            id="post-accept-without-a-space-after-the-comma",
+        ),
+        pytest.param(
+            Case(headers={"Accept": "application/json, text/event-stream"}, body=TOOLS_LIST),
+            refused(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, INVALID_REQUEST, NOT_JSON_CONTENT),
+            id="post-without-content-type",
+        ),
+        pytest.param(
+            Case(headers={**rpc_headers("2025-11-25"), "Content-Type": "text/plain,application/json"}, body=TOOLS_LIST),
+            admitted("2025-11-25", TOOLS_LIST),
+            id="post-json-in-a-list-of-content-types",
+        ),
+        pytest.param(
+            Case(headers={**rpc_headers("2025-11-25"), "Content-Type": "text/plain"}, body=TOOLS_LIST),
+            refused(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, INVALID_REQUEST, NOT_JSON_CONTENT),
             id="post-not-json",
+        ),
+        pytest.param(
+            Case(body=json.dumps(TOOLS_LIST).encode().ljust(4 * 1024 * 1024)),
+            admitted("2025-11-25", TOOLS_LIST),
+            id="post-of-4-mib",
         ),
         pytest.param(
             Case(body=b" " * (4 * 1024 * 1024 + 1)),
@@ -675,6 +694,15 @@ class StartsWith:
             admitted(MODERN, with_params(TOOLS_CALL, {**TOOLS_CALL["params"], "name": "get\tweather"})),
             # RFC 9110 field values allow a tab, which 2026-07-28, Value Encoding names among the allowed characters
             id="post-mcp-name-inner-tab-is-plain",
+        ),
+        pytest.param(
+            # Space and "~" are the first and the last of the printable ASCII characters, all allowed by Value Encoding
+            Case(
+                headers=mirrored(name="get weather~"),
+                body=with_params(TOOLS_CALL, {**TOOLS_CALL["params"], "name": "get weather~"}),
+            ),
+            admitted(MODERN, with_params(TOOLS_CALL, {**TOOLS_CALL["params"], "name": "get weather~"})),
+            id="post-mcp-name-with-a-space-and-a-tilde-is-plain",
         ),
         pytest.param(
             Case(headers=mirrored(name=WEATHER), body={**TOOLS_CALL, "params": request_meta(MODERN)}),

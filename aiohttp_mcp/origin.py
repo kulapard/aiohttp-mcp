@@ -10,7 +10,7 @@ from collections.abc import Sequence
 from http import HTTPStatus
 from urllib.parse import urlsplit
 
-from aiohttp import web
+from aiohttp import hdrs, web
 
 from .protocol.models import INVALID_REQUEST, ErrorData, JSONRPCError
 
@@ -55,7 +55,7 @@ class OriginCheck:
         self._allowed = None if allowed_origins is None else frozenset(allowed_origins)
 
     def allows(self, request: web.Request) -> bool:
-        origins = request.headers.getall("Origin", ())
+        origins = request.headers.getall(hdrs.ORIGIN, None)
         if not origins:
             return True
         if len(origins) > 1:
@@ -73,6 +73,4 @@ class OriginCheck:
     def forbidden() -> web.Response:
         """403 with a JSON-RPC error that has no id, which the spec allows."""
         error = JSONRPCError(error=ErrorData(code=INVALID_REQUEST, message="Forbidden: Origin not allowed"))
-        return web.json_response(
-            text=error.model_dump_json(by_alias=True, exclude_none=True), status=HTTPStatus.FORBIDDEN
-        )
+        return web.json_response(text=error.model_dump_json(exclude_none=True), status=HTTPStatus.FORBIDDEN)
