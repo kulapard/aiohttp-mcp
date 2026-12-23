@@ -353,7 +353,9 @@ A function returns the same classes whatever version the client uses. The server
 - **2025-06-18:** no `icons`
 - **every version:** no field that a subclass of an MCP class declares
 
-The classes refuse a field they do not declare, such as `TextContent(text="hi", score=1)` or `mimetype=` for `mimeType=`, with `pydantic.ValidationError`. Put your own data into `_meta`, as `TextContent(text="hi", _meta={"example.com/score": 1})`: its contents are not changed
+The classes refuse a field they do not declare, such as `TextContent(text="hi", score=1)` or `mimetype=` for `mimeType=`, with `pydantic.ValidationError`. Put your own data into `_meta`, as `TextContent(text="hi", _meta={"example.com/score": 1})`: its contents are not changed.
+
+An object of a subclass is serialized by its own class, also inside a content block or a prompt message, so a value that a serializer of the subclass hides stays hidden. This does not hold in the data of a result: like any pydantic model, an MCP class there serializes a nested object by the declared class. An example is a tool that returns the `CallToolResult` of `mcp.call_tool()`: return its `content` instead.
 
 With `AiohttpMCP(debug=True)`, or the logger `aiohttp_mcp.protocol.versions` at `DEBUG`, each removed field and replaced block is logged by its path in the result, such as `Protocol 2025-06-18: removed content[0].icons`, without its value.
 
@@ -630,14 +632,14 @@ A client of protocol 2025-03-26 (see [Protocol 2026-07-28](#protocol-2026-07-28)
 - **Responses:** in SSE mode a request that sends no notification and answers within 15 s, such as `tools/list`, gets `Content-Type: application/json` instead of an SSE stream with one event (see [Response Modes](#response-modes)). At legacy versions a tool that returns a scalar or a list no longer sends `structuredContent` wrapped as `{"result": ...}`, as FastMCP did: a client that read it parses the text instead. That text is one block with the JSON of the value, where FastMCP sent one block per item of a list, and a value that does not match the return annotation is a tool error (see [Structured Return Types](#structured-return-types)).
 - **Registration:** a positional-only parameter, a tool's `*args` or `**kwargs`, a callable without a signature, a resource whose function and URI do not match and an annotation that does not resolve in the module of its function, such as `-> list["Missing"]` or `Box["Payload"]` for a generic pydantic model, and one the library does not support, such as a `TypeVar` or a `Callable`, now raise `InvalidSignature` at registration (see [Callable Forms](#callable-forms)).
 - **Arguments:** a parameter without an annotation receives a string such as `"[1]"` as sent, not parsed as JSON. Annotate it, as `list[int]` or `Any`, to get the parsed value (see [JSON Strings as Arguments](#json-strings-as-arguments)).
-- **Requirements:** lift a pin below the lower bounds in [Requirements](#requirements); `pydantic`'s is the one 0.7.x already needed through `mcp`. `mcp` and `anyio` are no longer installed with aiohttp-mcp: install them yourself if your code imports them.
+- **Requirements:** lift a pin below the lower bounds in [Requirements](#requirements); 0.7.x needed `pydantic` 2.11.0 or later, through `mcp`. `mcp` and `anyio` are no longer installed with aiohttp-mcp: install them yourself if your code imports them.
 
 ## Requirements
 
 - Python 3.11 or higher
 - aiohttp >= 3.11.0, < 4.0.0
 - aiohttp-sse >= 3.0, < 4.0.0
-- pydantic >= 2.11.0, < 3.0.0
+- pydantic >= 2.13.0, < 3.0.0
 
 ## Development
 

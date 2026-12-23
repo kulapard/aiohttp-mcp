@@ -7,7 +7,7 @@ import typing
 from collections.abc import Callable
 from typing import Annotated, Any, ForwardRef, Literal, Union, get_args, get_origin, get_type_hints
 
-import typing_extensions  # not declared: every pydantic>=2.11.0,<3 requires it (2.11.0: >=4.12.2)
+import typing_extensions  # not declared: every pydantic>=2.13.0,<3 requires it (2.13.0: >=4.14.1)
 
 
 class InvalidSignature(Exception):

@@ -12,7 +12,7 @@ from enum import StrEnum
 from http import HTTPStatus
 from typing import Annotated, Any, Literal, get_args
 
-from pydantic import AnyUrl, BaseModel, ConfigDict, Field, RootModel, SerializeAsAny, field_validator
+from pydantic import AnyUrl, BaseModel, ConfigDict, Field, RootModel, field_validator
 
 from .typedefs import RequestId
 
@@ -224,6 +224,7 @@ class JSONRPCMessage(RootModel[JSONRPCRequest | JSONRPCNotification | JSONRPCRes
 #
 # The classes below refuse a field they do not declare: no protocol version defines it, so no client would get it, and
 # a misspelled one would be lost. JSON-RPC messages, above, come from clients, which may send more.
+# ``validate_by_name`` takes ``meta`` for ``_meta``, the key ``model_dump()`` writes without ``by_alias``.
 # ---------------------------------------------------------------------------
 
 
@@ -273,7 +274,7 @@ class ToolExecution(BaseModel):
 
 
 class Tool(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", validate_by_name=True)
 
     name: str
     title: str | None = None
@@ -295,7 +296,7 @@ class PromptArgument(BaseModel):
 
 
 class Prompt(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", validate_by_name=True)
 
     name: str
     title: str | None = None
@@ -306,7 +307,7 @@ class Prompt(BaseModel):
 
 
 class Resource(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", validate_by_name=True)
 
     name: str
     title: str | None = None
@@ -320,7 +321,7 @@ class Resource(BaseModel):
 
 
 class ResourceTemplate(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", validate_by_name=True)
 
     name: str
     title: str | None = None
@@ -338,7 +339,7 @@ class ResourceTemplate(BaseModel):
 
 
 class TextContent(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", validate_by_name=True)
 
     type: Literal["text"] = "text"
     text: str
@@ -347,7 +348,7 @@ class TextContent(BaseModel):
 
 
 class ImageContent(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", validate_by_name=True)
 
     type: Literal["image"] = "image"
     data: str
@@ -357,7 +358,7 @@ class ImageContent(BaseModel):
 
 
 class AudioContent(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", validate_by_name=True)
 
     type: Literal["audio"] = "audio"
     data: str
@@ -367,7 +368,7 @@ class AudioContent(BaseModel):
 
 
 class TextResourceContents(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", validate_by_name=True)
 
     uri: AnyUrl
     mimeType: str | None = None
@@ -376,7 +377,7 @@ class TextResourceContents(BaseModel):
 
 
 class BlobResourceContents(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", validate_by_name=True)
 
     uri: AnyUrl
     mimeType: str | None = None
@@ -388,16 +389,24 @@ ReadResourceContents = TextResourceContents | BlobResourceContents
 
 
 class EmbeddedResource(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", validate_by_name=True)
 
     type: Literal["resource"] = "resource"
     resource: TextResourceContents | BlobResourceContents
     annotations: Annotations | None = None
     meta: dict[str, Any] | None = Field(default=None, alias="_meta")
 
+    @field_validator("resource")
+    @classmethod
+    def _is_one_kind(cls, resource: ReadResourceContents) -> ReadResourceContents:
+        """A client tells the kinds apart by ``text`` and ``blob``: a blob of a subclass with a text would be lost."""
+        if isinstance(resource, BlobResourceContents) and getattr(resource, "text", None) is not None:
+            raise ValueError(f"{type(resource).__name__} has both a blob and a text: embedded contents are either")
+        return resource
+
 
 class ResourceLink(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", validate_by_name=True)
 
     type: Literal["resource_link"] = "resource_link"
     name: str
@@ -424,8 +433,7 @@ class CallToolResult(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    # By its own class, or a subclass that hides a field would show it when a tool returns this result
-    content: list[SerializeAsAny[Content]]
+    content: list[Content]
     structuredContent: Any = None
 
 
@@ -442,7 +450,7 @@ class PromptMessage(BaseModel):
 
 
 class GetPromptResult(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", validate_by_name=True)
 
     meta: dict[str, Any] | None = Field(default=None, alias="_meta")
     description: str | None = None

@@ -10,10 +10,20 @@ import logging
 import pathlib
 from collections.abc import Iterator
 from datetime import UTC, datetime
-from typing import Any, get_args
+from typing import Annotated, Any, get_args
 
 import pytest
-from pydantic import AnyUrl, BaseModel, Field, RootModel, TypeAdapter, ValidationError, field_serializer
+from pydantic import (
+    AnyUrl,
+    Base64Bytes,
+    BaseModel,
+    Field,
+    PlainSerializer,
+    RootModel,
+    TypeAdapter,
+    ValidationError,
+    field_serializer,
+)
 
 from aiohttp_mcp.protocol import models
 from aiohttp_mcp.protocol.models import (
@@ -296,7 +306,7 @@ def test_only_messages_of_clients_take_undeclared_fields() -> None:
     ("cls", "fields"),
     [
         pytest.param(TextContent, {"text": "hi", "score": 1}, id="own-field"),
-        pytest.param(ImageContent, {"data": "aGk=", "mimeType": "image/png", "meta": {}}, id="meta-for-_meta"),
+        pytest.param(ImageContent, {"data": "aGk=", "mimeType": "image/png", "mimetype": "x"}, id="misspelled"),
         # A client tells the kinds of contents apart by these fields
         pytest.param(TextResourceContents, {"uri": URI, "text": "t", "blob": "aGk="}, id="text-with-a-blob"),
         pytest.param(BlobResourceContents, {"uri": URI, "blob": "aGk=", "text": "t"}, id="blob-with-a-text"),
@@ -305,6 +315,43 @@ def test_only_messages_of_clients_take_undeclared_fields() -> None:
 def test_undeclared_field_is_refused(cls: type[BaseModel], fields: dict[str, Any]) -> None:
     with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
         cls.model_validate(fields)
+
+
+def test_dump_of_a_block_loads_again() -> None:
+    """``model_dump()`` writes ``meta``, by_alias ``_meta``; a prompt may return either as a dict."""
+    block = TextContent(text="hi", _meta={"a": 1})
+
+    assert TextContent.model_validate(block.model_dump()) == block
+    assert TextContent.model_validate(block.model_dump(by_alias=True)) == block
+
+
+class Captioned(BlobResourceContents):
+    text: str | None = None
+
+
+def test_embedded_blob_with_a_text_is_refused() -> None:
+    with pytest.raises(ValidationError, match="Captioned has both a blob and a text"):
+        EmbeddedResource(resource=Captioned(uri=URI, blob="aGk=", text="caption"))
+
+    embedded = EmbeddedResource(resource=Captioned(uri=URI, blob="aGk="))
+    assert dump_for_version(embedded, "2026-07-28")["resource"] == {"uri": str(URI), "blob": "aGk="}
+
+
+class AnnotatedMask(TextContent):
+    text: Annotated[str, PlainSerializer(lambda _: "***", return_type=str)]
+
+
+class Png(ImageContent):
+    data: Base64Bytes  # type: ignore[assignment]
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_serializer_in_an_annotation_applies(version: str) -> None:
+    """``serialize_as_any`` ignores it from pydantic 2.12 on, and shows what it hides."""
+    png = Png.model_validate({"data": "iVBORw0KGgo=", "mimeType": "image/png"})
+
+    assert dump_for_version(AnnotatedMask(text="secret"), version)["text"] == "***"
+    assert dump_for_version(png, version)["data"] == "iVBORw0KGgo="
 
 
 class MaskedText(TextContent):
@@ -326,8 +373,12 @@ class Scored(Annotations):
 @pytest.mark.parametrize("version", VERSIONS)
 @pytest.mark.parametrize(
     "content",
-    [MaskedText(text="secret"), EmbeddedResource(resource=MaskedContents(uri=URI, text="secret"))],
-    ids=["block", "contents"],
+    [
+        MaskedText(text="secret"),
+        AnnotatedMask(text="secret"),
+        EmbeddedResource(resource=MaskedContents(uri=URI, text="secret")),
+    ],
+    ids=["block", "annotation", "contents"],
 )
 def test_nested_subclass_serializes_itself(content: Content, version: str) -> None:
     result = GetPromptResult(messages=[PromptMessage(role="user", content=content)])
