@@ -83,6 +83,8 @@ class Contract:
     """
 
     arg_model: type[ArgModelBase]
+    # The JSON Schema a tool publishes for its arguments
+    input_schema: dict[str, Any]
     # Of array, object and null, the types the published schema of each parameter allows, by the parameter's name there
     json_types: dict[str, frozenset[str]]
     # Converts what ``**kwargs`` collects, by its annotation, and the JSON types of one such argument; None without it
@@ -121,6 +123,7 @@ class Contract:
         }
         return cls(
             arg_model,
+            schema,
             json_types,
             _extra_arguments(signature, label),
             *_output(signature, label, _CONTENT_TYPES + ready),
@@ -132,10 +135,6 @@ class Contract:
         # A parameter named as a method of BaseModel has a field of another name, with its own as the alias
         field = fields[parameter] if parameter in fields else fields[f"field_{parameter}"]
         return any(alias not in (None, parameter) for alias in (field.alias, field.validation_alias))
-
-    @property
-    def input_schema(self) -> dict[str, Any]:
-        return self.arg_model.clean_schema()
 
     def arguments(self, raw: dict[str, Any]) -> dict[str, Any]:
         """The arguments a client sent, validated and converted to what the parameters declare.
