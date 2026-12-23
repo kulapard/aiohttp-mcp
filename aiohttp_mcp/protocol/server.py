@@ -134,7 +134,7 @@ class MCPServer:
         except _ResourceNotFoundError as e:
             return _error(request_id, e.code, str(e), data={"uri": e.uri})
         except Exception as e:
-            logger.exception("Error handling request %s: %s", request.method, e)
+            logger.exception("Error handling request %s", request.method)
             return _error(request_id, INTERNAL_ERROR, str(e))
 
     async def _answer(

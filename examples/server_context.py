@@ -116,7 +116,7 @@ async def query_database(sql: str) -> str:
     try:
         results = await db_pool.query(sql, user_id)
         return f"Query results for user {user_id}: {results}"
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - reports any error to the client
         await ctx.error(f"Database error: {e}")
         return f"Error: {e}"
 
