@@ -215,14 +215,14 @@ class Registry:
         _check_callable(signature, label, variadic=False)
         tool_description = description or fn.__doc__ or ""
 
-        if tool_name in self._tools and self._warn_on_duplicate_tools:
-            logger.warning("Tool '%s' is already registered, overwriting", tool_name)
-
         ctx_kwarg = find_context_kwarg(signature)
         skip_names = (ctx_kwarg,) if ctx_kwarg else ()
 
         contract = Contract.of(fn, signature, label, skip_names=skip_names)
         refuse_x_mcp_header(contract.input_schema, get_fn_name(fn))
+
+        if tool_name in self._tools and self._warn_on_duplicate_tools:
+            logger.warning("Tool '%s' is already registered, overwriting", tool_name)
 
         self._tools[tool_name] = ToolDef(
             fn=fn,
@@ -429,14 +429,14 @@ class Registry:
         label = f"Prompt {prompt_name!r}"
         signature = resolved_signature(fn, label)
         _check_callable(signature, label, variadic=True)
-        if prompt_name in self._prompts and self._warn_on_duplicate_prompts:
-            logger.warning("Prompt '%s' is already registered, overwriting", prompt_name)
-
         ctx_kwarg = find_context_kwarg(signature)
         contract = Contract.of(
             fn, signature, label, (ctx_kwarg,) if ctx_kwarg else (), ready=(PromptMessage, GetPromptResult)
         )
         _check_argument_names(contract, [p for p in signature.parameters.values() if p.name != ctx_kwarg], label)
+
+        if prompt_name in self._prompts and self._warn_on_duplicate_prompts:
+            logger.warning("Prompt '%s' is already registered, overwriting", prompt_name)
 
         self._prompts[prompt_name] = PromptDef(
             fn=fn,

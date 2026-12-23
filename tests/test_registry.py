@@ -1,10 +1,14 @@
 """Tests for aiohttp_mcp.protocol.registry — tool/resource/prompt registration and execution."""
 
 import logging
+from collections.abc import Callable
+from typing import Any
 
 import pytest
 
 from aiohttp_mcp.protocol.context import Context
+from aiohttp_mcp.protocol.contract import ArgModelBase
+from aiohttp_mcp.protocol.func_metadata import InvalidSignature
 from aiohttp_mcp.protocol.models import (
     GetPromptResult,
     PromptMessage,
@@ -52,6 +56,39 @@ async def test_register_duplicate_tool_no_warn() -> None:
     reg.register_tool(tool_a, name="dup")
     # Should not raise or log any warning
     reg.register_tool(tool_a, name="dup")
+
+
+@pytest.mark.parametrize("kind", ["tool", "prompt"])
+async def test_refused_registration_does_not_warn_of_overwriting(
+    registry: Registry, caplog: pytest.LogCaptureFixture, kind: str
+) -> None:
+    def accepted(x: int) -> str:
+        return str(x)
+
+    def refused(_x: int) -> str:
+        return str(_x)
+
+    register: Callable[..., None] = registry.register_tool if kind == "tool" else registry.register_prompt
+    register(accepted, name="dup")
+    with caplog.at_level(logging.WARNING), pytest.raises(InvalidSignature):
+        register(refused, name="dup")
+    assert "already registered" not in caplog.text
+
+
+async def test_list_tools_does_not_rebuild_the_input_schema(
+    registry: Registry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def tool(x: int) -> str:
+        return str(x)
+
+    registry.register_tool(tool)
+
+    def rebuilt() -> dict[str, Any]:
+        raise AssertionError("the input schema is built at registration")
+
+    monkeypatch.setattr(ArgModelBase, "clean_schema", rebuilt)
+    [listed] = await registry.list_tools()
+    assert listed.inputSchema["properties"] == {"x": {"title": "X", "type": "integer"}}
 
 
 async def test_call_sync_tool(registry: Registry) -> None:
