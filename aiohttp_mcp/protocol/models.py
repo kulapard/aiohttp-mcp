@@ -396,14 +396,6 @@ class EmbeddedResource(BaseModel):
     annotations: Annotations | None = None
     meta: dict[str, Any] | None = Field(default=None, alias="_meta")
 
-    @field_validator("resource")
-    @classmethod
-    def _is_one_kind(cls, resource: ReadResourceContents) -> ReadResourceContents:
-        """A client tells the kinds apart by ``text`` and ``blob``: a blob of a subclass with a text would be lost."""
-        if isinstance(resource, BlobResourceContents) and getattr(resource, "text", None) is not None:
-            raise ValueError(f"{type(resource).__name__} has both a blob and a text: embedded contents are either")
-        return resource
-
 
 class ResourceLink(BaseModel):
     model_config = ConfigDict(extra="forbid", validate_by_name=True)

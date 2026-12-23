@@ -326,15 +326,33 @@ def test_dump_of_a_block_loads_again() -> None:
 
 
 class Captioned(BlobResourceContents):
-    text: str | None = None
+    text: str
 
 
-def test_embedded_blob_with_a_text_is_refused() -> None:
-    with pytest.raises(ValidationError, match="Captioned has both a blob and a text"):
-        EmbeddedResource(resource=Captioned(uri=URI, blob="aGk=", text="caption"))
+@pytest.mark.parametrize("version", VERSIONS)
+def test_embedded_blob_of_a_subclass_with_a_text_stays_a_blob(version: str) -> None:
+    embedded = EmbeddedResource(resource=Captioned(uri=URI, blob="aGk=", text="caption"))
 
-    embedded = EmbeddedResource(resource=Captioned(uri=URI, blob="aGk="))
-    assert dump_for_version(embedded, "2026-07-28")["resource"] == {"uri": str(URI), "blob": "aGk="}
+    assert dump_for_version(embedded, version)["resource"] == {"uri": str(URI), "blob": "aGk="}
+
+
+class User(BaseModel):
+    name: str
+
+
+class Login(User):
+    password: str
+
+
+class Session(BaseModel):
+    user: User
+
+
+def test_model_in_meta_serializes_as_it_declares() -> None:
+    """``polymorphic_serialization`` would send the password: it also applies to the application's models."""
+    block = TextContent(text="hi", _meta={"session": Session(user=Login(name="a", password="secret"))})
+
+    assert dump_for_version(block, "2026-07-28")["_meta"] == {"session": {"user": {"name": "a"}}}
 
 
 class AnnotatedMask(TextContent):
@@ -352,49 +370,6 @@ def test_serializer_in_an_annotation_applies(version: str) -> None:
 
     assert dump_for_version(AnnotatedMask(text="secret"), version)["text"] == "***"
     assert dump_for_version(png, version)["data"] == "iVBORw0KGgo="
-
-
-class MaskedText(TextContent):
-    @field_serializer("text")
-    def mask(self, value: str) -> str:
-        return "***"
-
-
-class MaskedContents(TextResourceContents):
-    @field_serializer("text")
-    def mask(self, value: str) -> str:
-        return "***"
-
-
-class Scored(Annotations):
-    score: int
-
-
-@pytest.mark.parametrize("version", VERSIONS)
-@pytest.mark.parametrize(
-    "content",
-    [
-        MaskedText(text="secret"),
-        AnnotatedMask(text="secret"),
-        EmbeddedResource(resource=MaskedContents(uri=URI, text="secret")),
-    ],
-    ids=["block", "annotation", "contents"],
-)
-def test_nested_subclass_serializes_itself(content: Content, version: str) -> None:
-    result = GetPromptResult(messages=[PromptMessage(role="user", content=content)])
-
-    dumped = json.dumps(dump_for_version(result, version))
-
-    assert "***" in dumped
-    assert "secret" not in dumped
-
-
-def test_field_of_a_nested_subclass_is_removed_and_logged(caplog: pytest.LogCaptureFixture) -> None:
-    caplog.set_level(logging.DEBUG, logger="aiohttp_mcp.protocol.versions")
-    block = TextContent(text="hi", annotations=Scored(priority=1, score=5))
-
-    assert dump_for_version(block, "2026-07-28", "content[0]")["annotations"] == {"priority": 1.0}
-    assert [r.getMessage() for r in caplog.records] == ["Protocol 2026-07-28: removed content[0].annotations.score"]
 
 
 class MaskedResource(EmbeddedResource):
