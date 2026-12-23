@@ -220,11 +220,14 @@ class JSONRPCMessage(RootModel[JSONRPCRequest | JSONRPCNotification | JSONRPCRes
 
 # ---------------------------------------------------------------------------
 # MCP entity types
+#
+# The classes below refuse a field they do not declare: no protocol version defines it, so no client would get it, and
+# a misspelled one would be lost. JSON-RPC messages, above, come from clients, which may send more.
 # ---------------------------------------------------------------------------
 
 
 class Icon(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
     src: str
     mimeType: str | None = None
@@ -233,7 +236,7 @@ class Icon(BaseModel):
 
 
 class Annotations(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
     audience: list[Literal["user", "assistant"]] | None = None
     priority: Annotated[float, Field(ge=0.0, le=1.0)] | None = None
@@ -242,7 +245,7 @@ class Annotations(BaseModel):
 
 
 class ToolAnnotations(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
     title: str | None = None
     readOnlyHint: bool | None = None
@@ -252,13 +255,13 @@ class ToolAnnotations(BaseModel):
 
 
 class ToolExecution(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
     taskSupport: Literal["forbidden", "optional", "required"] | None = None
 
 
 class Tool(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
     name: str
     title: str | None = None
@@ -272,7 +275,7 @@ class Tool(BaseModel):
 
 
 class PromptArgument(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
     name: str
     description: str | None = None
@@ -280,7 +283,7 @@ class PromptArgument(BaseModel):
 
 
 class Prompt(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
     name: str
     title: str | None = None
@@ -291,7 +294,7 @@ class Prompt(BaseModel):
 
 
 class Resource(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
     name: str
     title: str | None = None
@@ -305,7 +308,7 @@ class Resource(BaseModel):
 
 
 class ResourceTemplate(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
     name: str
     title: str | None = None
@@ -323,7 +326,7 @@ class ResourceTemplate(BaseModel):
 
 
 class TextContent(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
     type: Literal["text"] = "text"
     text: str
@@ -332,7 +335,7 @@ class TextContent(BaseModel):
 
 
 class ImageContent(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
     type: Literal["image"] = "image"
     data: str
@@ -342,7 +345,7 @@ class ImageContent(BaseModel):
 
 
 class AudioContent(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
     type: Literal["audio"] = "audio"
     data: str
@@ -352,7 +355,6 @@ class AudioContent(BaseModel):
 
 
 class TextResourceContents(BaseModel):
-    # The fields tell the kind of contents, so a blob with an extra text would pass for a text
     model_config = ConfigDict(extra="forbid")
 
     uri: AnyUrl
@@ -362,7 +364,6 @@ class TextResourceContents(BaseModel):
 
 
 class BlobResourceContents(BaseModel):
-    # As TextResourceContents
     model_config = ConfigDict(extra="forbid")
 
     uri: AnyUrl
@@ -375,7 +376,7 @@ ReadResourceContents = TextResourceContents | BlobResourceContents
 
 
 class EmbeddedResource(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
     type: Literal["resource"] = "resource"
     resource: TextResourceContents | BlobResourceContents
@@ -384,7 +385,7 @@ class EmbeddedResource(BaseModel):
 
 
 class ResourceLink(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
     type: Literal["resource_link"] = "resource_link"
     name: str
@@ -419,14 +420,14 @@ class CallToolResult(TypedDict):
 
 
 class PromptMessage(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
     role: Literal["user", "assistant"]
     content: Content = Field(discriminator="type")
 
 
 class GetPromptResult(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
     meta: dict[str, Any] | None = Field(default=None, alias="_meta")
     description: str | None = None
@@ -439,34 +440,34 @@ class GetPromptResult(BaseModel):
 
 
 class PromptsCapability(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
     listChanged: bool | None = None
 
 
 class ResourcesCapability(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
     subscribe: bool | None = None
     listChanged: bool | None = None
 
 
 class ToolsCapability(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
     listChanged: bool | None = None
 
 
 class LoggingCapability(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
 
 class CompletionsCapability(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
 
 class ServerCapabilities(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
     experimental: dict[str, dict[str, Any]] | None = None
     logging: LoggingCapability | None = None
@@ -477,7 +478,7 @@ class ServerCapabilities(BaseModel):
 
 
 class Implementation(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
     name: str
     title: str | None = None
@@ -488,7 +489,7 @@ class Implementation(BaseModel):
 
 
 class InitializeResult(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
     protocolVersion: str
     capabilities: ServerCapabilities
@@ -503,7 +504,7 @@ class DiscoverResult(BaseModel):
     ``serverInfo`` ``_meta`` entry as it does to every cacheable 2026-07-28 result.
     """
 
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
     supportedVersions: list[str]
     capabilities: ServerCapabilities

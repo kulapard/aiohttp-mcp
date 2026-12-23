@@ -74,7 +74,7 @@ def dump_for_version(obj: BaseModel, version: str, path: str = "") -> dict[str, 
 
     The object serializes itself first, so the serializers and exclusions of an application's subclass apply. The JSON
     then says what each nested model is: a block by its ``type``, embedded contents by ``text`` or ``blob``, as the
-    public classes of contents take no other field.
+    public classes take no undeclared field.
 
     A class of ``_TARGETS`` stands for its subclasses, whose own fields no version defines. Any other class raises
     ``TypeError``.

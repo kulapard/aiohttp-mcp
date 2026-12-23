@@ -13,8 +13,9 @@ from datetime import UTC, datetime
 from typing import Any, get_args
 
 import pytest
-from pydantic import AnyUrl, BaseModel, Field, TypeAdapter, ValidationError, field_serializer
+from pydantic import AnyUrl, BaseModel, Field, RootModel, TypeAdapter, ValidationError, field_serializer
 
+from aiohttp_mcp.protocol import models
 from aiohttp_mcp.protocol.models import (
     VERSION_RULES,
     Annotations,
@@ -143,19 +144,11 @@ def test_content_blocks_are_those_of_the_official_schema(version: str) -> None:
 
 # -- What the server sends --
 
-# Every field the public classes have, and at each level one no version has
-EXTRA: dict[str, Any] = {"undefined": "secret"}
-
-
-def extra(**fields: Any) -> dict[str, Any]:
-    """Fields a class does not declare, which a type checker refuses as arguments."""
-    return fields
-
-
+# Every field the public classes have
 META = {"example.com/key": {"undefined": "kept", "none": None}}
-ANNOTATIONS = Annotations(audience=["user"], priority=0.5, lastModified=datetime(2027, 1, 1, tzinfo=UTC), **EXTRA)
-ICON = Icon(src="https://example.com/i.png", mimeType="image/png", sizes=["any"], theme="dark", **EXTRA)
-COMMON: dict[str, Any] = {"annotations": ANNOTATIONS, "_meta": META, **EXTRA}
+ANNOTATIONS = Annotations(audience=["user"], priority=0.5, lastModified=datetime(2027, 1, 1, tzinfo=UTC))
+ICON = Icon(src="https://example.com/i.png", mimeType="image/png", sizes=["any"], theme="dark")
+COMMON: dict[str, Any] = {"annotations": ANNOTATIONS, "_meta": META}
 URI = AnyUrl("file:///notes.txt")
 LINK = ResourceLink(
     name="notes", title="Notes", uri=URI, description="d", mimeType="text/plain", size=1, icons=[ICON], **COMMON
@@ -178,13 +171,13 @@ def server() -> MCPServer:
         return BLOCKS
 
     def prompt(x: str = "") -> GetPromptResult:
-        messages = [PromptMessage(role="user", content=block, **EXTRA) for block in BLOCKS]
-        return GetPromptResult(description="d", messages=messages, _meta=META, **EXTRA)
+        messages = [PromptMessage(role="user", content=block) for block in BLOCKS]
+        return GetPromptResult(description="d", messages=messages, _meta=META)
 
     def resource() -> str:
         return "text"
 
-    hints = ToolAnnotations(title="T", readOnlyHint=True, **EXTRA)
+    hints = ToolAnnotations(title="T", readOnlyHint=True)
     registry.register_tool(blocks, title="Blocks", description="d", icons=[ICON], annotations=hints)
     registry.register_prompt(prompt, title="Prompt", description="d", icons=[ICON])
     for uri in ("r://static", "r://{x}"):
@@ -236,7 +229,6 @@ async def test_result_has_only_fields_the_version_defines(
     result = await request_result(server, method, params, version)
 
     assert list(_violations(result, OFFICIAL[version][result_name], OFFICIAL[version])) == []
-    assert "secret" not in json.dumps(result)
 
 
 @pytest.mark.parametrize("version", VERSIONS)
@@ -289,17 +281,30 @@ async def test_list_keeps_every_field_the_version_defines(
     assert sent.keys() == newest.keys() - dropped.get(version, set())
 
 
-@pytest.mark.parametrize("field", ["text", "blob", "undefined", "meta"])
-@pytest.mark.parametrize("cls", [TextResourceContents, BlobResourceContents])
-def test_contents_take_no_undeclared_field(cls: type[TextResourceContents | BlobResourceContents], field: str) -> None:
-    """Above all not that of the other kind, by which a client tells the kinds apart."""
-    own = "text" if cls is TextResourceContents else "blob"
-    fields = {"uri": URI, own: "aGk="}
-    assert cls.model_validate(fields).model_dump()[own] == "aGk="
+def test_only_messages_of_clients_take_undeclared_fields() -> None:
+    classes = [cls for _, cls in inspect.getmembers(models, inspect.isclass) if cls.__module__ == models.__name__]
+    allowing = {
+        cls.__name__
+        for cls in classes
+        if issubclass(cls, BaseModel) and not issubclass(cls, RootModel) and cls.model_config.get("extra") != "forbid"
+    }
 
-    if field != own:
-        with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
-            cls.model_validate({**fields, field: "x"})
+    assert allowing == {"JSONRPCRequest", "JSONRPCNotification", "JSONRPCResponse", "JSONRPCError", "ErrorData"}
+
+
+@pytest.mark.parametrize(
+    ("cls", "fields"),
+    [
+        pytest.param(TextContent, {"text": "hi", "score": 1}, id="own-field"),
+        pytest.param(ImageContent, {"data": "aGk=", "mimeType": "image/png", "meta": {}}, id="meta-for-_meta"),
+        # A client tells the kinds of contents apart by these fields
+        pytest.param(TextResourceContents, {"uri": URI, "text": "t", "blob": "aGk="}, id="text-with-a-blob"),
+        pytest.param(BlobResourceContents, {"uri": URI, "blob": "aGk=", "text": "t"}, id="blob-with-a-text"),
+    ],
+)
+def test_undeclared_field_is_refused(cls: type[BaseModel], fields: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
+        cls.model_validate(fields)
 
 
 class MaskedResource(EmbeddedResource):
@@ -378,9 +383,13 @@ def test_type_without_a_class_is_an_error(version: str) -> None:
 LOGGER = "aiohttp_mcp.protocol.versions"
 
 
+class Noted(TextContent):
+    note: str
+
+
 async def test_removed_fields_and_replaced_blocks_are_logged_by_path(caplog: pytest.LogCaptureFixture) -> None:
     def notes() -> list[Content]:
-        return [TextContent(text="secret", annotations=ANNOTATIONS), LINK]
+        return [Noted(text="secret", annotations=ANNOTATIONS, note="secret"), LINK]
 
     registry = Registry()
     registry.register_tool(notes)
@@ -390,19 +399,9 @@ async def test_removed_fields_and_replaced_blocks_are_logged_by_path(caplog: pyt
 
     assert caplog.messages == [
         "Protocol 2025-03-26: removed content[0].annotations.lastModified",
-        "Protocol 2025-03-26: removed content[0].annotations.undefined",
+        "Protocol 2025-03-26: removed content[0].note",
         "Protocol 2025-03-26: replaced content[1]",
     ]
-
-
-async def test_extra_field_named_type_is_a_removed_field(caplog: pytest.LogCaptureFixture) -> None:
-    """Only a content block is replaced, whatever ``type`` another model has."""
-    annotations = Annotations(**extra(type="x", a=1))
-    caplog.set_level(logging.DEBUG, logger=LOGGER)
-
-    dump_for_version(TextContent(text="hi", annotations=annotations), "2026-07-28")
-
-    assert caplog.messages == [f"Protocol 2026-07-28: removed annotations.{name}" for name in ("type", "a")]
 
 
 @pytest.mark.parametrize(

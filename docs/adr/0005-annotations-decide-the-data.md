@@ -24,5 +24,5 @@ Now a function with an output schema has its result validated and serialized by 
 
 - A client at a legacy version gets different text from some tools: `["a","b"]` in one block instead of two blocks, `null` instead of `None`, `"hi"` with quotes from `-> str | None`. A value that does not match the output schema of its annotation is a tool error everywhere.
 - A tool without a schema follows the same text rule, but no value is an error and no field is left out. That includes a return type that names a model next to content blocks (`-> Public | TextContent`): checking such a value would need a contract for each item of a list, which its rarity does not justify (#239).
-- A field the application adds to an MCP class, in a subclass or as an extra, does not reach a client. `_meta` is the place for it. The server logs what it removed at DEBUG, by path.
+- A field no version defines does not reach a client: the public classes refuse one they do not declare, and one a subclass declares is removed. `_meta` is the place for it. The server logs what it removed at DEBUG, by path.
 - The return type also tells a prompt's messages from data (#252). Looking at the value instead let a subclass of `GetPromptResult` returned from `-> BaseModel` send its undeclared fields.
