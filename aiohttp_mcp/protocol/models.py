@@ -6,6 +6,7 @@ replacing imports from the `mcp` package.
 
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from datetime import datetime
 from enum import StrEnum
 from http import HTTPStatus
 from typing import Annotated, Any, Literal, NotRequired, TypedDict, get_args
@@ -236,8 +237,8 @@ class Annotations(BaseModel):
 
     audience: list[Literal["user", "assistant"]] | None = None
     priority: Annotated[float, Field(ge=0.0, le=1.0)] | None = None
-    # An ISO 8601 timestamp, such as "2025-01-12T15:00:58Z"
-    lastModified: str | None = None
+    # The schema has a string that should be ISO 8601: a datetime checks the value, and goes out as such a string
+    lastModified: datetime | None = None
 
 
 class ToolAnnotations(BaseModel):

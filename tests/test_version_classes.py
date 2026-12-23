@@ -9,6 +9,7 @@ import json
 import logging
 import pathlib
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from typing import Any, get_args
 
 import pytest
@@ -152,7 +153,7 @@ def extra(**fields: Any) -> dict[str, Any]:
 
 
 META = {"example.com/key": {"undefined": "kept", "none": None}}
-ANNOTATIONS = Annotations(audience=["user"], priority=0.5, lastModified="2027-01-01T00:00:00Z", **EXTRA)
+ANNOTATIONS = Annotations(audience=["user"], priority=0.5, lastModified=datetime(2027, 1, 1, tzinfo=UTC), **EXTRA)
 ICON = Icon(src="https://example.com/i.png", mimeType="image/png", sizes=["any"], theme="dark", **EXTRA)
 COMMON: dict[str, Any] = {"annotations": ANNOTATIONS, "_meta": META, **EXTRA}
 URI = AnyUrl("file:///notes.txt")
@@ -356,6 +357,14 @@ def test_contents_of_a_schema_are_not_touched(version: str) -> None:
     schema = {"type": "object", "$defs": {"A": {"type": "null"}}, "properties": {"x": {"default": None, "$ref": "A"}}}
 
     assert dump_for_version(Tool(name="t", inputSchema=schema), version)["inputSchema"] == schema
+
+
+def test_last_modified_is_checked() -> None:
+    parsed = Annotations.model_validate({"lastModified": "2027-01-01T00:00:00Z"})
+
+    assert parsed.lastModified == datetime(2027, 1, 1, tzinfo=UTC)
+    with pytest.raises(ValidationError, match="lastModified"):
+        Annotations.model_validate({"lastModified": "yesterday"})
 
 
 @pytest.mark.parametrize("version", VERSIONS)
