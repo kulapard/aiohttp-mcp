@@ -1,10 +1,11 @@
 """Tests for aiohttp_mcp.protocol.contract: the input schema of a function and the arguments it receives."""
 
+import inspect
 from collections.abc import Callable
 from typing import Annotated, Any
 
 import pytest
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, Json, WithJsonSchema
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, Json, ValidationError, WithJsonSchema
 from typing_extensions import TypeAliasType
 
 from aiohttp_mcp import AiohttpMCP
@@ -40,6 +41,10 @@ class Point(BaseModel):
 # Recursive aliases: their published schemas are a $ref that leads back to itself
 Tree = TypeAliasType("Tree", "list[Tree] | int")
 Loop = TypeAliasType("Loop", "Loop | str")  # type: ignore[misc]  # pydantic accepts it
+# Its published schema is a $ref to a definition that holds another $ref
+TreeOrText = TypeAliasType("TreeOrText", Tree | str)
+# Its published schema is a $ref to another document, which no $defs of the input schema holds
+Elsewhere = Annotated[Any, WithJsonSchema({"$ref": "https://example.com/schema.json"})]
 
 
 async def received(annotation: Any, value: Any) -> Any:
@@ -83,15 +88,25 @@ async def test_unannotated_parameter() -> None:
     schema = meta.input_schema
     assert "x" in schema["properties"]
     # Unannotated params get a string-typed fallback schema
-    assert schema["properties"]["x"]["type"] == "string"
+    assert schema["properties"]["x"] == {"title": "x", "type": "string"}
 
 
 async def test_parameter_starting_with_underscore_raises() -> None:
     def f(_private: int) -> int:
         return _private
 
-    with pytest.raises(InvalidSignature, match="cannot start with '_'"):
+    with pytest.raises(InvalidSignature, match=r"^Parameter _private of f cannot start with '_'$"):
         contract(f)
+
+
+async def test_validation_error_names_the_function() -> None:
+    """A client reads the message in the tool error."""
+
+    def add(x: int) -> int:
+        return x
+
+    with pytest.raises(ValidationError, match=r"^1 validation error for addArguments\n"):
+        contract(add).arguments({"x": "one"})
 
 
 def json_first(json: int, field_json: int) -> None: ...
@@ -211,6 +226,15 @@ class RegionByPattern(BaseModel):
 def region_in_pattern_properties(placement: RegionByPattern) -> None: ...
 
 
+class RegionAfterExamples(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={"examples": [{}], "patternProperties": {"^region": {"x-mcp-header": "Region"}}}
+    )
+
+
+def region_after_examples(placement: RegionAfterExamples) -> None: ...
+
+
 def region_in_signature(region: Annotated[str, REGION], query: str) -> None: ...
 
 
@@ -235,6 +259,7 @@ def region_in_optional_model(placement: Placement | None = None) -> None: ...
         pytest.param(region_in_list_of_models, "placements", id="list-of-models"),
         pytest.param(region_in_optional_model, "placement", id="optional-model"),
         pytest.param(region_in_pattern_properties, "placement", id="pattern-properties"),
+        pytest.param(region_after_examples, "placement", id="after-instance-data"),
     ],
 )
 async def test_x_mcp_header_is_refused_until_it_is_supported(fn: Callable[..., None], parameter: str) -> None:
@@ -359,6 +384,13 @@ async def test_pre_parse_json_ignores_text_that_is_not_json() -> None:
         pytest.param(str | list[int], "null", "null", id="anyOf-null"),
         pytest.param(Tree | str, '{"a":1}', '{"a":1}', id="ref"),
         pytest.param(Loop, "[1]", "[1]", id="ref-to-itself"),
+        pytest.param(TreeOrText, '{"a":1}', '{"a":1}', id="ref-to-ref"),
+        pytest.param(
+            Annotated[Any, WithJsonSchema({"oneOf": [{"type": "string"}, {"type": "array"}]})],
+            '{"a":1}',
+            '{"a":1}',
+            id="oneOf",
+        ),
     ],
 )
 async def test_json_string_of_a_type_the_schema_does_not_allow_stays_a_string(
@@ -384,6 +416,8 @@ async def test_json_string_of_a_type_the_schema_does_not_allow_stays_a_string(
         pytest.param(Point, '{"x":1}', Point(x=1), id="ref"),
         pytest.param(Point | str, '{"x":1}', Point(x=1), id="anyOf-ref"),
         pytest.param(Tree, "[1,[2]]", [1, [2]], id="ref-to-anyOf"),
+        pytest.param(TreeOrText, "[1,[2]]", [1, [2]], id="ref-to-ref"),
+        pytest.param(Elsewhere, "[1]", [1], id="ref-to-another-document"),
         pytest.param(Any, "[1]", [1], id="no-restriction"),
         pytest.param(
             Annotated[Any, WithJsonSchema({"anyOf": [{"type": "string"}, True]})], "[1]", [1], id="boolean-schema"
@@ -401,6 +435,40 @@ async def test_json_string_for_an_unannotated_parameter_stays_a_string() -> None
         return x
 
     assert contract(f).arguments({"x": "[1]"}) == {"x": "[1]"}
+
+
+@pytest.mark.parametrize(
+    ("annotation", "text", "expected"),
+    [
+        pytest.param(list[int], "[1]", [1], id="type"),
+        pytest.param(str | list[int], '{"a":1}', '{"a":1}', id="type-not-allowed"),
+        pytest.param(TreeOrText, "[1]", [1], id="ref"),
+        pytest.param(TreeOrText, '{"a":1}', '{"a":1}', id="ref-type-not-allowed"),
+        pytest.param(Elsewhere, "[1]", [1], id="ref-to-another-document"),
+        pytest.param(Any, "[1]", "[1]", id="any"),
+        pytest.param(inspect.Parameter.empty, "[1]", "[1]", id="unannotated"),
+    ],
+)
+async def test_json_string_in_var_keyword_is_parsed_if_its_annotation_allows(
+    annotation: Any, text: str, expected: Any
+) -> None:
+    def f(**rest: Any) -> None: ...
+
+    if annotation is inspect.Parameter.empty:
+        del f.__annotations__["rest"]
+    else:
+        f.__annotations__["rest"] = annotation
+    assert contract(f).arguments({"x": text}) == {"x": expected}
+
+
+async def test_tool_whose_schema_refers_to_another_document_is_registered() -> None:
+    def tool(x: Elsewhere) -> None: ...
+
+    mcp = AiohttpMCP()
+    mcp.add_tool(tool)
+
+    [registered] = await mcp.list_tools()
+    assert registered.inputSchema["properties"]["x"]["$ref"] == "https://example.com/schema.json"
 
 
 async def test_json_string_argument_is_validated_once() -> None:
