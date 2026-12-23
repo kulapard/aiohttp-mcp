@@ -37,7 +37,7 @@ async def call_awaiting(fn: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
 
 
 # Rule 3 of #217: typing (Python 3.12+) and typing_extensions each have their own type alias class
-_TYPE_ALIASES = (typing_extensions.TypeAliasType, getattr(typing, "TypeAliasType", typing_extensions.TypeAliasType))
+TYPE_ALIASES = (typing_extensions.TypeAliasType, getattr(typing, "TypeAliasType", typing_extensions.TypeAliasType))
 # Rule 5 of #217: what rule 3 supports, and how to write what a string left in a type position stood for
 _SUPPORTED = (
     "annotate with a class, None, Any, a generic of a class such as list[X], a union, Annotated, Literal, a type "
@@ -67,7 +67,7 @@ def resolved_signature(fn: Callable[..., Any], label: str) -> inspect.Signature:
     except Exception as e:  # any exception an annotation raises
         raise InvalidSignature(f"{label} has an annotation that does not resolve: {e}") from e
     owner = _signature_owner(fn)
-    namespace = getattr(owner, "__globals__", {}), {p.__name__: p for p in getattr(owner, "__type_params__", ())}
+    namespace = getattr(owner, "__globals__", None), {p.__name__: p for p in getattr(owner, "__type_params__", ())}
     parameters = [
         p.replace(annotation=_resolved(p.annotation, f"{label} parameter {p.name} annotation", *namespace))
         for p in signature.parameters.values()
@@ -76,7 +76,7 @@ def resolved_signature(fn: Callable[..., Any], label: str) -> inspect.Signature:
     return signature.replace(parameters=parameters, return_annotation=return_annotation)
 
 
-def _resolved(annotation: Any, place: str, globalns: dict[str, Any], type_params: dict[str, Any]) -> Any:
+def _resolved(annotation: Any, place: str, globalns: dict[str, Any] | None, type_params: dict[str, Any]) -> Any:
     """``annotation`` with the strings inside it evaluated in ``globalns`` and ``type_params``, metadata kept.
 
     Up to Python 3.13 equal ``Annotated[...]`` expressions in different modules share one ``ForwardRef``, which keeps
@@ -121,13 +121,12 @@ def _supported(annotation: Any) -> bool:
     origin = get_origin(annotation)
     return (
         annotation is None
-        or annotation is Any
-        or _is_class(annotation)
+        or _is_class(annotation)  # Any included
         or _is_class(origin)
         or origin in (Annotated, Literal, Union)
         or isinstance(annotation, typing.NewType)
-        or isinstance(annotation, _TYPE_ALIASES)
-        or isinstance(origin, _TYPE_ALIASES)
+        or isinstance(annotation, TYPE_ALIASES)
+        or isinstance(origin, TYPE_ALIASES)
     )
 
 
@@ -144,7 +143,7 @@ def _type_arguments(annotation: Any) -> tuple[Any, ...]:
     """
     if isinstance(annotation, typing.NewType):
         return (annotation.__supertype__,)
-    model = getattr(annotation, "__pydantic_generic_metadata__", None) if isinstance(annotation, type) else None
+    model = getattr(annotation, "__pydantic_generic_metadata__", None)
     if model and model["origin"] is not None:
         return tuple(model["args"])
     origin = get_origin(annotation)
@@ -161,13 +160,11 @@ def _signature_owner(fn: Callable[..., Any]) -> Any:
     It follows what ``inspect.signature`` follows, in any order: ``__wrapped__``, the ``func`` of a
     ``functools.partial``, and the ``__call__`` of a callable instance's class, a classmethod's function
     included. Like ``inspect.signature`` it stops at an explicit ``__signature__``, and an object with a
-    ``__signature__`` of ``None`` ends only its ``__wrapped__`` chain. It also stops at an object it has
-    already passed, since ``__wrapped__`` may lead back to a partial it came from.
+    ``__signature__`` of ``None`` ends only its ``__wrapped__`` chain. The walk ends: a chain that leads back to
+    itself, such as a partial whose function wraps it, has no signature, so ``resolved_signature`` refuses it first.
     """
     owner: Any = fn
-    seen: set[int] = set()  # ids of objects fn holds, so none is freed and reused during the walk
-    while id(owner) not in seen and not isinstance(getattr(owner, "__signature__", None), inspect.Signature):
-        seen.add(id(owner))
+    while getattr(owner, "__signature__", None) is None:
         if hasattr(owner, "__wrapped__") and not hasattr(owner, "__signature__"):
             owner = owner.__wrapped__
         elif isinstance(owner, functools.partial):

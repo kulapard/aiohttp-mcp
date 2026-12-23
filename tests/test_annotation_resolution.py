@@ -596,6 +596,12 @@ async def test_type_variable_is_refused_without_reading_its_bound(
     await assert_refused(monkeypatch, PRELUDE + source, unsupported(place, "~?T"))  # a PEP 695 parameter prints as T
 
 
+@PEP_695
+async def test_quoted_type_parameter_no_module_name_stands_for_resolves(monkeypatch: pytest.MonkeyPatch) -> None:
+    source = "def own[Item]() -> list['Item']:\n    return []\n"
+    await assert_refused(monkeypatch, source, unsupported("return annotation", "Item"))
+
+
 async def test_method_of_a_generic_class_returning_its_type_variable_is_refused(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -630,6 +636,8 @@ UNSUPPORTED_FORMS = [
     pytest.param("abc.Callable[[int], str]", r"collections\.abc\.Callable\[\[int\], str\]", id="abc-Callable"),
     pytest.param("abc.Callable", re.escape("<class 'collections.abc.Callable'>"), id="bare-abc-Callable"),
     pytest.param("list[typing.Callable]", r"typing\.Callable", id="Callable-inside"),
+    pytest.param("typing.Annotated[typing.Callable, 'note']", r"typing\.Callable", id="Callable-in-Annotated"),
+    pytest.param("tuple[typing.Callable, ...]", r"typing\.Callable", id="Callable-in-a-tuple"),
     pytest.param("typing.Self", r"typing\.Self", id="Self"),
     pytest.param("typing.LiteralString", r"typing\.LiteralString", id="LiteralString"),
     pytest.param("typing.Never", r"typing\.Never", id="Never"),

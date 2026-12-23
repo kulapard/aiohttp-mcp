@@ -20,14 +20,18 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    GetCoreSchemaHandler,
     PlainSerializer,
     RootModel,
+    Tag,
     WithJsonSchema,
     field_serializer,
     model_validator,
 )
+from pydantic_core import CoreSchema
 
 from aiohttp_mcp import AiohttpMCP
+from aiohttp_mcp.protocol.func_metadata import InvalidSignature
 from aiohttp_mcp.protocol.models import CallToolResult, Content, ImageContent, TextContent
 from aiohttp_mcp.protocol.registry import Registry, ToolError
 from aiohttp_mcp.protocol.server import MCPServer
@@ -520,6 +524,15 @@ TEXT_CONTENT_ANNOTATIONS = [
     # -> "TextContent" under `from __future__ import annotations` is stored quoted twice
     pytest.param("'TextContent'", id="quoted-under-postponed-evaluation"),
     pytest.param(CheckedText, id="subclass-with-validator"),
+    pytest.param(
+        typing_extensions.TypeAliasType("Checked", CheckedText), id="extensions-alias-of-a-subclass-with-validator"
+    ),
+    pytest.param(
+        typing_extensions.TypeAliasType(
+            "Outer", Annotated[typing_extensions.TypeAliasType("Inner", CheckedText), "note"]
+        ),
+        id="extensions-alias-of-an-annotated-alias",
+    ),
 ]
 if sys.version_info >= (3, 12):
     T = TypeVar("T")
@@ -838,6 +851,31 @@ async def test_partial_whose_signature_is_none_resolves_in_its_function_module()
     assert await registry.call_tool("own", {}) == SCHEMA_ONLY_RESULT
 
 
+async def test_wrapper_whose_signature_is_none_resolves_in_its_own_module() -> None:
+    # inspect.signature does not go on to __wrapped__ when there is a __signature__, though it is None
+    tool = own_typed_dict_tool("OnlyHere", "Annotated['OnlyHere', 'note']")
+    tool.__wrapped__ = lambda: None  # type: ignore[attr-defined]
+    tool.__signature__ = None  # type: ignore[attr-defined]
+    registry = Registry()
+    registry.register_tool(tool, name="own")
+
+    tools = await registry.list_tools()
+    assert tools[0].outputSchema == text_schema("OnlyHere")
+    assert await registry.call_tool("own", {}) == SCHEMA_ONLY_RESULT
+
+
+@pytest.mark.parametrize("registered", ["partial", "function"])
+def test_partial_whose_function_wraps_it_back_is_refused(registered: str) -> None:
+    def base() -> int:
+        return 1
+
+    tool = functools.partial(base)
+    base.__wrapped__ = tool  # type: ignore[attr-defined]
+
+    with pytest.raises(InvalidSignature, match=r"^Tool 'cycle' "):
+        Registry().register_tool(tool if registered == "partial" else base, name="cycle")
+
+
 # -- Tests: structured results for any return type at 2026-07-28 (issue #101) --
 
 LEGACY_VERSIONS = ["2025-03-26", "2025-06-18", "2025-11-25"]
@@ -914,6 +952,14 @@ class Label(RootModel[str]):
     pass
 
 
+class Name(str):
+    """A class of its own, though pydantic describes it as ``str``."""
+
+    @classmethod
+    def __get_pydantic_core_schema__(cls, source: Any, handler: GetCoreSchemaHandler) -> CoreSchema:
+        return handler(str)
+
+
 # Types that only go out as a string: they keep their schema, and their serializer is used
 
 
@@ -937,6 +983,14 @@ def label() -> Label:
     return Label("hi")
 
 
+def name() -> Name:
+    return Name("hi")
+
+
+def annotated_name() -> Annotated[Name, "note"]:
+    return Name("hi")
+
+
 # Tool, arguments, outputSchema and structuredContent at 2026-07-28, and the JSON text at every version
 NON_OBJECT_RESULTS = [
     pytest.param(maybe_count, {}, MAYBE_COUNT_SCHEMA, None, "null", id="none"),
@@ -952,6 +1006,8 @@ NON_OBJECT_RESULTS = [
     pytest.param(shout, {}, {"type": "string"}, "HI!", '"HI!"', id="serializer-to-str"),
     pytest.param(checked, {}, {"type": "string"}, "HI", '"HI"', id="new-type-with-a-validator"),
     pytest.param(label, {}, {"title": "Label", "type": "string"}, "hi", '"hi"', id="root-model-of-str"),
+    pytest.param(name, {}, {"type": "string"}, "hi", '"hi"', id="class-described-as-str"),
+    pytest.param(annotated_name, {}, {"type": "string"}, "hi", '"hi"', id="annotated-class-described-as-str"),
     pytest.param(day, {}, {"format": "date", "type": "string"}, "2027-01-01", '"2027-01-01"', id="date"),
 ]
 
@@ -1003,6 +1059,10 @@ TEXT_LIKE_RETURNS = [
 TEXT_LIKE_RETURNS += [
     pytest.param(typing_extensions.TypeAliasType("Text", str), "hi", "hi", id="extensions-alias"),
     pytest.param(typing_extensions.TypeAliasType("Raw", bytes), b"hi", "hi", id="alias-of-bytes"),
+    # Strings, which only pydantic reads
+    pytest.param(typing_extensions.TypeAliasType("Raw", "bytes"), b"hi", "hi", id="alias-of-quoted-bytes"),
+    pytest.param(typing_extensions.TypeAliasType("Nothing", "None"), None, "null", id="alias-of-quoted-none"),
+    pytest.param(typing_extensions.TypeAliasType("Anything", "Any"), 3, "3", id="alias-of-quoted-any"),
 ]
 if sys.version_info >= (3, 12):
     TEXT_LIKE_RETURNS += [
@@ -1064,6 +1124,9 @@ async def test_content_blocks_in_a_list_or_union_go_to_content_unchanged(annotat
     assert await mcp.call_tool("blocks", {}) == CallToolResult(content=[HI])
 
 
+# pydantic's core schema gives each choice of their union with its tag
+TaggedBlock = Annotated[TextContent, Tag("block")]
+TaggedCount = Annotated[int, Tag("count")]
 # A recursive alias Python 3.11 can spell
 NestedBlocks = typing_extensions.TypeAliasType("NestedBlocks", "list[NestedBlocks] | TextContent")
 
@@ -1077,6 +1140,10 @@ NestedBlocks = typing_extensions.TypeAliasType("NestedBlocks", "list[NestedBlock
         pytest.param(Annotated[TextContent, AfterValidator(lambda v: v)] | None, HI, id="optional-annotated"),
         # The schema refers back to itself
         pytest.param(NestedBlocks, HI, id="recursive-extensions-alias"),
+        # Strings, which only pydantic reads
+        pytest.param(typing_extensions.TypeAliasType("X", "TextContent | None"), HI, id="quoted-optional"),
+        pytest.param(typing_extensions.TypeAliasType("X", "Iterable[TextContent]"), [HI], id="quoted-iterable"),
+        pytest.param(typing_extensions.TypeAliasType("X", "TaggedBlock | TaggedCount"), HI, id="quoted-tagged-union"),
     ],
 )
 async def test_content_block_below_annotated_or_a_reference_goes_to_content_unchanged(
@@ -1265,6 +1332,10 @@ async def test_block_in_a_nested_list_is_data() -> None:
     assert result.structuredContent == [[{"name": "a"}, HI.model_dump(mode="json", by_alias=True)]]
 
 
+class Renamed(BaseModel):
+    user_id: int = Field(serialization_alias="userId")
+
+
 class Shown:
     def __str__(self) -> str:
         return "custom-repr"
@@ -1286,6 +1357,7 @@ IMAGE = ImageContent(data="abc", mimeType="image/png")
         pytest.param(b"hi", [TextContent(text="hi")], id="bytes"),
         pytest.param(datetime.date(2027, 1, 1), [TextContent(text='"2027-01-01"')], id="date"),
         pytest.param(INTERNAL, [TextContent(text='{"name":"a","secret":"s"}')], id="model"),
+        pytest.param(Renamed(user_id=1), [TextContent(text='{"userId":1}')], id="model-with-an-alias"),
         pytest.param(Shown(), [TextContent(text='"custom-repr"')], id="arbitrary-object"),
         pytest.param(BLOCK, [BLOCK], id="block"),
         pytest.param([BLOCK, IMAGE], [BLOCK, IMAGE], id="blocks"),
