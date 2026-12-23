@@ -54,8 +54,8 @@ def _import_package_modules(package_name: str) -> None:
             try:
                 # Import the module
                 importlib.import_module(module_name)
-            except ImportError as e:
-                logger.exception("Error importing module %s: %s", module_name, e)
+            except ImportError:
+                logger.exception("Error importing module %s", module_name)
 
-    except ImportError as e:
-        logger.exception("Error importing package %s: %s", package_name, e)
+    except ImportError:
+        logger.exception("Error importing package %s", package_name)

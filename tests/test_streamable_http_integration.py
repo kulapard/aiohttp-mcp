@@ -451,7 +451,7 @@ async def test_nothing_follows_the_response(notify_first: bool) -> None:
         try:
             await ctx.info("late")
             outcomes.append("dropped")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - any exception is an outcome
             outcomes.append(f"raised {type(e).__name__}")
 
     @mcp.tool()

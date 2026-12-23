@@ -105,7 +105,7 @@ class MCPClient:
                             ToolResultBlockParam(
                                 type="tool_result",
                                 tool_use_id=content.id,
-                                content=call_tool_result.content,  # type: ignore
+                                content=call_tool_result.content,  # type: ignore[typeddict-item]  # ty: ignore[invalid-argument-type]
                             )
                         ],
                     )
@@ -133,7 +133,7 @@ class MCPClient:
 
         while True:
             try:
-                query = input("\nQuery: ").strip()
+                query = input("\nQuery: ").strip()  # noqa: ASYNC250 - nothing else runs while it waits for the user
 
                 if query.lower() == "quit":
                     break
@@ -141,7 +141,7 @@ class MCPClient:
                 response = await self.process_query(query)
                 print("\n" + response)
 
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - shows any error to the user and goes on
                 print(f"\nError: {e!s}")
 
     async def cleanup(self) -> None:
