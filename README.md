@@ -674,6 +674,14 @@ make crap
 
 Runs the tests, then fails if a function of `aiohttp_mcp/` has a CRAP score of 8 or more: complexity² · (1 − coverage)³ + complexity, per function. CI runs the same check on every supported Python version.
 
+### Checking the Tests with Mutants
+
+```bash
+make mutation
+```
+
+Changes one thing at a time in the modules listed under `only_mutate` in `pyproject.toml`, and fails if the tests do not notice a change. CI runs the same check. `uv run mutmut show <mutant>` prints the change of a mutant it names.
+
 ### Linting
 
 ```bash
