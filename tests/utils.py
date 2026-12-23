@@ -150,8 +150,9 @@ async def run_on_default_runner(
     aiohttp's TestServer cancels the handler instead, which hides what a disconnect does to the transport;
     ``handler_cancellation=True`` serves the same way, for an application that turns it on.
     """
-    # A failing test can leave a handler waiting on its tool: do not wait the default 60 s for it at cleanup
-    runner = web.AppRunner(app, shutdown_timeout=1.0, handler_cancellation=handler_cancellation)
+    # Shutdown tests, and tests that fail, leave a handler waiting on its tool. Cleanup waits this long for it to finish
+    # and again once it is cancelled, 60 s each by default
+    runner = web.AppRunner(app, shutdown_timeout=0.2, handler_cancellation=handler_cancellation)
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", 0)
     await site.start()
