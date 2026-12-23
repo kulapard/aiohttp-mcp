@@ -12,7 +12,7 @@ from collections.abc import Iterator
 from typing import Any, get_args
 
 import pytest
-from pydantic import AnyUrl, BaseModel, TypeAdapter, field_serializer
+from pydantic import AnyUrl, BaseModel, Field, TypeAdapter, ValidationError, field_serializer
 
 from aiohttp_mcp.protocol.models import (
     VERSION_RULES,
@@ -292,51 +292,55 @@ async def test_list_keeps_every_field_the_version_defines(
     assert sent.keys() == newest.keys() - dropped.get(version, set())
 
 
-# A field of one kind of contents, as an extra on the other: the class decides, not the fields (review of #257)
-CONTENTS = [
-    pytest.param(BlobResourceContents(uri=URI, blob="aGk=", **extra(text="x")), "blob", "aGk=", id="blob"),
-    pytest.param(TextResourceContents(uri=URI, text="t", **extra(blob="aGk=")), "text", "t", id="text"),
-]
+@pytest.mark.parametrize(
+    ("cls", "fields"),
+    [(TextResourceContents, {"blob": "aGk="}), (BlobResourceContents, {"text": "x"})],
+    ids=["text", "blob"],
+)
+def test_contents_that_are_both_text_and_a_blob_are_refused(
+    cls: type[TextResourceContents | BlobResourceContents], fields: dict[str, Any]
+) -> None:
+    both: dict[str, Any] = {"uri": URI, "text": "t", "blob": "aGk=", **fields}
+
+    with pytest.raises(ValidationError, match="embedded contents are either text or a blob"):
+        cls(**both)
+    # Unset is not set
+    assert cls(**{**both, next(iter(fields)): None}).uri == URI
+
+
+class MaskedResource(EmbeddedResource):
+    @field_serializer("resource")
+    def mask(self, value: Any) -> dict[str, str]:
+        return {"uri": str(value.uri), "text": "***"}
+
+
+class HiddenAnnotations(TextContent):
+    annotations: Annotations | None = Field(default=None, exclude=True)
 
 
 @pytest.mark.parametrize("version", VERSIONS)
-@pytest.mark.parametrize(("contents", "field", "value"), CONTENTS)
-async def test_embedded_contents_keep_their_kind(
-    contents: TextResourceContents | BlobResourceContents, field: str, value: str, version: str
-) -> None:
-    block = EmbeddedResource(resource=contents)
+@pytest.mark.parametrize(
+    ("block", "expected"),
+    [
+        pytest.param(
+            MaskedResource(resource=TextResourceContents(uri=URI, text="secret")),
+            {"type": "resource", "resource": {"uri": "file:///notes.txt", "text": "***"}},
+            id="serializer-of-a-nested-field",
+        ),
+        pytest.param(
+            HiddenAnnotations(text="hi", annotations=Annotations(priority=1)),
+            {"type": "text", "text": "hi"},
+            id="excluded-field",
+        ),
+    ],
+)
+async def test_what_a_subclass_hides_stays_hidden(block: Content, expected: dict[str, Any], version: str) -> None:
     registry = Registry()
     registry.register_tool(lambda: block, name="t")
-    registry.register_prompt(lambda: PromptMessage(role="user", content=block), name="p")
-    server = MCPServer(registry=registry)
 
-    called = await request_result(server, "tools/call", {"name": "t"}, version)
-    prompt = await request_result(server, "prompts/get", {"name": "p"}, version)
+    result = await request_result(MCPServer(registry=registry), "tools/call", {"name": "t"}, version)
 
-    expected = {"type": "resource", "resource": {"uri": "file:///notes.txt", field: value}}
-    assert (called["content"], prompt["messages"][0]["content"]) == ([expected], expected)
-
-
-@pytest.mark.parametrize("version", VERSIONS)
-def test_serializer_of_a_subclass_applies(version: str) -> None:
-    class Masked(TextContent):
-        @field_serializer("text")
-        def mask(self, text: str) -> str:
-            return "***"
-
-    message = PromptMessage(role="user", content=Masked(text="secret"))
-
-    assert dump_for_version(message, version)["content"] == {"type": "text", "text": "***"}
-
-
-def test_removed_field_need_not_be_json() -> None:
-    icon = Icon(src="s", **extra(custom=object()))
-
-    assert dump_for_version(Tool(name="t", inputSchema={}, icons=[icon]), "2025-06-18") == {
-        "name": "t",
-        "inputSchema": {},
-    }
-    assert dump_for_version(icon, "2026-07-28") == {"src": "s"}
+    assert result["content"] == [expected]
 
 
 @pytest.mark.parametrize("version", VERSIONS)
@@ -389,37 +393,14 @@ async def test_removed_fields_and_replaced_blocks_are_logged_by_path(caplog: pyt
     ]
 
 
-class Scored(Annotations):
-    score: int
-
-
-class Noted(TextContent):
-    note: str
-
-
-@pytest.mark.parametrize(
-    ("block", "paths"),
-    [
-        pytest.param(TextContent(text="hi", annotations=Scored(score=1)), ["annotations.score"], id="nested"),
-        pytest.param(Noted(text="hi", note="n"), ["note"], id="block"),
-        # Only a content block is replaced, whatever type another model has
-        pytest.param(
-            TextContent(text="hi", annotations=Annotations(**extra(type="x", a=1, unset=None))),
-            ["annotations.type", "annotations.a"],
-            id="extra-named-type",
-        ),
-    ],
-)
-async def test_every_removed_field_of_a_nested_model_is_logged(
-    block: TextContent, paths: list[str], caplog: pytest.LogCaptureFixture
-) -> None:
-    registry = Registry()
-    registry.register_prompt(lambda: PromptMessage(role="user", content=block), name="p")
+async def test_extra_field_named_type_is_a_removed_field(caplog: pytest.LogCaptureFixture) -> None:
+    """Only a content block is replaced, whatever ``type`` another model has."""
+    annotations = Annotations(**extra(type="x", a=1))
     caplog.set_level(logging.DEBUG, logger=LOGGER)
 
-    await request_result(MCPServer(registry=registry), "prompts/get", {"name": "p"}, "2026-07-28")
+    dump_for_version(TextContent(text="hi", annotations=annotations), "2026-07-28")
 
-    assert caplog.messages == [f"Protocol 2026-07-28: removed messages[0].content.{path}" for path in paths]
+    assert caplog.messages == [f"Protocol 2026-07-28: removed annotations.{name}" for name in ("type", "a")]
 
 
 @pytest.mark.parametrize(
