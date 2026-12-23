@@ -164,12 +164,8 @@ BLOCKS: list[Content] = [
     TextContent(text="hi", **COMMON),
     ImageContent(data="aGk=", mimeType="image/png", **COMMON),
     AudioContent(data="aGk=", mimeType="audio/wav", **COMMON),
-    EmbeddedResource(
-        resource=TextResourceContents(uri=URI, mimeType="text/plain", text="t", _meta=META, **EXTRA), **COMMON
-    ),
-    EmbeddedResource(
-        resource=BlobResourceContents(uri=URI, mimeType="text/plain", blob="aGk=", _meta=META, **EXTRA), **COMMON
-    ),
+    EmbeddedResource(resource=TextResourceContents(uri=URI, mimeType="text/plain", text="t", _meta=META), **COMMON),
+    EmbeddedResource(resource=BlobResourceContents(uri=URI, mimeType="text/plain", blob="aGk=", _meta=META), **COMMON),
     LINK,
 ]
 
@@ -293,21 +289,17 @@ async def test_list_keeps_every_field_the_version_defines(
     assert sent.keys() == newest.keys() - dropped.get(version, set())
 
 
-@pytest.mark.parametrize(
-    ("cls", "fields"),
-    [(TextResourceContents, {"blob": "aGk="}), (BlobResourceContents, {"text": "x"})],
-    ids=["text", "blob"],
-)
-def test_contents_that_are_both_text_and_a_blob_are_refused(
-    cls: type[TextResourceContents | BlobResourceContents], fields: dict[str, Any]
-) -> None:
-    both: dict[str, Any] = {"uri": URI, "text": "t", "blob": "aGk=", **fields}
+@pytest.mark.parametrize("field", ["text", "blob", "undefined", "meta"])
+@pytest.mark.parametrize("cls", [TextResourceContents, BlobResourceContents])
+def test_contents_take_no_undeclared_field(cls: type[TextResourceContents | BlobResourceContents], field: str) -> None:
+    """Above all not that of the other kind, by which a client tells the kinds apart."""
+    own = "text" if cls is TextResourceContents else "blob"
+    fields = {"uri": URI, own: "aGk="}
+    assert cls.model_validate(fields).model_dump()[own] == "aGk="
 
-    with pytest.raises(ValidationError, match="embedded contents are either text or a blob"):
-        cls(**both)
-    # Unset is not set
-    both |= dict.fromkeys(fields)
-    assert cls(**both).uri == URI
+    if field != own:
+        with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
+            cls.model_validate({**fields, field: "x"})
 
 
 class MaskedResource(EmbeddedResource):

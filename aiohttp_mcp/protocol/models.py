@@ -11,7 +11,7 @@ from enum import StrEnum
 from http import HTTPStatus
 from typing import Annotated, Any, Literal, NotRequired, TypedDict, get_args
 
-from pydantic import AnyUrl, BaseModel, ConfigDict, Field, RootModel, field_validator, model_validator
+from pydantic import AnyUrl, BaseModel, ConfigDict, Field, RootModel, field_validator
 
 from .typedefs import RequestId
 
@@ -351,38 +351,24 @@ class AudioContent(BaseModel):
     meta: dict[str, Any] | None = Field(default=None, alias="_meta")
 
 
-def _refuse_extra(model: BaseModel, name: str) -> None:
-    """Refuse the field that tells the other kind of contents: a client could not tell which kind it got."""
-    if (model.model_extra or {}).get(name) is not None:
-        raise ValueError(f"{type(model).__name__} cannot have {name}: embedded contents are either text or a blob")
-
-
 class TextResourceContents(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    # The fields tell the kind of contents, so a blob with an extra text would pass for a text
+    model_config = ConfigDict(extra="forbid")
 
     uri: AnyUrl
     mimeType: str | None = None
     meta: dict[str, Any] | None = Field(default=None, alias="_meta")
     text: str
 
-    @model_validator(mode="after")
-    def _is_not_a_blob(self) -> "TextResourceContents":
-        _refuse_extra(self, "blob")
-        return self
-
 
 class BlobResourceContents(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    # As TextResourceContents
+    model_config = ConfigDict(extra="forbid")
 
     uri: AnyUrl
     mimeType: str | None = None
     meta: dict[str, Any] | None = Field(default=None, alias="_meta")
     blob: str
-
-    @model_validator(mode="after")
-    def _is_not_text(self) -> "BlobResourceContents":
-        _refuse_extra(self, "text")
-        return self
 
 
 ReadResourceContents = TextResourceContents | BlobResourceContents
