@@ -305,7 +305,8 @@ def test_contents_that_are_both_text_and_a_blob_are_refused(
     with pytest.raises(ValidationError, match="embedded contents are either text or a blob"):
         cls(**both)
     # Unset is not set
-    assert cls(**{**both, next(iter(fields)): None}).uri == URI
+    both |= dict.fromkeys(fields)
+    assert cls(**both).uri == URI
 
 
 class MaskedResource(EmbeddedResource):
