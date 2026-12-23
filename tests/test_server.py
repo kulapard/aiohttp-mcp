@@ -246,10 +246,10 @@ class TestToolsCall:
     @pytest.mark.parametrize(
         ("arguments", "problem"),
         [
-            ({"n": "many"}, "valid integer"),
-            ({}, "Field required"),
-            ([1], "valid dictionary"),
-            (None, "valid dictionary"),
+            pytest.param({"n": "many"}, "valid integer", id="wrong-type"),
+            pytest.param({}, "Field required", id="missing"),
+            pytest.param([1], "valid dictionary", id="list"),
+            pytest.param(None, "valid dictionary", id="null"),
         ],
     )
     async def test_arguments_that_do_not_match_get_the_validation_error(self, arguments: Any, problem: str) -> None:

@@ -1180,9 +1180,10 @@ async def test_value_that_is_no_object_breaks_a_hand_written_object_schema() -> 
     def items() -> Annotated[list[int], WithJsonSchema({"type": "object"})]:
         return [1]
 
-    with pytest.raises(ToolError, match="does not match its output schema") as raised:
+    with pytest.raises(ToolError) as raised:
         await mcp.call_tool("items", {})
 
+    assert str(raised.value) == "Tool output does not match its output schema"
     assert str(raised.value.__cause__) == "not an object"
 
 
@@ -1467,9 +1468,10 @@ async def test_model_that_validates_assignment_refuses_a_change_that_breaks_a_co
     mcp = AiohttpMCP()
     mcp.add_tool(checked, name="count")
 
-    with pytest.raises(ToolError, match="Error executing tool 'count'") as raised:
+    with pytest.raises(ToolError) as raised:
         await mcp.call_tool("count", {})
 
+    assert str(raised.value) == "Error executing tool 'count'"
     assert "greater than 0" in str(raised.value.__cause__)
 
 
