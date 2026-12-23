@@ -98,8 +98,12 @@ pre-commit-update:
 	uv run pre-commit autoupdate
 
 # Let agents work on the open issues labelled Sandcastle, and open a pull request for each
-sandcastle:
-	npx tsx .sandcastle/main.mts
+sandcastle: .sandcastle/node_modules
+	.sandcastle/node_modules/.bin/tsx .sandcastle/main.mts
+
+.sandcastle/node_modules: .sandcastle/package-lock.json
+	npm ci --prefix .sandcastle
+	@touch $@
 
 # Create a new release
 release: clean build publish

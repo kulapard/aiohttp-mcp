@@ -11,7 +11,7 @@ This file holds what the code does not show. How a module works is in its docstr
 - **Lint**: `make lint` (pre-commit with ruff, mypy strict, ty). Run it before every commit; do not commit code that fails it
 - **CRAP score**: `make crap` runs the tests, then checks that every function of `aiohttp_mcp/` scores below 8 (complexity 7 at most, and covered). CI checks it on every Python version
 - **Mutation gate**: `make mutation` runs the tests on every mutant of the modules in `only_mutate` (`[tool.mutmut]` in `pyproject.toml`) and fails on each one they do not notice. `uv run mutmut show <mutant>` prints its change, `uv run mutmut run <mutant>` tries it again. Handle a surviving mutant in this order: simplify the code if the changed part has no effect; add a test if a client or an application can see the change; otherwise `# pragma: no mutate` with the reason, last because it covers its whole line
-- **Sandcastle**: `make sandcastle` runs agents (`.sandcastle/`) on the open issues labelled `Sandcastle` that have no pull request, and opens one for each. It needs macOS, and the tokens of `.sandcastle/.env.example` in `.sandcastle/.env`
+- **Sandcastle**: `make sandcastle` runs agents (`.sandcastle/`) on the open issues labelled `Sandcastle` that have no pull request, and opens one for each. It needs macOS, Node.js, and the tokens of `.sandcastle/.env.example` in `.sandcastle/.env`
 
 Run Python tools and scripts with `uv run`.
 

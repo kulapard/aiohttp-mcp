@@ -1,0 +1,9 @@
+{
+  "name": "aiohttp-mcp-sandcastle",
+  "private": true,
+  "description": "The agents of make sandcastle. Not part of the Python package",
+  "devDependencies": {
+    "@ai-hero/sandcastle": "^0.20.0",
+    "tsx": "^4.23.16"
+  }
+}

@@ -20,9 +20,7 @@
 // execution with a planning phase).
 //
 // Usage:
-//   npx tsx .sandcastle/main.mts
-// Or add to package.json:
-//   "scripts": { "sandcastle": "npx tsx .sandcastle/main.mts" }
+//   make sandcastle
 
 import { execFileSync } from "node:child_process";
 import { statSync } from "node:fs";
