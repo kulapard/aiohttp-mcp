@@ -8,9 +8,7 @@ import contextlib
 import inspect
 import json
 import logging
-import sys
 import types
-import typing
 import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -19,9 +17,8 @@ from typing import Annotated, Any, Union, get_args, get_origin
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, WithJsonSchema, create_model
 from pydantic.errors import PydanticUndefinedAnnotation, PydanticUserError
-from pydantic.json_schema import GenerateJsonSchema, JsonSchemaMode
 
-from .func_metadata import InvalidSignature
+from .func_metadata import TYPE_ALIASES, InvalidSignature
 from .models import AudioContent, Content, EmbeddedResource, GetPromptResult, ImageContent, ResourceLink, TextContent
 from .typedefs import get_fn_name
 
@@ -32,16 +29,6 @@ _CONTENT_TYPES = (TextContent, ImageContent, AudioContent, EmbeddedResource, Res
 _ANY = TypeAdapter[Any](Any, config=ConfigDict(ser_json_inf_nan="constants"))
 
 
-class _CleanSchemaGenerator(GenerateJsonSchema):
-    """JSON Schema generator that omits the root 'title' added by pydantic."""
-
-    def generate(self, schema: Any, mode: JsonSchemaMode = "validation") -> dict[str, Any]:
-        json_schema = super().generate(schema, mode=mode)
-        json_schema.pop("title", None)
-        json_schema.pop("description", None)
-        return json_schema
-
-
 class ArgModelBase(BaseModel):
     """Base model for dynamically generated argument models."""
 
@@ -49,8 +36,10 @@ class ArgModelBase(BaseModel):
 
     @classmethod
     def clean_schema(cls) -> dict[str, Any]:
-        """Generate JSON Schema without pydantic artifacts (title, description)."""
-        return cls.model_json_schema(schema_generator=_CleanSchemaGenerator)
+        """The JSON Schema without the root ``title``, which is the name of the generated model."""
+        schema = cls.model_json_schema()
+        schema.pop("title")
+        return schema
 
     def model_dump_one_level(self) -> dict[str, Any]:
         """Return a dict of the model's fields, one level deep.
@@ -119,7 +108,7 @@ class Contract:
         definitions = schema.get("$defs", {})
         json_types = {
             name: _allowed_json_types(parameter_schema, definitions, set())
-            for name, parameter_schema in schema.get("properties", {}).items()
+            for name, parameter_schema in schema["properties"].items()
         }
         return cls(
             arg_model,
@@ -171,8 +160,9 @@ class Contract:
     def checked(self, value: Any) -> Any:
         """What the function returned, validated and converted to what the return type declares.
 
-        Without an output schema that is the value itself. ``content`` and ``body`` package what this returns, so that
-        a validator runs once and the packaging follows the declared type: ``Json[date]`` gives a date, not a string.
+        Without an output schema the adapter is of Any, which gives the value itself. ``content`` and ``body`` package
+        what this returns, so that a validator runs once and the packaging follows the declared type: ``Json[date]``
+        gives a date, not a string.
 
         An instance of a model or dataclass is not validated again: a model changed after construction, or a stdlib
         dataclass built with a value that breaks a field constraint, goes out with that value (#160).
@@ -180,7 +170,7 @@ class Contract:
         it does not cover ``model_construct()``, ``model_copy(update=...)``, a change inside a container field or a
         nested model without the setting.
         """
-        return value if self.output_schema is None else self.output_adapter.validate_python(value)
+        return self.output_adapter.validate_python(value)
 
     def content(self, checked: Any) -> list[Content]:
         """The ``checked`` value as content blocks, for a client that gets no structured data: a string stays bare."""
@@ -241,7 +231,14 @@ def _json(data: Any) -> str:
 
     Only a float pydantic leaves one is seen here: under a serializer without a return type it writes ``None``.
     """
-    return json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    # json treats None as False, so the mutants that pass None for a flag change nothing. The pragma covers this line
+    # only: the values below are still mutated
+    return json.dumps(  # pragma: no mutate
+        data,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
 
 
 # -- The return type -------------------------------------------------------
@@ -280,12 +277,11 @@ def _output(
             "Could not generate an output schema for %s with return annotation %r", label, annotation, exc_info=True
         )
         return text
-    if _returns_ready(declared, adapter.core_schema, ready):
-        return None, _ANY, True
+    returns_blocks = _returns_ready(declared, adapter.core_schema, ready)
     # A text-like type the annotation does not show, such as a generic alias of str
-    if not isinstance(declared, type) and _is_text_like_core_schema(adapter.core_schema):
-        return text
-    return schema, adapter, False
+    if returns_blocks or (not isinstance(declared, type) and _is_text_like_core_schema(adapter.core_schema)):
+        return None, _ANY, returns_blocks
+    return schema, adapter, returns_blocks
 
 
 def _returns_ready(return_type: Any, core_schema: Mapping[str, Any], ready: tuple[type, ...]) -> bool:
@@ -308,22 +304,20 @@ def _read_through(tp: Any, seen_aliases: set[int]) -> Any:
 
     Stops at an alias ``_alias_value`` does not read.
     """
-    while True:
-        if (value := _alias_value(tp, seen_aliases)) is not tp:
-            tp = value
-        elif get_origin(tp) is Annotated:
-            tp = get_args(tp)[0]
-        else:
-            return tp
+    if (value := _alias_value(tp, seen_aliases)) is not tp:
+        return _read_through(value, seen_aliases)
+    if get_origin(tp) is Annotated:
+        return _read_through(get_args(tp)[0], seen_aliases)
+    return tp
 
 
 def _alias_value(tp: Any, seen_aliases: set[int]) -> Any:
-    """The value of a type alias (``type X = ...``, from Python 3.12), adding it to ``seen_aliases``.
+    """The value of a type alias (``type X = ...`` or ``TypeAliasType``), adding it to ``seen_aliases``.
 
     ``tp`` itself if it is not a type alias, if it is one already in ``seen_aliases``, which a recursive alias
     such as ``type X = list[X] | int`` reaches again, or if it names a missing type (``type X = Missing``).
     """
-    if sys.version_info < (3, 12) or not isinstance(tp, typing.TypeAliasType) or id(tp) in seen_aliases:
+    if not isinstance(tp, TYPE_ALIASES) or id(tp) in seen_aliases:
         return tp
     seen_aliases.add(id(tp))
     with contextlib.suppress(NameError):
@@ -343,7 +337,7 @@ def _holds_ready(tp: Any, ready: tuple[type, ...], seen_aliases: set[int]) -> bo
     """
     tp = _read_through(tp, seen_aliases)
     origin = get_origin(tp)
-    if origin is Union or origin is types.UnionType:
+    if origin in (Union, types.UnionType):
         return any(_holds_ready(arg, ready, seen_aliases) for arg in get_args(tp))
     if origin in (list, Sequence, Iterable):
         args = get_args(tp)
@@ -440,7 +434,7 @@ def _extra_arguments(
                 schema = adapter.json_schema()
             except (PydanticUserError, PydanticUndefinedAnnotation) as e:
                 raise InvalidSignature(f"{label} has an unsupported annotation of **{param.name}: {e}") from e
-            item = schema.get("additionalProperties", {})
+            item = schema["additionalProperties"]  # True for Any
             types = _allowed_json_types(item, schema.get("$defs", {}), set()) if isinstance(item, dict) else frozenset()
             return adapter, types
     return None
@@ -476,7 +470,7 @@ def refuse_x_mcp_header(schema: dict[str, Any], fn_name: str) -> None:
     asks for such a header would let a gateway route on a value the tool never sees.
     """
     definitions = schema.get("$defs", {})
-    for parameter, parameter_schema in schema.get("properties", {}).items():
+    for parameter, parameter_schema in schema["properties"].items():
         if _has_x_mcp_header(parameter_schema, definitions, set()):
             raise InvalidSignature(
                 f"Parameter {parameter} of {fn_name} has x-mcp-header in its input schema, which is not supported"
@@ -544,7 +538,8 @@ def _allowed_json_types(schema: Any, definitions: dict[str, Any], seen: set[str]
     nothing, which ends a cycle of references.
     """
     every_type = frozenset(_PRE_PARSED_TYPES.values())
-    if not isinstance(schema, dict):  # a boolean schema, which only a hand-written schema has
+    # Only a hand-written schema has a boolean schema, or a $ref to another document, which gives None here
+    if not isinstance(schema, dict):
         return every_type
     if "type" in schema:
         named = schema["type"]
@@ -554,7 +549,7 @@ def _allowed_json_types(schema: Any, definitions: dict[str, Any], seen: set[str]
         if ref in seen:
             return frozenset()
         seen.add(ref)
-        return _allowed_json_types(definitions.get(ref.removeprefix("#/$defs/"), {}), definitions, seen)
+        return _allowed_json_types(definitions.get(ref.removeprefix("#/$defs/")), definitions, seen)
     branches = schema.get("anyOf", schema.get("oneOf"))
     if branches is None:
         return every_type
