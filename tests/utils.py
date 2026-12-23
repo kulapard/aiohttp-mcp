@@ -151,7 +151,7 @@ async def run_on_default_runner(
     ``handler_cancellation=True`` serves the same way, for an application that turns it on.
     """
     # A failing test can leave a handler waiting on its tool: do not wait the default 60 s for it at cleanup
-    runner = web.AppRunner(app, shutdown_timeout=1.0, handler_cancellation=handler_cancellation)
+    runner = web.AppRunner(app, shutdown_timeout=0.2, handler_cancellation=handler_cancellation)
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", 0)
     await site.start()
