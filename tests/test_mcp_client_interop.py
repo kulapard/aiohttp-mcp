@@ -538,7 +538,7 @@ async def test_non_object_return_is_structured_over_http_only_at_2026_07_28(prot
     assert schemas == {**expected_schemas, "wrong_count": {"type": "integer"} if modern else None}
     assert results == expected
     assert wrong_count["isError"] is True
-    assert wrong_count["content"][0]["text"].startswith("Tool output does not match its output schema:")
+    assert wrong_count["content"][0]["text"] == "Tool output does not match its output schema"
 
 
 @pytest.mark.parametrize(
@@ -683,7 +683,7 @@ async def test_mismatched_output_is_a_tool_error_for_a_client_without_the_output
         result = await call_tool_over_http(http, "broken_user", None)
 
     assert result["isError"] is True
-    assert "does not match its output schema" in result["content"][0]["text"]
+    assert result["content"][0]["text"] == "Tool output does not match its output schema"
 
 
 async def test_standalone_get_is_not_allowed() -> None:

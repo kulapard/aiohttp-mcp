@@ -78,7 +78,7 @@ class TestErrorResponseIds:
             {
                 "jsonrpc": "2.0",
                 "id": 7,
-                "error": {"code": INTERNAL_ERROR, "message": "Error handling POST request: boom"},
+                "error": {"code": INTERNAL_ERROR, "message": "Internal error"},
             },
         )
 
@@ -89,7 +89,7 @@ class TestErrorResponseIds:
 
         assert (response.status, error_body(response)) == (
             HTTPStatus.INTERNAL_SERVER_ERROR,
-            {"jsonrpc": "2.0", "error": {"code": INTERNAL_ERROR, "message": "Error handling POST request: reset"}},
+            {"jsonrpc": "2.0", "error": {"code": INTERNAL_ERROR, "message": "Internal error"}},
         )
 
 

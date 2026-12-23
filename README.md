@@ -359,6 +359,38 @@ A content block that a function returns is serialized by its own class, so a ser
 
 With `AiohttpMCP(debug=True)`, or the logger `aiohttp_mcp.protocol.versions` at `DEBUG`, each removed field and replaced block is logged by its path in the result, such as `Protocol 2025-06-18: removed content[0].icons`, without its value. The own fields of a subclass of a nested object do not reach a client either, but are not logged.
 
+### Errors
+
+To tell the model what went wrong, so that it can correct its call, raise `ToolError` in a tool. The client gets its text:
+
+```python
+from datetime import date
+
+from aiohttp_mcp import ToolError
+
+
+@mcp.tool()
+def book(day: date) -> str:
+    """Book a table."""
+    if day < date.today():
+        raise ToolError(f"{day} is in the past: pick a later day")
+    return f"Booked for {day}"
+```
+
+The text of any other exception can hold details of the server, such as a connection string or a path, so the client gets a fixed message and the server log gets the exception with its traceback:
+
+| What fails | The client gets |
+|---|---|
+| A tool raises `ToolError` | a tool error (`isError: true`) with its text |
+| The arguments of a tool do not match its input schema | a tool error with the validation error |
+| A tool raises any other exception | a tool error, `Error executing tool '<name>'` |
+| The result of a tool does not match its output schema | a tool error, `Tool output does not match its output schema` |
+| The result of a tool without an output schema cannot be serialized | a tool error, `Failed to serialize tool output` |
+| A resource or prompt raises an exception, `ToolError` included, or its result does not match its annotation | `-32603`, `Internal error` |
+| Anything else fails in the server, such as writing a response that is not valid Unicode | `-32603`, `Internal error` |
+
+`mcp.call_tool()` raises `ToolError` with the same text, and the original exception as its `__cause__`.
+
 ### Response Modes
 
 In SSE mode (the default) a response waits for the request's first message. A result or an error goes out as one JSON object; a notification opens the SSE stream, which then carries the request's notifications and its result; a tool that sends nothing for 15 s gets the stream opened then, so that pings keep the connection alive. MCP clients accept either content type.
@@ -630,6 +662,7 @@ A client of protocol 2025-03-26 (see [Protocol 2026-07-28](#protocol-2026-07-28)
 - **Custom handlers:** an application that routes to `AppBuilder.streamable_http_handler` from its own handler calls `app_builder.end_requests_on_shutdown(app)` (see [Shutdown](#shutdown)).
 - **2026-07-28 clients:** the official `mcp` client uses 2026-07-28 by default. Replace every instance of a multi-instance deployment at once, and create the client with a `log_level` to get `ctx.info()` and the other log messages (see [Protocol 2026-07-28](#protocol-2026-07-28)). Work that must finish goes into `asyncio.shield()` (see [Cancellation](#cancellation)).
 - **Responses:** in SSE mode a request that sends no notification and answers within 15 s, such as `tools/list`, gets `Content-Type: application/json` instead of an SSE stream with one event (see [Response Modes](#response-modes)). At legacy versions a tool that returns a scalar or a list no longer sends `structuredContent` wrapped as `{"result": ...}`, as FastMCP did: a client that read it parses the text instead. That text is one block with the JSON of the value, where FastMCP sent one block per item of a list, and a value that does not match the return annotation is a tool error (see [Structured Return Types](#structured-return-types)).
+- **Errors:** a tool that raises an exception such as `ValueError("...")` as feedback to the model must raise `ToolError("...")` instead: the client no longer gets the text of any other exception, from a tool, a resource or a prompt (see [Errors](#errors)).
 - **Registration:** a positional-only parameter, a tool's `*args` or `**kwargs`, a callable without a signature, a resource whose function and URI do not match and an annotation that does not resolve in the module of its function, such as `-> list["Missing"]` or `Box["Payload"]` for a generic pydantic model, and one the library does not support, such as a `TypeVar` or a `Callable`, now raise `InvalidSignature` at registration (see [Callable Forms](#callable-forms)).
 - **Arguments:** a parameter without an annotation receives a string such as `"[1]"` as sent, not parsed as JSON. Annotate it, as `list[int]` or `Any`, to get the parsed value (see [JSON Strings as Arguments](#json-strings-as-arguments)).
 - **Requirements:** lift a pin below the lower bounds in [Requirements](#requirements); `pydantic`'s is the one 0.7.x already needed through `mcp`. `mcp` and `anyio` are no longer installed with aiohttp-mcp: install them yourself if your code imports them.

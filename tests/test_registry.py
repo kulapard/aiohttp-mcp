@@ -116,8 +116,11 @@ async def test_call_tool_wraps_generic_error(registry: Registry) -> None:
         raise RuntimeError("oops")
 
     registry.register_tool(bad_tool)
-    with pytest.raises(ToolError, match="oops"):
+    with pytest.raises(ToolError) as raised:
         await registry.call_tool("bad_tool", {})
+
+    assert str(raised.value) == "Error executing tool 'bad_tool'"
+    assert isinstance(raised.value.__cause__, RuntimeError)
 
 
 async def test_call_tool_with_context_kwarg(registry: Registry) -> None:

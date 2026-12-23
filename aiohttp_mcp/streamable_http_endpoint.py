@@ -13,7 +13,15 @@ from typing import Any
 from aiohttp import web
 
 from .admission import AdmittedBatch, Refused, admit
-from .protocol.models import INTERNAL_ERROR, VERSION_RULES, ErrorData, JSONRPCError, JSONRPCRequest, JSONRPCResponse
+from .protocol.models import (
+    INTERNAL_ERROR,
+    INTERNAL_ERROR_MESSAGE,
+    VERSION_RULES,
+    ErrorData,
+    JSONRPCError,
+    JSONRPCRequest,
+    JSONRPCResponse,
+)
 from .protocol.server import MCPServer, NotificationSink, Subscription
 from .protocol.typedefs import RequestId
 from .streamable_http import (
@@ -208,10 +216,10 @@ class StreamableHTTPEndpoint:
                 return json_response(None, HTTPStatus.ACCEPTED)
             rpc_request_id = rpc_request.id
             return await self._handle_single(request, rpc_request, decision.served_version)
-        except Exception as err:
+        except Exception:
             logger.exception("Error handling POST request")
             return error_response(
-                f"Error handling POST request: {err}",
+                INTERNAL_ERROR_MESSAGE,
                 HTTPStatus.INTERNAL_SERVER_ERROR,
                 INTERNAL_ERROR,
                 request_id=rpc_request_id,

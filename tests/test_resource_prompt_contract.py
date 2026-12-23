@@ -16,6 +16,7 @@ from aiohttp_mcp.protocol.models import (
     INTERNAL_ERROR,
     INVALID_PARAMS,
     VERSION_RULES,
+    ErrorData,
     GetPromptResult,
     ImageContent,
     JSONRPCError,
@@ -317,7 +318,7 @@ async def test_mime_type_of_the_registration_wins(value: Any) -> None:
 @pytest.mark.parametrize("version", VERSIONS)
 @pytest.mark.parametrize("value", [3, "text", b"bytes"])
 async def test_result_that_does_not_match_its_annotation_is_an_internal_error(value: Any, version: str) -> None:
-    """Resources and Prompts, Error Handling: "Internal errors: -32603"."""
+    """Resources and Prompts, Error Handling: "Internal errors: -32603". The message does not quote the value."""
     registry = Registry()
     fn = _returning(Public, value)
     registry.register_resource(fn, uri="r://x")
@@ -326,7 +327,7 @@ async def test_result_that_does_not_match_its_annotation_is_an_internal_error(va
     resource = await _send(registry, "resources/read", {"uri": "r://x"}, version)
     prompt = await _send(registry, "prompts/get", {"name": "p"}, version)
 
-    assert [resource.code, prompt.code] == [INTERNAL_ERROR, INTERNAL_ERROR]
+    assert resource == prompt == ErrorData(code=INTERNAL_ERROR, message="Internal error")
 
 
 MESSAGE = PromptMessage(role="assistant", content=HI)

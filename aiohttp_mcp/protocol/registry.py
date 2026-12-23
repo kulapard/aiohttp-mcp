@@ -39,7 +39,11 @@ logger = logging.getLogger(__name__)
 
 
 class ToolError(Exception):
-    """Raised when a tool execution fails."""
+    """A failed tool call, whose text the client gets.
+
+    Raise it in a tool to send your own error text, such as what the model should correct: it is the only way. The text
+    of any other exception stays in the server log, and the client gets a fixed message (``Registry.call_tool``).
+    """
 
 
 class ResourceNotFoundError(ValueError):
@@ -265,21 +269,25 @@ class Registry:
 
         A tool with an output schema also returns its value as ``structuredContent``, next to the one text block with
         the same JSON that 2026-07-28 (Tools, Structured Content) recommends.
+
+        Every failure raises ``ToolError``, whose text goes to the client: the text of the function's own
+        ``ToolError``, or what is wrong with the arguments. For any other exception, which may hold details of the
+        server, the text is fixed and the exception is the ``__cause__``.
         """
         td = self._tool(name)
         try:
-            value = await call_awaiting(td.fn, td.contract.arguments(arguments) | _context_argument(td.context_kwarg))
+            value = await call_awaiting(td.fn, _tool_arguments(td, arguments) | _context_argument(td.context_kwarg))
         except ToolError:
             raise
         except Exception as e:
-            raise ToolError(str(e)) from e
+            raise ToolError(f"Error executing tool '{name}'") from e
 
         try:
             result = td.contract.result(value)
         except Exception as e:
             described = td.contract.output_schema is not None
             reason = "Tool output does not match its output schema" if described else "Failed to serialize tool output"
-            raise ToolError(f"{reason}: {e}") from e
+            raise ToolError(reason) from e
 
         return CallToolResult(content=result.content, structuredContent=result.data)
 
@@ -476,6 +484,17 @@ class Registry:
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _tool_arguments(td: ToolDef, raw: dict[str, Any]) -> dict[str, Any]:
+    """The arguments of a tool call; raises ``ToolError`` with the validation error if they do not match.
+
+    Apart from the call, so that a ``ValidationError`` the function raises is not taken for one of its arguments.
+    """
+    try:
+        return td.contract.arguments(raw)
+    except ValidationError as e:
+        raise ToolError(str(e)) from e
 
 
 def _context_argument(name: str | None) -> dict[str, Any]:

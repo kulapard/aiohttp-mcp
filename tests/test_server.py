@@ -3,9 +3,11 @@
 Tests MCPServer.handle_request, which handles one JSON-RPC request and returns its response.
 """
 
-from typing import Any
+from collections.abc import Callable
+from typing import Annotated, Any
 
 import pytest
+from pydantic import AfterValidator, TypeAdapter
 
 from aiohttp_mcp.protocol.context import Context, get_current_context
 from aiohttp_mcp.protocol.models import (
@@ -20,7 +22,7 @@ from aiohttp_mcp.protocol.models import (
     JSONRPCRequest,
     JSONRPCResponse,
 )
-from aiohttp_mcp.protocol.registry import Registry
+from aiohttp_mcp.protocol.registry import Registry, ToolError
 from aiohttp_mcp.protocol.server import MCPServer
 
 
@@ -48,6 +50,27 @@ def _result(response: JSONRPCResponse | JSONRPCError) -> dict[str, Any]:
     if isinstance(response, JSONRPCError):
         return {"_error": response.error.model_dump()}
     return response.result
+
+
+# What an exception may hold that a client must not get
+SECRET = "postgres://app:secret@db.internal/main"
+
+
+async def _tool_error_text(fn: Callable[..., Any], arguments: Any) -> str:
+    """Helper: register ``fn`` as the tool ``probe``, call it and return the text of the tool error the client gets."""
+    reg = Registry()
+    reg.register_tool(fn, name="probe")
+    params = {"name": "probe", "arguments": arguments}
+    result = await _run_request(MCPServer(registry=reg), JSONRPCRequest(id=1, method="tools/call", params=params))
+    assert result["isError"] is True
+    [block] = result["content"]
+    return str(block["text"])
+
+
+def _assert_traceback_logged(caplog: pytest.LogCaptureFixture, exception: str, frame: str) -> None:
+    """The log holds the original exception, with its text and the traceback to where it was raised."""
+    for part in ("Traceback (most recent call last)", exception, SECRET, f"in {frame}"):
+        assert part in caplog.text
 
 
 @pytest.fixture
@@ -204,7 +227,7 @@ class TestToolsCall:
             JSONRPCRequest(id=1, method="tools/call", params={"name": "failing_tool", "arguments": {}}),
         )
         assert result["isError"] is True
-        assert "Something went wrong" in result["content"][0]["text"]
+        assert result["content"][0]["text"] == "Error executing tool 'failing_tool'"
 
     async def test_call_unknown_tool(self, server: MCPServer) -> None:
         result = await _run_request(
@@ -212,7 +235,79 @@ class TestToolsCall:
             JSONRPCRequest(id=1, method="tools/call", params={"name": "nonexistent", "arguments": {}}),
         )
         assert result["isError"] is True
-        assert "Unknown tool" in result["content"][0]["text"]
+        assert result["content"][0]["text"] == "Unknown tool: nonexistent"
+
+    async def test_text_of_a_tool_error_reaches_the_client(self) -> None:
+        def refuse() -> str:
+            raise ToolError("Pick a date in the future")
+
+        assert await _tool_error_text(refuse, {}) == "Pick a date in the future"
+
+    @pytest.mark.parametrize(
+        ("arguments", "problem"),
+        [
+            pytest.param({"n": "many"}, "valid integer", id="wrong-type"),
+            pytest.param({}, "Field required", id="missing"),
+            pytest.param([1], "input_value=[1], input_type=list", id="list"),
+            pytest.param(None, "valid dictionary", id="null"),
+        ],
+    )
+    async def test_arguments_that_do_not_match_get_the_validation_error(self, arguments: Any, problem: str) -> None:
+        def count(n: int) -> int:
+            return n
+
+        text = await _tool_error_text(count, arguments)
+
+        assert "validation error" in text
+        assert problem in text
+
+    async def test_unexpected_exception_of_a_tool_stays_in_the_log(self, caplog: pytest.LogCaptureFixture) -> None:
+        def connect() -> str:
+            raise RuntimeError(SECRET)
+
+        assert await _tool_error_text(connect, {}) == "Error executing tool 'probe'"
+        _assert_traceback_logged(caplog, "RuntimeError", "connect")
+
+    async def test_validation_error_a_tool_raises_stays_in_the_log(self, caplog: pytest.LogCaptureFixture) -> None:
+        """The function's own ValidationError is not one of its arguments."""
+
+        def load(n: int) -> int:
+            return TypeAdapter(int).validate_python(SECRET)
+
+        assert await _tool_error_text(load, {"n": 1}) == "Error executing tool 'probe'"
+        _assert_traceback_logged(caplog, "ValidationError", "load")
+
+    async def test_unexpected_exception_of_an_argument_validator_stays_in_the_log(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        def look_up(value: int) -> int:
+            raise RuntimeError(SECRET)
+
+        def find(n: Annotated[int, AfterValidator(look_up)]) -> int:
+            return n
+
+        assert await _tool_error_text(find, {"n": 1}) == "Error executing tool 'probe'"
+        _assert_traceback_logged(caplog, "RuntimeError", "look_up")
+
+    async def test_output_that_does_not_match_its_schema_stays_in_the_log(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        def count() -> int:
+            return SECRET  # type: ignore[return-value]
+
+        assert await _tool_error_text(count, {}) == "Tool output does not match its output schema"
+        _assert_traceback_logged(caplog, "ValidationError", "validate_python")
+
+    async def test_output_that_cannot_be_serialized_stays_in_the_log(self, caplog: pytest.LogCaptureFixture) -> None:
+        class Unprintable:
+            def __str__(self) -> str:
+                raise RuntimeError(SECRET)
+
+        def show() -> Any:
+            return Unprintable()
+
+        assert await _tool_error_text(show, {}) == "Failed to serialize tool output"
+        _assert_traceback_logged(caplog, SECRET, "__str__")
 
     async def test_call_tool_with_context(self, server: MCPServer) -> None:
         result = await _run_request(
@@ -293,13 +388,15 @@ class TestResources:
         }
 
     @pytest.mark.parametrize(
-        ("uri", "message"),
+        ("uri", "logged"),
         [
-            ("broken://resource", "Something went wrong"),
-            ("nested://resource", "Unknown resource: missing://inner"),
+            ("broken://resource", "ValueError: Something went wrong"),
+            ("nested://resource", "ResourceNotFoundError: Unknown resource: missing://inner"),
         ],
     )
-    async def test_resources_read_failure_inside_resource_is_internal_error(self, uri: str, message: str) -> None:
+    async def test_resources_read_failure_inside_resource_is_internal_error(
+        self, uri: str, logged: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
         reg = Registry()
 
         def broken() -> str:
@@ -315,7 +412,8 @@ class TestResources:
 
         result = await _run_request(server, JSONRPCRequest(id=1, method="resources/read", params={"uri": uri}))
 
-        assert result == {"_error": {"code": INTERNAL_ERROR, "message": message, "data": None}}
+        assert result == {"_error": {"code": INTERNAL_ERROR, "message": "Internal error", "data": None}}
+        assert logged in caplog.text
 
     async def test_tool_reading_unknown_resource_returns_tool_error(self) -> None:
         reg = Registry()
@@ -331,7 +429,7 @@ class TestResources:
             server, JSONRPCRequest(id=1, method="tools/call", params={"name": "reader", "arguments": {}})
         )
 
-        assert (result["isError"], result["content"][0]["text"]) == (True, "Unknown resource: missing://x")
+        assert (result["isError"], result["content"][0]["text"]) == (True, "Error executing tool 'reader'")
 
 
 class TestPrompts:
@@ -381,7 +479,7 @@ class TestPrompts:
         reg = Registry()
 
         def broken(x: str) -> str:
-            raise TypeError("inner")
+            raise TypeError(SECRET)
 
         reg.register_prompt(broken)
         server = MCPServer(name="test-server", version="1.0.0", registry=reg)
@@ -390,7 +488,7 @@ class TestPrompts:
             JSONRPCRequest(id=1, method="prompts/get", params={"name": "broken", "arguments": {"x": "a"}}),
             version,
         )
-        assert result["_error"]["code"] == INTERNAL_ERROR
+        assert result == {"_error": {"code": INTERNAL_ERROR, "message": "Internal error", "data": None}}
 
     @pytest.mark.parametrize("other", ["missing", "inner"], ids=["unknown prompt", "missing argument"])
     async def test_prompt_getting_another_bad_prompt_is_internal_error(self, other: str) -> None:

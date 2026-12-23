@@ -15,6 +15,7 @@ from pydantic_core import PydanticSerializationError
 from .admission import CONTENT_TYPE_JSON
 from .protocol.models import (
     INTERNAL_ERROR,
+    INTERNAL_ERROR_MESSAGE,
     INVALID_REQUEST,
     VERSION_RULES,
     ErrorData,
@@ -308,9 +309,9 @@ def _dump(response: JSONRPCResponse | JSONRPCError) -> str:
     """``response`` as JSON, or a ``-32603`` error with its id if it cannot be serialized."""
     try:
         return response.model_dump_json(by_alias=True, exclude_none=True)
-    except PydanticSerializationError as err:
+    except PydanticSerializationError:
         logger.exception("Cannot serialize the response")
-        error = ErrorData(code=INTERNAL_ERROR, message=f"Cannot serialize the response: {err}")
+        error = ErrorData(code=INTERNAL_ERROR, message=INTERNAL_ERROR_MESSAGE)
         return JSONRPCError(id=response.id, error=error).model_dump_json(by_alias=True, exclude_none=True)
 
 

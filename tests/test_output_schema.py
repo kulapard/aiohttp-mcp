@@ -1172,7 +1172,7 @@ async def test_value_not_matching_its_schema_is_a_tool_error_at_every_version() 
     for version in [*LEGACY_VERSIONS, "2026-07-28"]:
         result = await request_result(mcp.server, "tools/call", {"name": "count"}, version)
         assert result["isError"] is True
-        assert "does not match its output schema" in result["content"][0]["text"]
+        assert result["content"] == [text_block("Tool output does not match its output schema")]
 
 
 class Note(BaseModel):
@@ -1247,8 +1247,11 @@ async def test_value_that_is_no_object_breaks_a_hand_written_object_schema() -> 
     def items() -> Annotated[list[int], WithJsonSchema({"type": "object"})]:
         return [1]
 
-    with pytest.raises(ToolError, match=r"\bnot an object$"):
+    with pytest.raises(ToolError) as raised:
         await mcp.call_tool("items", {})
+
+    assert str(raised.value) == "Tool output does not match its output schema"
+    assert str(raised.value.__cause__) == "not an object"
 
 
 # -- Tests: the annotation decides the data at every version (issue #251) --
@@ -1537,8 +1540,11 @@ async def test_model_that_validates_assignment_refuses_a_change_that_breaks_a_co
     mcp = AiohttpMCP()
     mcp.add_tool(checked, name="count")
 
-    with pytest.raises(ToolError, match="greater than 0"):
+    with pytest.raises(ToolError) as raised:
         await mcp.call_tool("count", {})
+
+    assert str(raised.value) == "Error executing tool 'count'"
+    assert "greater than 0" in str(raised.value.__cause__)
 
 
 @pytest.mark.parametrize(("checked", "changed", "sent"), CHANGED_COUNTS)

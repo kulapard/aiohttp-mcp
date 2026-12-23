@@ -134,6 +134,8 @@ class Contract:
 
         An argument no parameter names goes to ``**kwargs``, and is dropped without it.
         """
+        if not isinstance(raw, dict):  # a client may send anything as the arguments of a tool
+            self.arg_model.model_validate(raw)  # raises
         adapter, extra_types = self.extra_arguments or (None, frozenset[str]())
         parsed = {
             key: _pre_parsed(value, self.json_types.get(key, extra_types)) if isinstance(value, str) else value
