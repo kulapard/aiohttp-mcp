@@ -67,7 +67,7 @@ class ArgModelBase(BaseModel):
 
 @dataclass(frozen=True)
 class Result:
-    """What a function returned, as a client gets it at any version."""
+    """What a function returned, in the public classes: ``MCPServer`` converts it for the client's version."""
 
     # Data is one text block with its JSON; content blocks are the function's own
     content: list[Content]
@@ -156,7 +156,7 @@ class Contract:
         return arguments
 
     def result(self, value: Any) -> Result:
-        """What the function returned, as a client gets it from a tool; raises if it does not match the output schema.
+        """What the function returned, as the result of a tool; raises if it does not match the output schema.
 
         With an output schema the value is data: validated and serialized as the return type declares it, so a field
         the type does not declare stays out. Without one no value is wrong, and nothing is left out: a model declared

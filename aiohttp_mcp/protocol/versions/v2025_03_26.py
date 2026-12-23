@@ -2,7 +2,9 @@
 
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, BeforeValidator, Field
+from pydantic import BaseModel, Field
+
+from ..models import ResourceLink
 
 
 class Annotations(BaseModel):
@@ -92,22 +94,16 @@ class EmbeddedResource(BaseModel):
     annotations: Annotations | None = None
 
 
-def _link_as_text(block: Any) -> Any:
-    """A ``resource_link`` block, which this version does not have, as a text block ``<name>: <uri>``.
+def link_as_text(link: ResourceLink) -> TextContent:
+    """A ``ResourceLink``, which this version does not have, as a text block ``<name>: <uri>``.
 
     ``CallToolResult.content`` and ``PromptMessage.content`` allow only text, image, audio and embedded resource
     blocks (``schema.json``). The text keeps the link visible to the model (issue #152).
     """
-    if block["type"] == "resource_link":
-        return {"type": "text", "text": f"{block['name']}: {block['uri']}"}
-    return block
+    return TextContent(type="text", text=f"{link.name}: {link.uri}")
 
 
-ContentBlock = Annotated[
-    TextContent | ImageContent | AudioContent | EmbeddedResource,
-    Field(discriminator="type"),
-    BeforeValidator(_link_as_text),
-]
+ContentBlock = Annotated[TextContent | ImageContent | AudioContent | EmbeddedResource, Field(discriminator="type")]
 
 
 class PromptMessage(BaseModel):

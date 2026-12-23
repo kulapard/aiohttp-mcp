@@ -38,7 +38,7 @@ Around them:
 ## Rules
 
 - Protocol facts come from the MCP specification text, not from issues, PRs or the `mcp` SDK. Quote the section when code or a test depends on it.
-- Behaviour that changes with the served version is a field of `VERSION_RULES`, never a version check. The fields of an entity go in the classes of each version that defines them, `protocol/versions/v<version>.py`: full and independent sets, no inheritance between versions. `tests/test_version_classes.py` compares them with the official `schema.json`.
+- Behaviour that changes with the served version is a field of `VERSION_RULES`, never a version check. The fields of an entity go in the classes of each version that defines them, `protocol/versions/v<version>.py`: full and independent sets, no inheritance between versions; what replaces a class a version does not have is next to them. `tests/test_version_classes.py` compares them with the official `schema.json`.
 - Admission reads HTTP; nothing in `protocol/` does. `MCPServer` gets the served version as an argument, and converts what the registry returns to it; `Registry` never sees a version.
 - Annotations decide the data a function receives and a client gets, at every version; the version decides only the packaging (ADR 0005). `Contract` never sees a version.
 - The server keeps no state between requests, at any version (ADR 0003).

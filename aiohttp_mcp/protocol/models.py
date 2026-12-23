@@ -1,4 +1,4 @@
-"""MCP protocol Pydantic models: the public classes, with the fields of every version.
+"""MCP protocol Pydantic models: the public classes an application uses, and the JSON-RPC messages.
 
 Defines all JSON-RPC and MCP entity types needed for the protocol,
 replacing imports from the `mcp` package.

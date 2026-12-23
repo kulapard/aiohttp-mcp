@@ -9,10 +9,10 @@ import json
 import logging
 import pathlib
 from collections.abc import Iterator
-from typing import Any
+from typing import Any, get_args
 
 import pytest
-from pydantic import AnyUrl, BaseModel, TypeAdapter
+from pydantic import AnyUrl, BaseModel, TypeAdapter, field_serializer
 
 from aiohttp_mcp.protocol.models import (
     VERSION_RULES,
@@ -106,6 +106,21 @@ def test_class_has_the_fields_of_the_official_schema(version: str, name: str, cl
     assert required | filled_in == set(official.get("required", []))
 
 
+def _models_in(annotation: Any) -> Iterator[type[BaseModel]]:
+    if inspect.isclass(annotation) and issubclass(annotation, BaseModel):
+        yield annotation
+    for arg in get_args(annotation):
+        yield from _models_in(arg)
+
+
+@pytest.mark.parametrize(("version", "name", "cls"), CLASSES)
+def test_nested_classes_are_of_the_same_version(version: str, name: str, cls: type[BaseModel]) -> None:
+    nested = [model for field in cls.model_fields.values() for model in _models_in(field.annotation)]
+
+    assert {model.__module__ for model in nested} <= {VERSION_MODULES[version].__name__}
+    assert cls.__bases__ == (BaseModel,)
+
+
 @pytest.mark.parametrize("version", VERSIONS)
 def test_every_public_entity_the_official_schema_has_has_a_class(version: str) -> None:
     public = {
@@ -129,6 +144,13 @@ def test_content_blocks_are_those_of_the_official_schema(version: str) -> None:
 
 # Every field the public classes have, and at each level one no version has
 EXTRA: dict[str, Any] = {"undefined": "secret"}
+
+
+def extra(**fields: Any) -> dict[str, Any]:
+    """Fields a class does not declare, which a type checker refuses as arguments."""
+    return fields
+
+
 META = {"example.com/key": {"undefined": "kept", "none": None}}
 ANNOTATIONS = Annotations(audience=["user"], priority=0.5, lastModified="2027-01-01T00:00:00Z", **EXTRA)
 ICON = Icon(src="https://example.com/i.png", mimeType="image/png", sizes=["any"], theme="dark", **EXTRA)
@@ -249,6 +271,75 @@ async def test_result_keeps_every_field_the_version_defines(server: MCPServer, v
 
 
 @pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize(
+    ("method", "field"),
+    [
+        ("tools/list", "tools"),
+        ("prompts/list", "prompts"),
+        ("resources/list", "resources"),
+        ("resources/templates/list", "resourceTemplates"),
+    ],
+)
+async def test_list_keeps_every_field_the_version_defines(
+    server: MCPServer, method: str, field: str, version: str
+) -> None:
+    newest = (await request_result(server, method, {}, "2026-07-28"))[field][0]
+    dropped = {"2025-03-26": {"title", "icons"}, "2025-06-18": {"icons"}}
+
+    sent = (await request_result(server, method, {}, version))[field][0]
+
+    assert {"title", "icons"} <= newest.keys()
+    assert sent.keys() == newest.keys() - dropped.get(version, set())
+
+
+# A field of one kind of contents, as an extra on the other: the class decides, not the fields (review of #257)
+CONTENTS = [
+    pytest.param(BlobResourceContents(uri=URI, blob="aGk=", **extra(text="x")), "blob", "aGk=", id="blob"),
+    pytest.param(TextResourceContents(uri=URI, text="t", **extra(blob="aGk=")), "text", "t", id="text"),
+]
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize(("contents", "field", "value"), CONTENTS)
+async def test_embedded_contents_keep_their_kind(
+    contents: TextResourceContents | BlobResourceContents, field: str, value: str, version: str
+) -> None:
+    block = EmbeddedResource(resource=contents)
+    registry = Registry()
+    registry.register_tool(lambda: block, name="t")
+    registry.register_prompt(lambda: PromptMessage(role="user", content=block), name="p")
+    server = MCPServer(registry=registry)
+
+    called = await request_result(server, "tools/call", {"name": "t"}, version)
+    prompt = await request_result(server, "prompts/get", {"name": "p"}, version)
+
+    expected = {"type": "resource", "resource": {"uri": "file:///notes.txt", field: value}}
+    assert (called["content"], prompt["messages"][0]["content"]) == ([expected], expected)
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_serializer_of_a_subclass_applies(version: str) -> None:
+    class Masked(TextContent):
+        @field_serializer("text")
+        def mask(self, text: str) -> str:
+            return "***"
+
+    message = PromptMessage(role="user", content=Masked(text="secret"))
+
+    assert dump_for_version(message, version)["content"] == {"type": "text", "text": "***"}
+
+
+def test_removed_field_need_not_be_json() -> None:
+    icon = Icon(src="s", **extra(custom=object()))
+
+    assert dump_for_version(Tool(name="t", inputSchema={}, icons=[icon]), "2025-06-18") == {
+        "name": "t",
+        "inputSchema": {},
+    }
+    assert dump_for_version(icon, "2026-07-28") == {"src": "s"}
+
+
+@pytest.mark.parametrize("version", VERSIONS)
 async def test_the_meta_of_a_prompt_result_stays(server: MCPServer, version: str) -> None:
     result = await request_result(server, "prompts/get", {"name": "prompt"}, version)
 
@@ -296,6 +387,39 @@ async def test_removed_fields_and_replaced_blocks_are_logged_by_path(caplog: pyt
         "Protocol 2025-03-26: removed content[0].annotations.undefined",
         "Protocol 2025-03-26: replaced content[1]",
     ]
+
+
+class Scored(Annotations):
+    score: int
+
+
+class Noted(TextContent):
+    note: str
+
+
+@pytest.mark.parametrize(
+    ("block", "paths"),
+    [
+        pytest.param(TextContent(text="hi", annotations=Scored(score=1)), ["annotations.score"], id="nested"),
+        pytest.param(Noted(text="hi", note="n"), ["note"], id="block"),
+        # Only a content block is replaced, whatever type another model has
+        pytest.param(
+            TextContent(text="hi", annotations=Annotations(**extra(type="x", a=1, unset=None))),
+            ["annotations.type", "annotations.a"],
+            id="extra-named-type",
+        ),
+    ],
+)
+async def test_every_removed_field_of_a_nested_model_is_logged(
+    block: TextContent, paths: list[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    registry = Registry()
+    registry.register_prompt(lambda: PromptMessage(role="user", content=block), name="p")
+    caplog.set_level(logging.DEBUG, logger=LOGGER)
+
+    await request_result(MCPServer(registry=registry), "prompts/get", {"name": "p"}, "2026-07-28")
+
+    assert caplog.messages == [f"Protocol 2026-07-28: removed messages[0].content.{path}" for path in paths]
 
 
 @pytest.mark.parametrize(

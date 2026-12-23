@@ -147,6 +147,7 @@ class GetPromptResult(BaseModel):
     meta: dict[str, Any] | None = Field(default=None, alias="_meta")
     description: str | None = None
     messages: list[PromptMessage]
+    # Required by this version. MCPServer adds it to the results without a class
     resultType: str = "complete"
 
 

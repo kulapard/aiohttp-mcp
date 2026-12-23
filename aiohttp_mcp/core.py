@@ -178,7 +178,7 @@ class AiohttpMCP:
         self._registry.register_prompt(fn, **kwargs)
 
     async def list_tools(self) -> list[Tool]:
-        """List all available tools, with its full ``outputSchema``, which some protocol versions cannot publish."""
+        """List all available tools, each with its full ``outputSchema``, which some versions cannot publish."""
         return await self._registry.list_tools()
 
     async def list_resources(self) -> list[Resource]:
