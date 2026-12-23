@@ -191,7 +191,7 @@ async def test_resource_reading_another_unknown_uri_is_internal_error(
 
     assert response == (
         HTTPStatus.OK,
-        {"jsonrpc": "2.0", "id": 7, "error": {"code": -32603, "message": "Unknown resource: missing://inner"}},
+        {"jsonrpc": "2.0", "id": 7, "error": {"code": -32603, "message": "Internal error"}},
     )
 
 

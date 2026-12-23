@@ -269,7 +269,10 @@ async def test_response_that_cannot_be_serialized_gets_an_error_in_its_place(jso
 
     assert response.status == HTTPStatus.OK
     assert sorted((message["id"], "error" in message) for message in messages) == [(1, True), (2, False)]
-    assert next(message for message in messages if message["id"] == 1)["error"]["code"] == -32603
+    assert next(message for message in messages if message["id"] == 1)["error"] == {
+        "code": -32603,
+        "message": "Internal error",
+    }
 
 
 async def test_requests_run_to_completion_after_the_client_closes_the_stream() -> None:

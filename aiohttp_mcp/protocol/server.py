@@ -14,6 +14,7 @@ from .context import Context, RequestContext, reset_current_context, set_current
 from .models import (
     CACHEABLE_METHODS,
     INTERNAL_ERROR,
+    INTERNAL_ERROR_MESSAGE,
     INVALID_PARAMS,
     LATEST_PROTOCOL_VERSION,
     LEGACY_PROTOCOL_VERSIONS,
@@ -133,9 +134,9 @@ class MCPServer:
             return _error(request_id, INVALID_PARAMS, str(e))
         except _ResourceNotFoundError as e:
             return _error(request_id, e.code, str(e), data={"uri": e.uri})
-        except Exception as e:
+        except Exception:
             logger.exception("Error handling request %s", request.method)
-            return _error(request_id, INTERNAL_ERROR, str(e))
+            return _error(request_id, INTERNAL_ERROR, INTERNAL_ERROR_MESSAGE)
 
     async def _answer(
         self,
@@ -385,7 +386,8 @@ class MCPServer:
             output_schema = self.registry.output_schema(name)
             result = await self.registry.call_tool(name, arguments)
         except ToolError as e:
-            logger.warning("Tool '%s' execution error: %s", name, e)
+            # The text may leave out the exception behind the error (Registry.call_tool): the log has it
+            logger.warning("Tool '%s' execution error: %s", name, e, exc_info=e.__cause__)
             return {
                 "content": [{"type": "text", "text": str(e)}],
                 "isError": True,

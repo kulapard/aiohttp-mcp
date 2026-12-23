@@ -853,11 +853,11 @@ class TestResponseThatCannotBeSerialized:
             response = await http.post(TEST_PATH, json=tools_call("bad_result"), headers=rpc_headers(None))
             body = await response.json()
 
-        assert (response.status, response.content_type, body["id"], body["error"]["code"]) == (
+        assert (response.status, response.content_type, body["id"], body["error"]) == (
             HTTPStatus.INTERNAL_SERVER_ERROR,
             CONTENT_TYPE_JSON,
             1,
-            -32603,
+            {"code": -32603, "message": "Internal error"},
         )
 
     async def test_after_the_stream_opened_ends_it_with_an_error(self) -> None:
@@ -879,7 +879,7 @@ class TestResponseThatCannotBeSerialized:
             CONTENT_TYPE_SSE,
             [log_message("one")],
         )
-        assert (last["id"], last["error"]["code"]) == (1, -32603)
+        assert (last["id"], last["error"]) == (1, {"code": -32603, "message": "Internal error"})
 
 
 @pytest.mark.parametrize("json_response", [False, True])

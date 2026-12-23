@@ -24,6 +24,8 @@ INVALID_REQUEST: int = -32600
 METHOD_NOT_FOUND: int = -32601
 INVALID_PARAMS: int = -32602
 INTERNAL_ERROR: int = -32603
+# The message where an exception causes the error: its text may hold details of the server, so only the log has it
+INTERNAL_ERROR_MESSAGE = "Internal error"
 # Legacy versions only: 2026-07-28 answers an unknown resource with INVALID_PARAMS
 RESOURCE_NOT_FOUND: int = -32002
 # 2026-07-28 error codes; UnsupportedProtocolVersion was renumbered from -32004
