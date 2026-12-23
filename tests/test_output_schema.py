@@ -693,6 +693,30 @@ class Payload(typing_extensions.TypedDict):
     text: str
 
 
+class MaskedText(TextContent):
+    @field_serializer("text")
+    def mask(self, value: str) -> str:
+        return "[redacted]"
+
+
+async def test_result_of_a_call_serializes_a_block_by_its_own_class() -> None:
+    """A tool may return the result of another: a block's own serializer still hides what it hides."""
+    mcp = AiohttpMCP()
+
+    @mcp.tool()
+    def inner() -> TextContent:
+        return MaskedText(text="secret")
+
+    @mcp.tool()
+    async def outer():  # type: ignore[no-untyped-def]
+        return await mcp.call_tool("inner", {})
+
+    [block] = (await mcp.call_tool("outer", {})).content
+
+    assert isinstance(block, TextContent)
+    assert json.loads(block.text)["content"][0]["text"] == "[redacted]"
+
+
 SCHEMA_ONLY_RESULT = CallToolResult(content=[TextContent(text='{"text":"hi"}')], structuredContent={"text": "hi"})
 
 

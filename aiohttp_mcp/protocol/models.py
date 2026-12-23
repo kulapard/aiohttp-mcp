@@ -11,7 +11,7 @@ from enum import StrEnum
 from http import HTTPStatus
 from typing import Annotated, Any, Literal, get_args
 
-from pydantic import AnyUrl, BaseModel, ConfigDict, Field, RootModel, field_validator
+from pydantic import AnyUrl, BaseModel, ConfigDict, Field, RootModel, SerializeAsAny, field_validator
 
 from .typedefs import RequestId
 
@@ -412,7 +412,8 @@ class CallToolResult(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    content: list[Content]
+    # By its own class, or a subclass that hides a field would show it when a tool returns this result
+    content: list[SerializeAsAny[Content]]
     structuredContent: Any = None
 
 
