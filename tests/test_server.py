@@ -296,7 +296,7 @@ class TestToolsCall:
             return SECRET  # type: ignore[return-value]
 
         assert await _tool_error_text(count, {}) == "Tool output does not match its output schema"
-        _assert_traceback_logged(caplog, "ValidationError", "result")
+        _assert_traceback_logged(caplog, "ValidationError", "validate_python")
 
     async def test_output_that_cannot_be_serialized_stays_in_the_log(self, caplog: pytest.LogCaptureFixture) -> None:
         class Unprintable:
