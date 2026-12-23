@@ -4,9 +4,11 @@ Replaces mcp.server.lowlevel.Server: handles one JSON-RPC request and returns it
 """
 
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
+
+from pydantic import BaseModel
 
 from .context import Context, RequestContext, reset_current_context, set_current_context
 from .models import (
@@ -35,6 +37,7 @@ from .models import (
     PromptsCapability,
     ResourcesCapability,
     ServerCapabilities,
+    StructuredOutput,
     ToolsCapability,
 )
 from .registry import (
@@ -43,10 +46,9 @@ from .registry import (
     Registry,
     ResourceNotFoundError,
     ToolError,
-    prompt_at,
 )
 from .typedefs import RequestId
-from .versions import dump_for_version
+from .versions import dump_for_version, log_change
 
 if TYPE_CHECKING:
     from aiohttp.web import Request
@@ -325,20 +327,26 @@ class MCPServer:
         return {}
 
     async def _list_tools(self, params: dict[str, Any], version: str) -> dict[str, Any]:
-        tools = await self.registry.list_tools(version)
-        return {"tools": [dump_for_version(t, version) for t in tools]}
+        tools = await self.registry.list_tools()
+        listed = []
+        for i, tool in enumerate(tools):
+            if tool.outputSchema is not None and not _publishes(tool.outputSchema, version):
+                log_change(version, "removed", f"tools[{i}].outputSchema")
+                tool = tool.model_copy(update={"outputSchema": None})
+            listed.append(dump_for_version(tool, version, f"tools[{i}]"))
+        return {"tools": listed}
 
     async def _list_resources(self, params: dict[str, Any], version: str) -> dict[str, Any]:
         resources = await self.registry.list_resources()
-        return {"resources": [dump_for_version(r, version) for r in resources]}
+        return {"resources": _dump_all(resources, version, "resources")}
 
     async def _list_resource_templates(self, params: dict[str, Any], version: str) -> dict[str, Any]:
         templates = await self.registry.list_resource_templates()
-        return {"resourceTemplates": [dump_for_version(t, version) for t in templates]}
+        return {"resourceTemplates": _dump_all(templates, version, "resourceTemplates")}
 
     async def _list_prompts(self, params: dict[str, Any], version: str) -> dict[str, Any]:
         prompts = await self.registry.list_prompts()
-        return {"prompts": [dump_for_version(p, version) for p in prompts]}
+        return {"prompts": _dump_all(prompts, version, "prompts")}
 
     async def _get_prompt(self, params: dict[str, Any], version: str) -> dict[str, Any]:
         name = params.get("name")
@@ -351,7 +359,7 @@ class MCPServer:
             if e.name != name:
                 raise
             raise _InvalidParamsError(str(e)) from e
-        return dump_for_version(prompt_at(result, version), version)
+        return dump_for_version(result, version)
 
     async def _read_resource(self, params: dict[str, Any], version: str) -> dict[str, Any]:
         uri = params.get("uri")
@@ -364,9 +372,7 @@ class MCPServer:
             if e.uri != uri:
                 raise
             raise _ResourceNotFoundError(e.uri, VERSION_RULES[version].unknown_resource_code) from e
-        return {
-            "contents": [dump_for_version(c, version) for c in contents],
-        }
+        return {"contents": _dump_all(contents, version, "contents")}
 
     async def _call_tool(self, params: dict[str, Any], version: str) -> dict[str, Any]:
         name = params.get("name")
@@ -375,19 +381,39 @@ class MCPServer:
         arguments = params.get("arguments", {})
 
         try:
-            result = await self.registry.call_tool_result(name, arguments, version)
-            call_result: dict[str, Any] = {"content": [dump_for_version(c, version) for c in result["content"]]}
-            # Absent and null differ: at 2026-07-28 a tool declared -> int | None returns "structuredContent": null
-            if "structuredContent" in result:
-                call_result["structuredContent"] = result["structuredContent"]
-            call_result["isError"] = False
-            return call_result
+            # Read before the call, which may remove or replace the tool
+            output_schema = self.registry.output_schema(name)
+            result = await self.registry.call_tool(name, arguments)
         except ToolError as e:
             logger.warning("Tool '%s' execution error: %s", name, e)
             return {
                 "content": [{"type": "text", "text": str(e)}],
                 "isError": True,
             }
+        call_result: dict[str, Any] = {"content": _dump_all(result.content, version, "content")}
+        # Absent and null differ: at 2026-07-28 a tool declared -> int | None returns "structuredContent": null
+        if output_schema is not None:
+            if _publishes(output_schema, version):
+                call_result["structuredContent"] = result.structuredContent
+            else:
+                log_change(version, "removed", "structuredContent")
+        call_result["isError"] = False
+        return call_result
+
+
+def _dump_all(objects: Iterable[BaseModel], version: str, field: str) -> list[dict[str, Any]]:
+    """``objects``, the list ``field`` of a result, as a client at ``version`` gets them."""
+    return [dump_for_version(obj, version, f"{field}[{i}]") for i, obj in enumerate(objects)]
+
+
+def _publishes(output_schema: dict[str, Any], version: str) -> bool:
+    """Whether a client at ``version`` gets a tool's ``output_schema``, and with it ``structuredContent``.
+
+    2025-03-26 has neither field. Legacy versions up to 2025-11-25 require ``type: "object"`` at the root, and clients
+    reject the whole ``tools/list`` otherwise; 2026-07-28 allows any JSON Schema.
+    """
+    rule = VERSION_RULES[version].structured_output
+    return rule is StructuredOutput.ANY or (rule is StructuredOutput.OBJECT and output_schema.get("type") == "object")
 
 
 def _error(request_id: RequestId, code: int, message: str, data: Any = None) -> JSONRPCError:

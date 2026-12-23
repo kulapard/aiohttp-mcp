@@ -189,7 +189,6 @@ class TestImplementationVersions:
             "name": "test-server",
             "title": "Test Server",
             "version": "1.0.0",
-            "websiteUrl": "https://example.com",
         }
 
     def test_2025_11_25(self, full_implementation: Implementation) -> None:
@@ -308,18 +307,6 @@ class TestPromptVersions:
             "arguments": [{"name": "arg1", "required": True}],
             "icons": [{"src": "https://example.com/icon.png"}],
         }
-
-
-# ---------------------------------------------------------------------------
-# Models without version-specific handling (passthrough)
-# ---------------------------------------------------------------------------
-
-
-class TestPassthroughModels:
-    def test_text_content_unchanged(self) -> None:
-        content = TextContent(text="hello")
-        for version in ALL_VERSIONS:
-            assert dump_for_version(content, version) == {"type": "text", "text": "hello"}
 
 
 # ---------------------------------------------------------------------------

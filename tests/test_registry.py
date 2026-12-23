@@ -96,7 +96,7 @@ async def test_call_sync_tool(registry: Registry) -> None:
         return f"result-{x}"
 
     registry.register_tool(sync_tool)
-    result = await registry.call_tool("sync_tool", {"x": 42})
+    result = (await registry.call_tool("sync_tool", {"x": 42})).content
     assert len(result) == 1
     assert isinstance(result[0], TextContent)
     assert result[0].text == "result-42"
@@ -127,7 +127,7 @@ async def test_call_tool_with_context_kwarg(registry: Registry) -> None:
         return f"got-{x}"
 
     registry.register_tool(ctx_tool)
-    result = await registry.call_tool("ctx_tool", {"x": 1})
+    result = (await registry.call_tool("ctx_tool", {"x": 1})).content
     assert isinstance(result[0], TextContent)
     assert result[0].text == "got-1"
 

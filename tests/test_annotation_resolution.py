@@ -18,7 +18,7 @@ from pydantic import GetCoreSchemaHandler
 from pydantic_core import CoreSchema
 
 from aiohttp_mcp.protocol.func_metadata import InvalidSignature
-from aiohttp_mcp.protocol.models import TextContent
+from aiohttp_mcp.protocol.models import CallToolResult, TextContent
 from aiohttp_mcp.protocol.registry import Registry
 
 # The names most sources below use, as a tool module imports them
@@ -107,7 +107,7 @@ async def assert_refused(monkeypatch: pytest.MonkeyPatch, source: str, message: 
 async def output_schema(monkeypatch: pytest.MonkeyPatch, source: str) -> Any:
     registry = Registry()
     registry.register_tool(module(monkeypatch, source)["own"], name="own")
-    [tool] = await registry.list_tools("2026-07-28")
+    [tool] = await registry.list_tools()
     return tool.outputSchema
 
 
@@ -130,7 +130,7 @@ async def test_same_annotation_in_two_tool_modules_resolves_in_each(
     for name in sorted(modules, key=lambda name: name != first):
         registry.register_tool(modules[name]["own"], name=name)
 
-    schemas = {tool.name: tool.outputSchema for tool in await registry.list_tools("2026-07-28")}
+    schemas = {tool.name: tool.outputSchema for tool in await registry.list_tools()}
     assert schemas["one"] == text_schema("Icon")
     assert schemas["two"] is not None
     assert list(schemas["two"]["properties"]) == ["size"]
@@ -265,7 +265,7 @@ async def test_class_defined_below_the_tool_resolves_once_it_is_defined(monkeypa
     exec("class Later(TypedDict):\n    text: str\n", namespace)
     registry.register_tool(namespace["own"], name="own")
 
-    [tool] = await registry.list_tools("2026-07-28")
+    [tool] = await registry.list_tools()
     assert tool.outputSchema == list_schema("Later")
 
 
@@ -439,11 +439,11 @@ async def test_class_given_to_a_generic_pydantic_model_gets_its_schema(monkeypat
     registry = Registry()
     registry.register_tool(module(monkeypatch, source)["own"], name="own")
 
-    [tool] = await registry.list_tools("2026-07-28")
-    result = await registry.call_tool_result("own", {}, "2026-07-28")
+    [tool] = await registry.list_tools()
+    result = await registry.call_tool("own", {})
     assert tool.outputSchema is not None
     assert tool.outputSchema["$defs"]["Payload"] == text_schema("Payload")
-    assert result["structuredContent"] == {"item": {"text": "hi"}}
+    assert result.structuredContent == {"item": {"text": "hi"}}
 
 
 @pytest.mark.parametrize("alias", JSON_ALIASES)
@@ -454,11 +454,11 @@ async def test_recursive_alias_defined_as_an_alias_type_gets_a_recursive_schema(
     registry = Registry()
     registry.register_tool(module(monkeypatch, source)["own"], name="own")
 
-    [tool] = await registry.list_tools("2026-07-28")
-    result = await registry.call_tool_result("own", {}, "2026-07-28")
+    [tool] = await registry.list_tools()
+    result = await registry.call_tool("own", {})
     assert tool.outputSchema is not None
     assert tool.outputSchema["$ref"] == "#/$defs/JSON"
-    assert result["structuredContent"] == {"a": [1, "x", None]}
+    assert result.structuredContent == {"a": [1, "x", None]}
 
 
 @pytest.mark.parametrize(
@@ -668,12 +668,12 @@ async def test_tuple_of_any_length_and_new_type_get_a_schema(monkeypatch: pytest
     registry = Registry()
     registry.register_tool(module(monkeypatch, source)["own"], name="own")
 
-    [tool] = await registry.list_tools("2026-07-28")
-    result = await registry.call_tool_result("own", {"ids": [2, 3], "user": 1}, "2026-07-28")
+    [tool] = await registry.list_tools()
+    result = await registry.call_tool("own", {"ids": [2, 3], "user": 1})
     assert tool.inputSchema["properties"]["ids"] == {"items": {"type": "integer"}, "title": "Ids", "type": "array"}
     assert tool.inputSchema["properties"]["user"] == {"title": "User", "type": "integer"}
     assert tool.outputSchema == {"items": {"type": "integer"}, "type": "array"}
-    assert result.get("structuredContent") == [1, 2, 3]
+    assert result.structuredContent == [1, 2, 3]
 
 
 NEW_TYPES_OF_STRINGS = [
@@ -717,11 +717,11 @@ async def test_new_type_of_a_generic_gets_its_schema(monkeypatch: pytest.MonkeyP
     registry = Registry()
     registry.register_tool(module(monkeypatch, source)["own"], name="own")
 
-    [tool] = await registry.list_tools("2026-07-28")
-    result = await registry.call_tool_result("own", {"x": [1, 2]}, "2026-07-28")
+    [tool] = await registry.list_tools()
+    result = await registry.call_tool("own", {"x": [1, 2]})
     assert tool.inputSchema["properties"]["x"] == {"items": {"type": "integer"}, "title": "X", "type": "array"}
     assert tool.outputSchema == {"items": {"type": "integer"}, "type": "array"}
-    assert result.get("structuredContent") == [1, 2]
+    assert result.structuredContent == [1, 2]
 
 
 async def test_none_inside_a_generic_gets_a_schema(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -733,7 +733,7 @@ async def test_none_inside_a_generic_gets_a_schema(monkeypatch: pytest.MonkeyPat
     registry = Registry()
     registry.register_tool(module(monkeypatch, source)["own"], name="own")
 
-    [tool] = await registry.list_tools("2026-07-28")
+    [tool] = await registry.list_tools()
     assert tool.inputSchema["$defs"]["Box_NoneType_"]["properties"]["x"] == {"title": "X", "type": "null"}
     assert tool.outputSchema == {"items": {"type": "null"}, "type": "array"}
 
@@ -755,12 +755,12 @@ async def test_parametrized_alias_gets_the_schema_of_its_value(alias: str, monke
     registry = Registry()
     registry.register_tool(module(monkeypatch, source)["own"], name="own")
 
-    [tool] = await registry.list_tools("2026-07-28")
-    result = await registry.call_tool_result("own", {"x": [1, 2]}, "2026-07-28")
+    [tool] = await registry.list_tools()
+    result = await registry.call_tool("own", {"x": [1, 2]})
     pair = {"maxItems": 2, "minItems": 2, "type": "array"}
     assert tool.inputSchema["$defs"] == {"Pair_int_": {**pair, "prefixItems": [{"type": "integer"}] * 2}}
     assert tool.outputSchema == {**pair, "prefixItems": [{"type": "string"}] * 2}
-    assert result.get("structuredContent") == ["a", "1"]
+    assert result.structuredContent == ["a", "1"]
 
 
 # -- Rows: parameters -----------------------------------------------------------------------------------------------
@@ -777,7 +777,9 @@ async def test_string_inside_a_parameter_annotation_resolves_in_the_tool_module(
     [tool] = await registry.list_tools()
     assert tool.inputSchema["properties"]["x"] == {"items": {"$ref": "#/$defs/Payload"}, "title": "X", "type": "array"}
     assert tool.inputSchema["$defs"]["Payload"] == text_schema("Payload")
-    assert await registry.call_tool("own", {"x": [{"text": "hi"}]}) == [TextContent(text="1")]
+    assert await registry.call_tool("own", {"x": [{"text": "hi"}]}) == CallToolResult(
+        content=[TextContent(text="1")], structuredContent=1
+    )
 
 
 @pytest.mark.parametrize("name", ["BaseModel", "Icon", "TextContent"])
@@ -807,7 +809,7 @@ async def test_literal_values_and_annotated_metadata_are_not_evaluated(monkeypat
     registry = Registry()
     registry.register_tool(namespace["own"], name="own")
 
-    [tool] = await registry.list_tools("2026-07-28")
+    [tool] = await registry.list_tools()
     assert tool.outputSchema is not None
     assert tool.outputSchema["prefixItems"][0] == {"const": "Missing", "type": "string"}
     assert tool.inputSchema["properties"]["y"]["enum"] == ["Missing", "b"]
@@ -832,13 +834,12 @@ async def test_type_with_defer_build_keeps_its_schema(
     registry = Registry()
     registry.register_tool(module(monkeypatch, source)["own"], name="own")
 
-    [tool] = await registry.list_tools("2026-07-28")
+    [tool] = await registry.list_tools()
     assert tool.outputSchema == text_schema("Lazy")
     assert tool.inputSchema["$defs"]["Lazy"] == text_schema("Lazy")
-    assert await registry.call_tool_result("own", {"x": {"text": "hi"}}, "2026-07-28") == {
-        "content": [TextContent(text='{"text":"hi"}')],
-        "structuredContent": {"text": "hi"},
-    }
+    assert await registry.call_tool("own", {"x": {"text": "hi"}}) == CallToolResult(
+        content=[TextContent(text='{"text":"hi"}')], structuredContent={"text": "hi"}
+    )
     assert warnings_of(caplog) == []
 
 

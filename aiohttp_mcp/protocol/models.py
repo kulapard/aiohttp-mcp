@@ -1,14 +1,16 @@
-"""MCP protocol Pydantic models (2025-11-25 spec, plus the 2026-07-28 additions).
+"""MCP protocol Pydantic models: the public classes an application uses, and the JSON-RPC messages.
 
 Defines all JSON-RPC and MCP entity types needed for the protocol,
 replacing imports from the `mcp` package.
 """
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from datetime import date, datetime
 from enum import StrEnum
 from http import HTTPStatus
-from typing import Annotated, Any, Literal, NotRequired, TypedDict, get_args
+from typing import Annotated, Any, Literal, get_args
 
 from pydantic import AnyUrl, BaseModel, ConfigDict, Field, RootModel, field_validator
 
@@ -77,10 +79,6 @@ class VersionRules:
     error_statuses: Mapping[int, HTTPStatus]
     # A client that disconnects cancels its request; otherwise the request runs on and its messages are dropped
     disconnect_cancels: bool
-    # A resource_link content block exists. 2025-03-26 has none: CallToolResult.content and PromptMessage.content
-    # allow only text, image, audio and embedded resource blocks (schema/2025-03-26/schema.ts), so a ResourceLink
-    # goes out as a text block "<name>: <uri>", which keeps the link visible to the model (issue #152)
-    resource_links: bool
 
 
 _LEGACY = VersionRules(
@@ -99,7 +97,6 @@ _LEGACY = VersionRules(
     # 2025-11-25, Streamable HTTP, Sending Messages to the Server, item 6: "Disconnection SHOULD NOT be interpreted
     # as the client cancelling its request"
     disconnect_cancels=False,
-    resource_links=True,
 )
 
 # Every version the server speaks, newest first, and how a request served at it is handled
@@ -126,11 +123,10 @@ VERSION_RULES: dict[str, VersionRules] = {
         # 2026-07-28, Streamable HTTP, Cancellation: "Closing the SSE response stream MUST be treated by the server
         # as cancellation of that request"
         disconnect_cancels=True,
-        resource_links=True,
     ),
     "2025-11-25": _LEGACY,
     "2025-06-18": _LEGACY,
-    "2025-03-26": replace(_LEGACY, structured_output=StructuredOutput.NONE, batches=True, resource_links=False),
+    "2025-03-26": replace(_LEGACY, structured_output=StructuredOutput.NONE, batches=True),
 }
 
 # Latest version the initialize handshake can negotiate
@@ -225,26 +221,44 @@ class JSONRPCMessage(RootModel[JSONRPCRequest | JSONRPCNotification | JSONRPCRes
 
 # ---------------------------------------------------------------------------
 # MCP entity types
+#
+# The classes below refuse a field they do not declare: no protocol version defines it, so no client would get it, and
+# a misspelled one would be lost. JSON-RPC messages, above, come from clients, which may send more.
+# ``validate_by_name`` takes ``meta`` for ``_meta``, the key ``model_dump()`` writes without ``by_alias``.
 # ---------------------------------------------------------------------------
 
 
 class Icon(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
     src: str
     mimeType: str | None = None
     sizes: list[str] | None = None
+    theme: Literal["light", "dark"] | None = None
+
+
+_ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
 class Annotations(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
     audience: list[Literal["user", "assistant"]] | None = None
     priority: Annotated[float, Field(ge=0.0, le=1.0)] | None = None
+    # The schema has a string that should be ISO 8601: a datetime checks the value, and goes out as such a string
+    lastModified: datetime | None = None
+
+    @field_validator("lastModified", mode="before")
+    @classmethod
+    def _starts_with_a_date(cls, value: Any) -> Any:
+        """Pydantic reads a number as a Unix time, also in a string: "2025" would be a moment in 1970."""
+        if value is None or isinstance(value, date) or (isinstance(value, str) and _ISO_DATE.match(value)):
+            return value
+        raise ValueError('expected a datetime, or an ISO 8601 string such as "2025-01-12T15:00:58Z"')
 
 
 class ToolAnnotations(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
     title: str | None = None
     readOnlyHint: bool | None = None
@@ -254,13 +268,13 @@ class ToolAnnotations(BaseModel):
 
 
 class ToolExecution(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
     taskSupport: Literal["forbidden", "optional", "required"] | None = None
 
 
 class Tool(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid", validate_by_name=True)
 
     name: str
     title: str | None = None
@@ -274,7 +288,7 @@ class Tool(BaseModel):
 
 
 class PromptArgument(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
     name: str
     description: str | None = None
@@ -282,7 +296,7 @@ class PromptArgument(BaseModel):
 
 
 class Prompt(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid", validate_by_name=True)
 
     name: str
     title: str | None = None
@@ -293,7 +307,7 @@ class Prompt(BaseModel):
 
 
 class Resource(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid", validate_by_name=True)
 
     name: str
     title: str | None = None
@@ -307,7 +321,7 @@ class Resource(BaseModel):
 
 
 class ResourceTemplate(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid", validate_by_name=True)
 
     name: str
     title: str | None = None
@@ -325,7 +339,7 @@ class ResourceTemplate(BaseModel):
 
 
 class TextContent(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid", validate_by_name=True)
 
     type: Literal["text"] = "text"
     text: str
@@ -334,7 +348,7 @@ class TextContent(BaseModel):
 
 
 class ImageContent(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid", validate_by_name=True)
 
     type: Literal["image"] = "image"
     data: str
@@ -344,7 +358,7 @@ class ImageContent(BaseModel):
 
 
 class AudioContent(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid", validate_by_name=True)
 
     type: Literal["audio"] = "audio"
     data: str
@@ -354,7 +368,7 @@ class AudioContent(BaseModel):
 
 
 class TextResourceContents(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid", validate_by_name=True)
 
     uri: AnyUrl
     mimeType: str | None = None
@@ -363,7 +377,7 @@ class TextResourceContents(BaseModel):
 
 
 class BlobResourceContents(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid", validate_by_name=True)
 
     uri: AnyUrl
     mimeType: str | None = None
@@ -375,7 +389,7 @@ ReadResourceContents = TextResourceContents | BlobResourceContents
 
 
 class EmbeddedResource(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid", validate_by_name=True)
 
     type: Literal["resource"] = "resource"
     resource: TextResourceContents | BlobResourceContents
@@ -384,7 +398,7 @@ class EmbeddedResource(BaseModel):
 
 
 class ResourceLink(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid", validate_by_name=True)
 
     type: Literal["resource_link"] = "resource_link"
     name: str
@@ -402,15 +416,17 @@ class ResourceLink(BaseModel):
 Content = TextContent | ImageContent | AudioContent | ResourceLink | EmbeddedResource
 
 
-class CallToolResult(TypedDict):
-    """A tool's ``content`` and ``structuredContent`` as a client at one protocol version gets them.
+class CallToolResult(BaseModel):
+    """What a tool returned, before the server converts it for a client.
 
-    ``structuredContent`` is absent when the tool sends none at that version, and ``None`` when it sends JSON null:
-    a dict tells the two apart, which a pydantic model's ``==`` does not.
+    ``structuredContent`` is None both for a tool without an output schema and for a JSON null: the tool's
+    ``outputSchema`` tells the two apart.
     """
 
+    model_config = ConfigDict(extra="forbid")
+
     content: list[Content]
-    structuredContent: NotRequired[Any]
+    structuredContent: Any = None
 
 
 # ---------------------------------------------------------------------------
@@ -419,14 +435,14 @@ class CallToolResult(TypedDict):
 
 
 class PromptMessage(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
     role: Literal["user", "assistant"]
     content: Content = Field(discriminator="type")
 
 
 class GetPromptResult(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid", validate_by_name=True)
 
     meta: dict[str, Any] | None = Field(default=None, alias="_meta")
     description: str | None = None
@@ -439,34 +455,34 @@ class GetPromptResult(BaseModel):
 
 
 class PromptsCapability(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
     listChanged: bool | None = None
 
 
 class ResourcesCapability(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
     subscribe: bool | None = None
     listChanged: bool | None = None
 
 
 class ToolsCapability(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
     listChanged: bool | None = None
 
 
 class LoggingCapability(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
 
 class CompletionsCapability(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
 
 class ServerCapabilities(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
     experimental: dict[str, dict[str, Any]] | None = None
     logging: LoggingCapability | None = None
@@ -477,17 +493,18 @@ class ServerCapabilities(BaseModel):
 
 
 class Implementation(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
     name: str
     title: str | None = None
     version: str
     websiteUrl: str | None = None
+    description: str | None = None
     icons: list[Icon] | None = None
 
 
 class InitializeResult(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
     protocolVersion: str
     capabilities: ServerCapabilities
@@ -502,7 +519,7 @@ class DiscoverResult(BaseModel):
     ``serverInfo`` ``_meta`` entry as it does to every cacheable 2026-07-28 result.
     """
 
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
     supportedVersions: list[str]
     capabilities: ServerCapabilities

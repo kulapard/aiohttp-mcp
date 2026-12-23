@@ -27,11 +27,12 @@ from pydantic import (
     model_validator,
 )
 
-from aiohttp_mcp import AiohttpMCP, CallToolResult
-from aiohttp_mcp.protocol.models import Content, ImageContent, TextContent
+from aiohttp_mcp import AiohttpMCP
+from aiohttp_mcp.protocol.models import CallToolResult, Content, ImageContent, TextContent
 from aiohttp_mcp.protocol.registry import Registry, ToolError
+from aiohttp_mcp.protocol.server import MCPServer
 
-from .utils import CONTENT_BLOCKS, MAYBE_COUNT_SCHEMA, NODE_SCHEMA, RESOURCE_LINK_AS_TEXT, Node, content_block_tool
+from .utils import CONTENT_BLOCKS, MAYBE_COUNT_SCHEMA, NODE_SCHEMA, Node, content_block_tool, request_result
 
 if sys.version_info >= (3, 12):
     from typing import TypeAliasType, TypeVar
@@ -63,6 +64,28 @@ class UserDCWithDefaults:
 
 
 INT_SCHEMA = {"type": "integer"}
+
+
+# -- What a client at a version gets --
+
+
+async def published_schema(server: MCPServer, version: str) -> Any:
+    """The ``outputSchema`` of the server's one tool in ``tools/list``, or None without one."""
+    [tool] = (await request_result(server, "tools/list", {}, version))["tools"]
+    return tool.get("outputSchema")
+
+
+async def sent_result(server: MCPServer, version: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+    """The ``content`` and ``structuredContent`` of a call of the server's one tool."""
+    [tool] = (await request_result(server, "tools/list", {}, version))["tools"]
+    params = {"name": tool["name"], "arguments": arguments or {}}
+    result = await request_result(server, "tools/call", params, version)
+    assert result["isError"] is False, result
+    return {key: result[key] for key in ("content", "structuredContent") if key in result}
+
+
+def text_block(text: str) -> dict[str, Any]:
+    return {"type": "text", "text": text}
 
 
 # -- Tests: outputSchema generation --
@@ -152,7 +175,7 @@ class TestOutputSchemaGeneration:
         }
 
     @pytest.mark.parametrize("annotation", [str, int, bool, float, list[str], str | None, None])
-    async def test_non_object_return_has_no_output_schema(self, annotation: Any) -> None:
+    async def test_non_object_return_has_no_output_schema_at_2025_11_25(self, annotation: Any) -> None:
         mcp = AiohttpMCP()
 
         def tool_fn() -> Any:
@@ -161,8 +184,7 @@ class TestOutputSchemaGeneration:
         tool_fn.__annotations__["return"] = annotation
         mcp.add_tool(tool_fn)
 
-        tools = await mcp.list_tools()
-        assert tools[0].outputSchema is None
+        assert await published_schema(mcp.server, "2025-11-25") is None
 
     async def test_dict_return_generates_output_schema(self) -> None:
         mcp = AiohttpMCP()
@@ -219,7 +241,7 @@ class TestErrorPaths:
         registry = Registry()
         registry.register_tool(tool_fn)
 
-        [tool] = await registry.list_tools("2026-07-28")
+        [tool] = await registry.list_tools()
         assert tool.outputSchema is None
         assert "Could not generate an output schema for Tool 'tool_fn'" in caplog.text
 
@@ -247,7 +269,7 @@ class TestStructuredReturnSerialization:
         def get_user() -> UserModel:
             return UserModel(name="Alice", email="a@b.com")
 
-        result = await mcp.call_tool("get_user", {})
+        result = (await mcp.call_tool("get_user", {})).content
         assert len(result) == 1
         content = result[0]
         assert isinstance(content, TextContent)
@@ -260,7 +282,7 @@ class TestStructuredReturnSerialization:
         def get_user() -> UserDC:
             return UserDC(name="Bob", email="b@b.com")
 
-        result = await mcp.call_tool("get_user", {})
+        result = (await mcp.call_tool("get_user", {})).content
         assert len(result) == 1
         content = result[0]
         assert isinstance(content, TextContent)
@@ -273,7 +295,7 @@ class TestStructuredReturnSerialization:
         def get_user() -> UserDCWithDefaults:
             return UserDCWithDefaults(name="Alice", email="a@b.com")
 
-        result = await mcp.call_tool("get_user", {})
+        result = (await mcp.call_tool("get_user", {})).content
         content = result[0]
         assert isinstance(content, TextContent)
         assert json.loads(content.text) == {"name": "Alice", "email": "a@b.com", "age": 25}
@@ -285,7 +307,7 @@ class TestStructuredReturnSerialization:
         def get_admin() -> NestedModel:
             return NestedModel(user=UserModel(name="Alice", email="a@b.com"), role="admin")
 
-        result = await mcp.call_tool("get_admin", {})
+        result = (await mcp.call_tool("get_admin", {})).content
         content = result[0]
         assert isinstance(content, TextContent)
         assert json.loads(content.text) == {
@@ -301,7 +323,7 @@ class TestStructuredReturnSerialization:
         def get_user() -> UserModel:
             return UserModel(name="Alice", email="a@b.com")
 
-        result = await mcp.call_tool("get_user", {})
+        result = (await mcp.call_tool("get_user", {})).content
         content = result[0]
         assert isinstance(content, TextContent)
         # str(UserModel(...)) produces "name='Alice' email='a@b.com'" — must NOT appear
@@ -315,7 +337,7 @@ class TestStructuredReturnSerialization:
         def get_user() -> UserDC:
             return UserDC(name="Alice", email="a@b.com")
 
-        result = await mcp.call_tool("get_user", {})
+        result = (await mcp.call_tool("get_user", {})).content
         content = result[0]
         assert isinstance(content, TextContent)
         # str(UserDC(...)) produces "UserDC(name='Alice', email='a@b.com')" — must NOT appear
@@ -328,7 +350,7 @@ class TestStructuredReturnSerialization:
         async def get_user() -> UserModel:
             return UserModel(name="Async", email="async@b.com")
 
-        result = await mcp.call_tool("get_user", {})
+        result = (await mcp.call_tool("get_user", {})).content
         assert len(result) == 1
         content = result[0]
         assert isinstance(content, TextContent)
@@ -341,7 +363,7 @@ class TestStructuredReturnSerialization:
         async def get_user() -> UserDC:
             return UserDC(name="Async", email="async@b.com")
 
-        result = await mcp.call_tool("get_user", {})
+        result = (await mcp.call_tool("get_user", {})).content
         assert len(result) == 1
         content = result[0]
         assert isinstance(content, TextContent)
@@ -361,7 +383,7 @@ class TestBackwardCompatibility:
         def echo(msg: str) -> str:
             return msg
 
-        result = await mcp.call_tool("echo", {"msg": "hello"})
+        result = (await mcp.call_tool("echo", {"msg": "hello"})).content
         assert len(result) == 1
         content = result[0]
         assert isinstance(content, TextContent)
@@ -374,7 +396,7 @@ class TestBackwardCompatibility:
         def data() -> dict[str, str]:
             return {"key": "value"}
 
-        result = await mcp.call_tool("data", {})
+        result = (await mcp.call_tool("data", {})).content
         assert len(result) == 1
         content = result[0]
         assert isinstance(content, TextContent)
@@ -388,7 +410,7 @@ class TestBackwardCompatibility:
             return ["a", "b"]
 
         result = await mcp.call_tool("items", {})
-        assert result == [TextContent(text='["a","b"]')]
+        assert result.content == [TextContent(text='["a","b"]')]
 
     @pytest.mark.parametrize("value", ["raw string", TextContent(text="custom")], ids=["str", "content-block"])
     async def test_value_that_is_not_the_annotated_model_is_a_tool_error(self, value: Any) -> None:
@@ -409,7 +431,7 @@ class TestBackwardCompatibility:
         def get_user() -> UserModel:
             return {"name": "Alice", "email": "a@b.com"}  # type: ignore[return-value]
 
-        result = await mcp.call_tool("get_user", {})
+        result = (await mcp.call_tool("get_user", {})).content
         assert len(result) == 1
         content = result[0]
         assert isinstance(content, TextContent)
@@ -423,7 +445,7 @@ class TestBackwardCompatibility:
         def get_user() -> UserModel | None:
             return UserModel(name="Alice", email="a@b.com")
 
-        result = await mcp.call_tool("get_user", {})
+        result = (await mcp.call_tool("get_user", {})).content
         assert len(result) == 1
         content = result[0]
         assert isinstance(content, TextContent)
@@ -437,7 +459,7 @@ class TestBackwardCompatibility:
         def get_user() -> UserModel | None:
             return None
 
-        result = await mcp.call_tool("get_user", {})
+        result = (await mcp.call_tool("get_user", {})).content
         assert len(result) == 1
         content = result[0]
         assert isinstance(content, TextContent)
@@ -451,7 +473,7 @@ class TestBackwardCompatibility:
         def get_user() -> UserDC | None:
             return UserDC(name="Bob", email="b@b.com")
 
-        result = await mcp.call_tool("get_user", {})
+        result = (await mcp.call_tool("get_user", {})).content
         assert len(result) == 1
         content = result[0]
         assert isinstance(content, TextContent)
@@ -465,7 +487,7 @@ class TestBackwardCompatibility:
         def get_users() -> list[UserModel]:
             return [UserModel(name="Alice", email="a@b.com"), UserModel(name="Bob", email="b@b.com")]
 
-        result = await mcp.call_tool("get_users", {})
+        result = (await mcp.call_tool("get_users", {})).content
         assert len(result) == 1
         assert isinstance(result[0], TextContent)
         assert json.loads(result[0].text) == [
@@ -481,36 +503,7 @@ async def test_content_block_return_goes_to_content_unchanged(block: Content) ->
 
     tools = await registry.list_tools()
     assert tools[0].outputSchema is None
-    assert await registry.call_tool_result("block", {}, "2025-11-25") == {"content": [block]}
-    assert await registry.call_tool("block", {}) == [block]
-
-
-LINK, _ = CONTENT_BLOCKS["resource-link"]
-
-
-@pytest.mark.parametrize(
-    ("version", "expected"),
-    [
-        (None, [TextContent(text="hi"), LINK]),
-        # 2025-03-26 has no resource_link block (issue #152)
-        ("2025-03-26", {"content": [TextContent(text="hi"), TextContent.model_validate(RESOURCE_LINK_AS_TEXT)]}),
-        ("2025-06-18", {"content": [TextContent(text="hi"), LINK]}),
-        ("2025-11-25", {"content": [TextContent(text="hi"), LINK]}),
-        ("2026-07-28", {"content": [TextContent(text="hi"), LINK]}),
-    ],
-)
-async def test_call_tool_returns_a_resource_link_as_a_client_at_the_version_gets_it(
-    version: str | None, expected: Sequence[Content] | CallToolResult
-) -> None:
-    blocks: list[Content] = [TextContent(text="hi"), LINK]
-    mcp = AiohttpMCP()
-
-    @mcp.tool()
-    async def notes() -> list[Content]:
-        return blocks
-
-    assert await mcp.call_tool("notes", {}, version=version) == expected
-    assert blocks == [TextContent(text="hi"), LINK]
+    assert await registry.call_tool("block", {}) == CallToolResult(content=[block])
 
 
 class CheckedText(TextContent):
@@ -548,7 +541,7 @@ async def test_content_block_annotated_otherwise_goes_to_content_unchanged(annot
 
     tools = await registry.list_tools()
     assert tools[0].outputSchema is None
-    assert await registry.call_tool_result("block", {}, "2025-11-25") == {"content": [TextContent(text="hi")]}
+    assert await registry.call_tool("block", {}) == CallToolResult(content=[TextContent(text="hi")])
 
 
 @pytest.mark.skipif(sys.version_info < (3, 12), reason="type statement needs Python 3.12")
@@ -566,7 +559,7 @@ async def test_cyclic_alias_registers_without_output_schema() -> None:
 
     tools = await registry.list_tools()
     assert tools[0].outputSchema is None
-    assert await registry.call_tool_result("alias", {}, "2025-11-25") == {"content": [TextContent(text="hi")]}
+    assert await registry.call_tool("alias", {}) == CallToolResult(content=[TextContent(text="hi")])
 
 
 async def test_own_class_named_like_a_content_block_is_not_one() -> None:
@@ -584,8 +577,8 @@ async def test_own_class_named_like_a_content_block_is_not_one() -> None:
     registry.register_tool(namespace["own"])
 
     tools = await registry.list_tools()
-    result = await registry.call_tool_result("own", {}, "2025-11-25")
-    assert (tools[0].outputSchema is not None, "structuredContent" in result) == (True, True)
+    result = await registry.call_tool("own", {})
+    assert (tools[0].outputSchema is not None, result.structuredContent) == (True, {"text": "hi"})
 
 
 @pytest.mark.parametrize("first", ["block", "own"])
@@ -603,10 +596,10 @@ async def test_same_forward_reference_in_two_modules_resolves_in_each(first: str
         registry.register_tool(namespaces[name]["tool"], name=name)
 
     schemas = {tool.name: tool.outputSchema is not None for tool in await registry.list_tools()}
-    own_result = await registry.call_tool_result("own", {}, "2025-11-25")
+    own_result = await registry.call_tool("own", {})
     assert schemas == {"block": False, "own": True}
-    assert await registry.call_tool_result("block", {}, "2025-11-25") == {"content": [TextContent(text="hi")]}
-    assert "structuredContent" in own_result
+    assert await registry.call_tool("block", {}) == CallToolResult(content=[TextContent(text="hi")])
+    assert own_result.structuredContent == {"text": "hi"}
 
 
 # A tool module whose return annotation names its own TypedDict in a forward reference (issue #150).
@@ -643,18 +636,17 @@ def text_schema(title: str) -> dict[str, Any]:
     }
 
 
-@pytest.mark.parametrize("version", ["2025-11-25", "2026-07-28"])
 @pytest.mark.parametrize(("class_name", "annotation"), OWN_TYPED_DICT_TOOLS)
 async def test_forward_reference_in_return_type_resolves_in_the_tool_module(
-    class_name: str, annotation: str, version: str, caplog: pytest.LogCaptureFixture
+    class_name: str, annotation: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     registry = Registry()
     registry.register_tool(own_typed_dict_tool(class_name, annotation))
 
-    tools = await registry.list_tools(version)
-    result = await registry.call_tool_result("own", {}, version)
+    tools = await registry.list_tools()
+    result = await registry.call_tool("own", {})
     assert tools[0].outputSchema == text_schema(class_name)
-    assert result == {"content": [TextContent(text='{"text":"hi"}')], "structuredContent": {"text": "hi"}}
+    assert result == CallToolResult(content=[TextContent(text='{"text":"hi"}')], structuredContent={"text": "hi"})
     assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == []
 
 
@@ -665,10 +657,10 @@ async def test_forward_reference_in_return_type_has_no_output_schema_at_2025_03_
     registry = Registry()
     registry.register_tool(own_typed_dict_tool(class_name, annotation))
 
-    tools = await registry.list_tools("2025-03-26")
-    result = await registry.call_tool_result("own", {}, "2025-03-26")
-    assert tools[0].outputSchema is None
-    assert "structuredContent" not in result
+    server = MCPServer(registry=registry)
+
+    assert await published_schema(server, "2025-03-26") is None
+    assert await sent_result(server, "2025-03-26") == {"content": [text_block('{"text":"hi"}')]}
 
 
 async def test_annotated_metadata_shapes_the_schema_of_a_forward_reference() -> None:
@@ -676,7 +668,7 @@ async def test_annotated_metadata_shapes_the_schema_of_a_forward_reference() -> 
     registry = Registry()
     registry.register_tool(own_typed_dict_tool("OnlyHere", annotation))
 
-    tools = await registry.list_tools("2026-07-28")
+    tools = await registry.list_tools()
     assert tools[0].outputSchema == {
         "$defs": {"OnlyHere": text_schema("OnlyHere")},
         "$ref": "#/$defs/OnlyHere",
@@ -685,16 +677,15 @@ async def test_annotated_metadata_shapes_the_schema_of_a_forward_reference() -> 
 
 
 @pytest.mark.skipif(sys.version_info >= (3, 12), reason="pydantic takes typing.TypedDict from Python 3.12")
-@pytest.mark.parametrize("version", ["2025-11-25", "2026-07-28"])
 async def test_forward_reference_to_a_typing_typed_dict_before_python_3_12_has_no_output_schema(
-    version: str, caplog: pytest.LogCaptureFixture
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     registry = Registry()
     registry.register_tool(own_typed_dict_tool("TextContent", "Annotated['TextContent', 'note']", TypedDict))
 
-    tools = await registry.list_tools(version)
+    tools = await registry.list_tools()
     assert tools[0].outputSchema is None
-    assert await registry.call_tool_result("own", {}, version) == {"content": [TextContent(text='{"text":"hi"}')]}
+    assert await registry.call_tool("own", {}) == CallToolResult(content=[TextContent(text='{"text":"hi"}')])
     assert "typing_extensions.TypedDict" in caplog.text
 
 
@@ -702,11 +693,31 @@ class Payload(typing_extensions.TypedDict):
     text: str
 
 
-SCHEMA_ONLY_RESULT = {"content": [TextContent(text='{"text":"hi"}')], "structuredContent": {"text": "hi"}}
+class ScoredText(TextContent):
+    score: int = 5
 
 
-@pytest.mark.parametrize("version", ["2025-11-25", "2026-07-28"])
-async def test_return_type_comes_from_an_explicit_signature(version: str) -> None:
+async def test_data_of_a_tool_that_returns_a_call_result_matches_its_schema() -> None:
+    """A block's own field is not in the schema, which allows no other (ADR 0005)."""
+
+    def tool() -> CallToolResult:
+        return CallToolResult(content=[ScoredText(text="hi")])
+
+    mcp = AiohttpMCP()
+    mcp.add_tool(tool, name="tool")
+
+    [listed] = await mcp.list_tools()
+    data = (await mcp.call_tool("tool", {})).structuredContent
+
+    assert listed.outputSchema is not None
+    assert listed.outputSchema["$defs"]["TextContent"]["additionalProperties"] is False
+    assert data["content"] == [TextContent(text="hi").model_dump(mode="json", by_alias=True)]
+
+
+SCHEMA_ONLY_RESULT = CallToolResult(content=[TextContent(text='{"text":"hi"}')], structuredContent={"text": "hi"})
+
+
+async def test_return_type_comes_from_an_explicit_signature() -> None:
     async def tool() -> dict[str, object]:
         return {"text": "hi", "internal": 42}
 
@@ -714,13 +725,12 @@ async def test_return_type_comes_from_an_explicit_signature(version: str) -> Non
     registry = Registry()
     registry.register_tool(tool)
 
-    tools = await registry.list_tools(version)
+    tools = await registry.list_tools()
     assert tools[0].outputSchema == text_schema("Payload")
-    assert await registry.call_tool_result("tool", {}, version) == SCHEMA_ONLY_RESULT
+    assert await registry.call_tool("tool", {}) == SCHEMA_ONLY_RESULT
 
 
-@pytest.mark.parametrize("version", ["2025-11-25", "2026-07-28"])
-async def test_return_type_of_a_wrapper_comes_from_the_wrapped_function_module(version: str) -> None:
+async def test_return_type_of_a_wrapper_comes_from_the_wrapped_function_module() -> None:
     # The wrapped function's forward reference names a class its own module defines, the wrapper's does not
     original = own_typed_dict_tool("OnlyHere", "Annotated['OnlyHere', 'note']")
 
@@ -731,9 +741,9 @@ async def test_return_type_of_a_wrapper_comes_from_the_wrapped_function_module(v
     registry = Registry()
     registry.register_tool(tool, name="tool")
 
-    tools = await registry.list_tools(version)
+    tools = await registry.list_tools()
     assert tools[0].outputSchema == text_schema("OnlyHere")
-    assert await registry.call_tool_result("tool", {}, version) == SCHEMA_ONLY_RESULT
+    assert await registry.call_tool("tool", {}) == SCHEMA_ONLY_RESULT
 
 
 # -- Tests: the module a partial or a callable instance resolves its return annotation in (issue #217) --
@@ -777,7 +787,6 @@ def own_icon_classmethod_instance() -> Callable[..., Any]:
     return cast("Callable[..., Any]", namespace["Own"]())
 
 
-@pytest.mark.parametrize("version", ["2025-11-25", "2026-07-28"])
 @pytest.mark.parametrize(
     "make_tool",
     [
@@ -789,20 +798,19 @@ def own_icon_classmethod_instance() -> Callable[..., Any]:
     ids=["partial", "callable-instance", "partial-of-a-callable-instance", "classmethod-call"],
 )
 async def test_forward_reference_resolves_in_the_module_a_partial_or_callable_instance_comes_from(
-    make_tool: Callable[[], Callable[..., Any]], version: str, caplog: pytest.LogCaptureFixture
+    make_tool: Callable[[], Callable[..., Any]], caplog: pytest.LogCaptureFixture
 ) -> None:
     # The tool's module defines its own Icon, which the MCP Icon registry.py imports must not override
     registry = Registry()
     registry.register_tool(make_tool(), name="own")
 
-    tools = await registry.list_tools(version)
+    tools = await registry.list_tools()
     assert tools[0].outputSchema == text_schema("Icon")
-    assert await registry.call_tool_result("own", {}, version) == SCHEMA_ONLY_RESULT
+    assert await registry.call_tool("own", {}) == SCHEMA_ONLY_RESULT
     assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == []
 
 
-@pytest.mark.parametrize("version", ["2025-11-25", "2026-07-28"])
-async def test_partial_with_its_own_signature_whose_function_wraps_it_back_registers(version: str) -> None:
+async def test_partial_with_its_own_signature_whose_function_wraps_it_back_registers() -> None:
     # inspect.signature stops at the partial's explicit __signature__; a walk that goes on from it never ends
     def base() -> Payload:
         return {"text": "hi"}
@@ -813,22 +821,21 @@ async def test_partial_with_its_own_signature_whose_function_wraps_it_back_regis
     registry = Registry()
     registry.register_tool(tool, name="cycle")
 
-    tools = await registry.list_tools(version)
+    tools = await registry.list_tools()
     assert tools[0].outputSchema == text_schema("Payload")
-    assert await registry.call_tool_result("cycle", {}, version) == SCHEMA_ONLY_RESULT
+    assert await registry.call_tool("cycle", {}) == SCHEMA_ONLY_RESULT
 
 
-@pytest.mark.parametrize("version", ["2025-11-25", "2026-07-28"])
-async def test_partial_whose_signature_is_none_resolves_in_its_function_module(version: str) -> None:
+async def test_partial_whose_signature_is_none_resolves_in_its_function_module() -> None:
     # inspect.signature goes on to the partial's func when __signature__ is None
     tool = functools.partial(own_typed_dict_tool("OnlyHere", "Annotated['OnlyHere', 'note']"))
     tool.__signature__ = None  # type: ignore[attr-defined]
     registry = Registry()
     registry.register_tool(tool, name="own")
 
-    tools = await registry.list_tools(version)
+    tools = await registry.list_tools()
     assert tools[0].outputSchema == text_schema("OnlyHere")
-    assert await registry.call_tool_result("own", {}, version) == SCHEMA_ONLY_RESULT
+    assert await registry.call_tool("own", {}) == SCHEMA_ONLY_RESULT
 
 
 # -- Tests: structured results for any return type at 2026-07-28 (issue #101) --
@@ -838,35 +845,32 @@ LEGACY_VERSIONS = ["2025-03-26", "2025-06-18", "2025-11-25"]
 STRUCTURED_VERSIONS = ["2025-06-18", "2025-11-25", "2026-07-28"]
 
 
-@pytest.mark.parametrize(
-    ("version", "expected"), [*[(v, None) for v in [None, *LEGACY_VERSIONS]], ("2026-07-28", INT_SCHEMA)]
-)
-async def test_int_return_has_output_schema_only_at_2026_07_28(version: str | None, expected: Any) -> None:
+@pytest.mark.parametrize(("version", "expected"), [*[(v, None) for v in LEGACY_VERSIONS], ("2026-07-28", INT_SCHEMA)])
+async def test_int_return_has_output_schema_only_at_2026_07_28(version: str, expected: Any) -> None:
     mcp = AiohttpMCP()
 
     @mcp.tool()
     def count() -> int:
         return 3
 
-    tools = await mcp.list_tools(version=version)
-    assert tools[0].outputSchema == expected
+    assert await published_schema(mcp.server, version) == expected
 
 
 @pytest.mark.parametrize(
     ("version", "expected"),
     [
-        *[(v, {"content": [TextContent(text="3")]}) for v in LEGACY_VERSIONS],
-        ("2026-07-28", {"content": [TextContent(text="3")], "structuredContent": 3}),
+        *[(v, {"content": [text_block("3")]}) for v in LEGACY_VERSIONS],
+        ("2026-07-28", {"content": [text_block("3")], "structuredContent": 3}),
     ],
 )
-async def test_int_return_is_structured_content_only_at_2026_07_28(version: str, expected: CallToolResult) -> None:
+async def test_int_return_is_structured_content_only_at_2026_07_28(version: str, expected: dict[str, Any]) -> None:
     mcp = AiohttpMCP()
 
     @mcp.tool()
     def count() -> int:
         return 3
 
-    assert await mcp.call_tool("count", {}, version=version) == expected
+    assert await sent_result(mcp.server, version) == expected
 
 
 def maybe_count(n: int | None = None) -> int | None:
@@ -959,13 +963,14 @@ async def test_non_object_return_is_structured_only_at_2026_07_28(
     mcp = AiohttpMCP()
     mcp.add_tool(fn, name="tool")
 
-    schemas = [(await mcp.list_tools(version=v))[0].outputSchema for v in [None, *LEGACY_VERSIONS, "2026-07-28"]]
-    legacy = [await mcp.call_tool("tool", arguments, version=v) for v in LEGACY_VERSIONS]
-    modern = await mcp.call_tool("tool", arguments, version="2026-07-28")
+    [public] = await mcp.list_tools()
+    schemas = [await published_schema(mcp.server, v) for v in [*LEGACY_VERSIONS, "2026-07-28"]]
+    legacy = [await sent_result(mcp.server, v, arguments) for v in LEGACY_VERSIONS]
+    modern = await sent_result(mcp.server, "2026-07-28", arguments)
 
-    assert schemas == [None, None, None, None, schema]
-    assert legacy == [{"content": [TextContent(text=text)]}] * 3
-    assert modern == {"content": [TextContent(text=text)], "structuredContent": structured}
+    assert (public.outputSchema, schemas) == (schema, [None, None, None, schema])
+    assert legacy == [{"content": [text_block(text)]}] * 3
+    assert modern == {"content": [text_block(text)], "structuredContent": structured}
 
 
 async def test_recursive_model_is_structured_only_at_2026_07_28() -> None:
@@ -975,18 +980,16 @@ async def test_recursive_model_is_structured_only_at_2026_07_28() -> None:
     def tree() -> Node:
         return Node(value=1, children=[Node(value=2)])
 
-    schemas = [(await mcp.list_tools(version=v))[0].outputSchema for v in [None, *LEGACY_VERSIONS, "2026-07-28"]]
-    legacy = [await mcp.call_tool("tree", {}, version=v) for v in LEGACY_VERSIONS]
-    modern = await mcp.call_tool("tree", {}, version="2026-07-28")
+    [public] = await mcp.list_tools()
+    schemas = [await published_schema(mcp.server, v) for v in [*LEGACY_VERSIONS, "2026-07-28"]]
+    legacy = [await sent_result(mcp.server, v) for v in LEGACY_VERSIONS]
+    modern = await sent_result(mcp.server, "2026-07-28")
 
     value = {"value": 1, "children": [{"value": 2, "children": []}]}
-    assert schemas == [None, None, None, None, NODE_SCHEMA]
-    assert [json.loads(r["content"][0].text) for r in legacy] == [value] * 3  # type: ignore[union-attr]
-    assert ["structuredContent" in r for r in legacy] == [False] * 3
-    assert modern == {
-        "content": [TextContent(text=json.dumps(value, separators=(",", ":")))],
-        "structuredContent": value,
-    }
+    content = [text_block(json.dumps(value, separators=(",", ":")))]
+    assert (public.outputSchema, schemas) == (NODE_SCHEMA, [None, None, None, NODE_SCHEMA])
+    assert legacy == [{"content": content}] * 3
+    assert modern == {"content": content, "structuredContent": value}
 
 
 TEXT_LIKE_RETURNS = [
@@ -1017,9 +1020,9 @@ async def test_text_like_return_has_no_structured_content_at_2026_07_28(annotati
     mcp = AiohttpMCP()
     mcp.add_tool(tool_fn, name="tool")
 
-    tools = await mcp.list_tools(version="2026-07-28")
+    tools = await mcp.list_tools()
     assert tools[0].outputSchema is None
-    assert await mcp.call_tool("tool", {}, version="2026-07-28") == {"content": [TextContent(text=text)]}
+    assert await mcp.call_tool("tool", {}) == CallToolResult(content=[TextContent(text=text)])
 
 
 HI = TextContent(text="hi")
@@ -1055,12 +1058,10 @@ async def test_content_blocks_in_a_list_or_union_go_to_content_unchanged(annotat
     mcp = AiohttpMCP()
     mcp.add_tool(tool_fn, name="blocks")
 
-    versions = [*LEGACY_VERSIONS, "2026-07-28"]
-    schemas = [(await mcp.list_tools(version=v))[0].outputSchema for v in versions]
-    results = [await mcp.call_tool("blocks", {}, version=v) for v in versions]
+    [tool] = await mcp.list_tools()
 
-    assert schemas == [None] * 4
-    assert results == [{"content": [HI]}] * 4
+    assert tool.outputSchema is None
+    assert await mcp.call_tool("blocks", {}) == CallToolResult(content=[HI])
 
 
 # A recursive alias Python 3.11 can spell
@@ -1088,12 +1089,10 @@ async def test_content_block_below_annotated_or_a_reference_goes_to_content_unch
     mcp = AiohttpMCP()
     mcp.add_tool(tool_fn, name="blocks")
 
-    versions = [*LEGACY_VERSIONS, "2026-07-28"]
-    schemas = [(await mcp.list_tools(version=v))[0].outputSchema for v in versions]
-    results = [await mcp.call_tool("blocks", {}, version=v) for v in versions]
+    [tool] = await mcp.list_tools()
 
-    assert schemas == [None] * 4
-    assert results == [{"content": [HI]}] * 4
+    assert tool.outputSchema is None
+    assert await mcp.call_tool("blocks", {}) == CallToolResult(content=[HI])
 
 
 async def test_value_not_matching_its_schema_is_a_tool_error_at_every_version() -> None:
@@ -1103,22 +1102,10 @@ async def test_value_not_matching_its_schema_is_a_tool_error_at_every_version() 
     def count() -> int:
         return "many"  # type: ignore[return-value]
 
-    for version in [None, *LEGACY_VERSIONS, "2026-07-28"]:
-        with pytest.raises(ToolError, match="does not match its output schema"):
-            await mcp.call_tool("count", {}, version=version)
-
-
-@pytest.mark.parametrize("method", ["list_tools", "call_tool"])
-async def test_unknown_version_is_rejected(method: str) -> None:
-    mcp = AiohttpMCP()
-
-    @mcp.tool()
-    def count() -> int:
-        raise AssertionError("must not run")
-
-    call = mcp.list_tools(version="2099-01-01") if method == "list_tools" else mcp.call_tool("count", {}, "2099-01-01")
-    with pytest.raises(ValueError, match=r"Unknown protocol version: 2099-01-01\. Known versions: 2026-07-28, "):
-        await call
+    for version in [*LEGACY_VERSIONS, "2026-07-28"]:
+        result = await request_result(mcp.server, "tools/call", {"name": "count"}, version)
+        assert result["isError"] is True
+        assert "does not match its output schema" in result["content"][0]["text"]
 
 
 class Note(BaseModel):
@@ -1136,9 +1123,9 @@ async def test_root_model_of_content_blocks_is_data() -> None:
     def blocks() -> Blocks | None:
         return Blocks([HI])
 
-    result = await mcp.call_tool("blocks", {}, version="2026-07-28")
+    result = await mcp.call_tool("blocks", {})
 
-    assert result["structuredContent"][0]["text"] == "hi"
+    assert result.structuredContent[0]["text"] == "hi"
 
 
 @pytest.mark.parametrize(
@@ -1157,8 +1144,8 @@ async def test_content_block_inside_an_object_keeps_its_object_schema(annotation
     mcp = AiohttpMCP()
     mcp.add_tool(tool_fn, name="tool")
 
-    schemas = [(await mcp.list_tools(version=v))[0].outputSchema for v in STRUCTURED_VERSIONS]
-    results = [await mcp.call_tool("tool", {}, version=v) for v in STRUCTURED_VERSIONS]
+    schemas = [await published_schema(mcp.server, v) for v in STRUCTURED_VERSIONS]
+    results = [await sent_result(mcp.server, v) for v in STRUCTURED_VERSIONS]
 
     assert [schema and schema["type"] for schema in schemas] == ["object"] * 3
     assert ["structuredContent" in result for result in results] == [True] * 3
@@ -1176,16 +1163,17 @@ async def test_recursive_type_alias_is_structured_only_at_2026_07_28() -> None:
     mcp = AiohttpMCP()
     mcp.add_tool(nested)
 
-    legacy = [(await mcp.list_tools(version=v))[0].outputSchema for v in [None, *LEGACY_VERSIONS]]
-    modern = await mcp.call_tool("nested", {}, version="2026-07-28")
+    legacy = [await published_schema(mcp.server, v) for v in LEGACY_VERSIONS]
 
-    assert legacy == [None] * 4
-    assert (await mcp.list_tools(version="2026-07-28"))[0].outputSchema is not None
-    assert modern == {"content": [TextContent(text="[1,[2]]")], "structuredContent": [1, [2]]}
+    assert legacy == [None] * 3
+    assert await published_schema(mcp.server, "2026-07-28") is not None
+    assert await sent_result(mcp.server, "2026-07-28") == {
+        "content": [text_block("[1,[2]]")],
+        "structuredContent": [1, [2]],
+    }
 
 
-@pytest.mark.parametrize("version", [None, *LEGACY_VERSIONS, "2026-07-28"])
-async def test_value_that_is_no_object_breaks_a_hand_written_object_schema(version: str | None) -> None:
+async def test_value_that_is_no_object_breaks_a_hand_written_object_schema() -> None:
     mcp = AiohttpMCP()
 
     @mcp.tool()
@@ -1193,7 +1181,7 @@ async def test_value_that_is_no_object_breaks_a_hand_written_object_schema(versi
         return [1]
 
     with pytest.raises(ToolError, match="not an object"):
-        await mcp.call_tool("items", {}, version=version)
+        await mcp.call_tool("items", {})
 
 
 # -- Tests: the annotation decides the data at every version (issue #251) --
@@ -1210,7 +1198,7 @@ class Internal(Public):
 INTERNAL = Internal(name="a", secret="s")
 
 
-@pytest.mark.parametrize("version", [None, *LEGACY_VERSIONS, "2026-07-28"])
+@pytest.mark.parametrize("version", [*LEGACY_VERSIONS, "2026-07-28"])
 @pytest.mark.parametrize(
     ("annotation", "value", "text"),
     [
@@ -1221,7 +1209,7 @@ INTERNAL = Internal(name="a", secret="s")
     ],
 )
 async def test_field_the_annotation_does_not_declare_stays_out(
-    annotation: Any, value: Any, text: str, version: str | None
+    annotation: Any, value: Any, text: str, version: str
 ) -> None:
     def tool_fn() -> Any:
         return value
@@ -1230,10 +1218,10 @@ async def test_field_the_annotation_does_not_declare_stays_out(
     mcp = AiohttpMCP()
     mcp.add_tool(tool_fn, name="tool")
 
-    result = await mcp.call_tool("tool", {}, version=version)
+    result = await sent_result(mcp.server, version)
 
-    content = result["content"] if isinstance(result, dict) else result
-    assert content == [TextContent(text=text)]
+    assert result["content"] == [text_block(text)]
+    assert "secret" not in json.dumps(result)
 
 
 @pytest.mark.parametrize(
@@ -1256,7 +1244,7 @@ async def test_value_of_a_tool_that_returns_blocks_goes_out_by_what_it_is(
     mcp = AiohttpMCP()
     mcp.add_tool(tool_fn, name="tool")
 
-    assert await mcp.call_tool("tool", {}) == [TextContent(text=text) for text in content]
+    assert await mcp.call_tool("tool", {}) == CallToolResult(content=[TextContent(text=text) for text in content])
 
 
 async def test_block_in_a_nested_list_is_data() -> None:
@@ -1267,11 +1255,11 @@ async def test_block_in_a_nested_list_is_data() -> None:
     def pairs() -> list[tuple[Public, TextContent]]:
         return [(INTERNAL, HI)]
 
-    [tool] = await mcp.list_tools(version="2026-07-28")
-    result = await mcp.call_tool("pairs", {}, version="2026-07-28")
+    [tool] = await mcp.list_tools()
+    result = await mcp.call_tool("pairs", {})
 
     assert tool.outputSchema is not None
-    assert result["structuredContent"] == [[{"name": "a"}, HI.model_dump(mode="json", by_alias=True)]]
+    assert result.structuredContent == [[{"name": "a"}, HI.model_dump(mode="json", by_alias=True)]]
 
 
 class Shown:
@@ -1283,7 +1271,6 @@ BLOCK = TextContent(text="block")
 IMAGE = ImageContent(data="abc", mimeType="image/png")
 
 
-@pytest.mark.parametrize("version", [None, *LEGACY_VERSIONS, "2026-07-28"])
 @pytest.mark.parametrize(
     ("value", "content"),
     [
@@ -1303,18 +1290,14 @@ IMAGE = ImageContent(data="abc", mimeType="image/png")
         pytest.param([BLOCK, "x", 1], [BLOCK, TextContent(text="x"), TextContent(text="1")], id="blocks-and-values"),
     ],
 )
-async def test_content_of_a_tool_without_a_return_annotation(
-    value: Any, content: list[Content], version: str | None
-) -> None:
+async def test_content_of_a_tool_without_a_return_annotation(value: Any, content: list[Content]) -> None:
     def tool_fn():  # type: ignore[no-untyped-def]
         return value
 
     mcp = AiohttpMCP()
     mcp.add_tool(tool_fn, name="tool")
 
-    result = await mcp.call_tool("tool", {}, version=version)
-
-    assert result == (content if version is None else {"content": content})
+    assert await mcp.call_tool("tool", {}) == CallToolResult(content=content)
 
 
 async def test_non_finite_float_without_a_return_annotation_is_a_tool_error() -> None:
@@ -1343,7 +1326,7 @@ async def test_items_of_a_list_declared_to_hold_blocks_are_one_block_each(value:
     def parts() -> list[str | TextContent]:
         return cast("list[str | TextContent]", value)
 
-    assert await mcp.call_tool("parts", {}) == content
+    assert await mcp.call_tool("parts", {}) == CallToolResult(content=content)
 
 
 # -- Tests: NaN and Infinity in a structured result (issue #158) --
@@ -1355,21 +1338,19 @@ class Reading(BaseModel):
     x: float
 
 
-async def test_non_finite_float_result_is_a_tool_error_at_every_version() -> None:
+async def test_non_finite_float_result_is_a_tool_error() -> None:
     mcp = AiohttpMCP()
 
     @mcp.tool()
     def ratio() -> float:
         return math.nan
 
-    for version in [None, *LEGACY_VERSIONS, "2026-07-28"]:
-        with pytest.raises(ToolError, match="does not match its output schema"):
-            await mcp.call_tool("ratio", {}, version=version)
+    with pytest.raises(ToolError, match="does not match its output schema"):
+        await mcp.call_tool("ratio", {})
 
 
-@pytest.mark.parametrize("version", STRUCTURED_VERSIONS)
 @pytest.mark.parametrize("value", [math.inf, -math.inf, math.nan])
-async def test_non_finite_float_in_a_model_is_a_tool_error(version: str, value: float) -> None:
+async def test_non_finite_float_in_a_model_is_a_tool_error(value: float) -> None:
     mcp = AiohttpMCP()
 
     @mcp.tool()
@@ -1377,7 +1358,7 @@ async def test_non_finite_float_in_a_model_is_a_tool_error(version: str, value: 
         return Reading(x=value)
 
     with pytest.raises(ToolError, match="does not match its output schema"):
-        await mcp.call_tool("reading", {}, version=version)
+        await mcp.call_tool("reading", {})
 
 
 class Rounded(BaseModel):
@@ -1396,8 +1377,7 @@ class TypedRounded(BaseModel):
         return round(x, 2)
 
 
-@pytest.mark.parametrize("version", STRUCTURED_VERSIONS)
-async def test_non_finite_float_under_a_serializer_without_return_type_goes_out_as_null(version: str) -> None:
+async def test_non_finite_float_under_a_serializer_without_return_type_goes_out_as_null() -> None:
     """The documented limit: pydantic writes the serializer's NaN as null before the server sees it."""
     mcp = AiohttpMCP()
 
@@ -1405,13 +1385,12 @@ async def test_non_finite_float_under_a_serializer_without_return_type_goes_out_
     def rounded() -> Rounded:
         return Rounded(x=math.nan)
 
-    result = await mcp.call_tool("rounded", {}, version=version)
+    result = await mcp.call_tool("rounded", {})
 
-    assert result == {"content": [TextContent(text='{"x":null}')], "structuredContent": {"x": None}}
+    assert result == CallToolResult(content=[TextContent(text='{"x":null}')], structuredContent={"x": None})
 
 
-@pytest.mark.parametrize("version", STRUCTURED_VERSIONS)
-async def test_non_finite_float_under_a_serializer_with_return_type_is_a_tool_error(version: str) -> None:
+async def test_non_finite_float_under_a_serializer_with_return_type_is_a_tool_error() -> None:
     mcp = AiohttpMCP()
 
     @mcp.tool()
@@ -1419,7 +1398,7 @@ async def test_non_finite_float_under_a_serializer_with_return_type_is_a_tool_er
         return TypedRounded(x=math.nan)
 
     with pytest.raises(ToolError, match="does not match its output schema"):
-        await mcp.call_tool("rounded", {}, version=version)
+        await mcp.call_tool("rounded", {})
 
 
 async def test_integer_too_long_for_json_text_is_a_tool_error() -> None:
@@ -1431,7 +1410,7 @@ async def test_integer_too_long_for_json_text_is_a_tool_error() -> None:
         return 10**5000
 
     with pytest.raises(ToolError, match="does not match its output schema"):
-        await mcp.call_tool("huge", {}, version="2026-07-28")
+        await mcp.call_tool("huge", {})
 
 
 # -- Tests: a model changed after construction (issue #160) --
@@ -1472,33 +1451,34 @@ def changed_counts() -> list[Count]:
     return [Count(n=2), x]
 
 
-# The tool with validate_assignment, the one without, the version, and what the one without sends; a list of models
-# has an outputSchema only at 2026-07-28
+# The tool with validate_assignment, the one without, and what the one without sends
 CHANGED_COUNTS = [
-    *[pytest.param(checked_count, changed_count, v, {"n": -1}, id=f"model-{v}") for v in STRUCTURED_VERSIONS],
-    pytest.param(checked_counts, changed_counts, "2026-07-28", [{"n": 2}, {"n": -1}], id="list-2026-07-28"),
+    pytest.param(checked_count, changed_count, {"n": -1}, id="model"),
+    pytest.param(checked_counts, changed_counts, [{"n": 2}, {"n": -1}], id="list"),
 ]
 
 
-@pytest.mark.parametrize(("checked", "changed", "version", "sent"), CHANGED_COUNTS)
+@pytest.mark.parametrize(("checked", "changed", "sent"), CHANGED_COUNTS)
 async def test_model_that_validates_assignment_refuses_a_change_that_breaks_a_constraint(
-    checked: Callable[..., Any], changed: Callable[..., Any], version: str, sent: Any
+    checked: Callable[..., Any], changed: Callable[..., Any], sent: Any
 ) -> None:
     mcp = AiohttpMCP()
     mcp.add_tool(checked, name="count")
 
     with pytest.raises(ToolError, match="greater than 0"):
-        await mcp.call_tool("count", {}, version=version)
+        await mcp.call_tool("count", {})
 
 
-@pytest.mark.parametrize(("checked", "changed", "version", "sent"), CHANGED_COUNTS)
+@pytest.mark.parametrize(("checked", "changed", "sent"), CHANGED_COUNTS)
 async def test_model_changed_after_construction_to_break_a_constraint_goes_out_as_it_is(
-    checked: Callable[..., Any], changed: Callable[..., Any], version: str, sent: Any
+    checked: Callable[..., Any], changed: Callable[..., Any], sent: Any
 ) -> None:
     """The documented limit: without validate_assignment the value is not checked again."""
     mcp = AiohttpMCP()
     mcp.add_tool(changed, name="count")
 
-    result = await mcp.call_tool("count", {}, version=version)
+    result = await mcp.call_tool("count", {})
 
-    assert result == {"content": [TextContent(text=json.dumps(sent, separators=(",", ":")))], "structuredContent": sent}
+    assert result == CallToolResult(
+        content=[TextContent(text=json.dumps(sent, separators=(",", ":")))], structuredContent=sent
+    )
