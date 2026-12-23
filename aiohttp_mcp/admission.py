@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from http import HTTPStatus
 from typing import Any
 
-from aiohttp import web
+from aiohttp import hdrs, web
 from pydantic import TypeAdapter, ValidationError
 
 from .protocol.models import (
@@ -358,8 +358,8 @@ def _check_standard_headers(request: web.Request, rpc_request: JSONRPCRequest, s
         )
 
     name_param = _NAME_PARAMS.get(rpc_request.method)
-    body_name = (rpc_request.params or {}).get(name_param) if name_param is not None else None
-    if not isinstance(body_name, str):
+    params = rpc_request.params or {}
+    if name_param is None or not isinstance(body_name := params.get(name_param), str):
         return None
     name = _single_header(request, MCP_NAME_HEADER, encoded=True)
     if isinstance(name, _Malformed):
@@ -384,7 +384,7 @@ def _single_header(request: web.Request, name: str, *, encoded: bool = False) ->
     2026-07-28, Streamable HTTP, Value Encoding: a plain value is visible ASCII, space or tab; the markers
     are case-sensitive.
     """
-    values = request.headers.getall(name, [])
+    values = request.headers.getall(name, None)
     if not values:
         return _Malformed(f"Header mismatch: {name} header is missing")
     if len(values) > 1:
@@ -417,7 +417,10 @@ def _accepts_sse(request: web.Request) -> bool:
 
 
 def _accepted_types(request: web.Request) -> list[str]:
-    return [media_type.strip() for media_type in request.headers.get("accept", "").split(",")]
+    accept = request.headers.get(hdrs.ACCEPT)
+    if accept is None:
+        return []
+    return [media_type.strip() for media_type in accept.split(",")]
 
 
 async def _read_body(request: web.Request) -> bytes | None:
@@ -438,9 +441,10 @@ async def _read_body(request: web.Request) -> bytes | None:
 
 
 def _is_json_content(request: web.Request) -> bool:
-    content_type = request.headers.get("content-type", "")
-    content_type_parts = [part.strip() for part in content_type.split(";")[0].split(",")]
-    return any(part == CONTENT_TYPE_JSON for part in content_type_parts)
+    content_type = request.headers.get(hdrs.CONTENT_TYPE)
+    if content_type is None:
+        return False
+    return any(part.strip() == CONTENT_TYPE_JSON for part in content_type.split(";")[0].split(","))
 
 
 def _refused(

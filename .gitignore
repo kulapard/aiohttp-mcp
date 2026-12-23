@@ -48,6 +48,7 @@ coverage.json
 .hypothesis/
 .pytest_cache/
 htmlcov/
+mutants/
 
 # mypy
 .mypy_cache/

@@ -149,7 +149,7 @@ async def test_refused_origin_gets_403_before_admission(
 )
 def test_a_single_origin_string_is_refused(build: Callable[[Any], object]) -> None:
     """A str is a Sequence[str] of its characters, so it would never match a whole origin."""
-    with pytest.raises(TypeError, match="allowed_origins"):
+    with pytest.raises(TypeError, match=r"^allowed_origins must be a sequence of origins, not a str$"):
         build(LISTED)
 
 
