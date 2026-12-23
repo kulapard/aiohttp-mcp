@@ -8,22 +8,19 @@ import base64
 import inspect
 import logging
 import re
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
 from pydantic import AnyUrl, ValidationError
 
 from .context import Context, find_context_kwarg, get_current_context
-from .contract import Contract, Result, refuse_x_mcp_header
+from .contract import Contract, refuse_x_mcp_header
 from .func_metadata import InvalidSignature, call_awaiting, resolved_signature
 from .models import (
-    SUPPORTED_PROTOCOL_VERSIONS,
-    VERSION_RULES,
     Annotations,
     BlobResourceContents,
     CallToolResult,
-    Content,
     GetPromptResult,
     Icon,
     Prompt,
@@ -31,10 +28,7 @@ from .models import (
     PromptMessage,
     ReadResourceContents,
     Resource,
-    ResourceLink,
     ResourceTemplate,
-    StructuredOutput,
-    TextContent,
     TextResourceContents,
     Tool,
     ToolAnnotations,
@@ -240,13 +234,7 @@ class Registry:
             raise ValueError(f"Unknown tool: {name}")
         del self._tools[name]
 
-    async def list_tools(self, version: str | None = None) -> list[Tool]:
-        """The registered tools, each with the ``outputSchema`` a client at ``version`` gets.
-
-        Without a version a tool has the schema a legacy version gets.
-        """
-        if version is not None:
-            _check_version(version)
+    async def list_tools(self) -> list[Tool]:
         tools: list[Tool] = []
         for td in self._tools.values():
             tools.append(
@@ -255,36 +243,30 @@ class Registry:
                     title=td.title,
                     description=td.description,
                     inputSchema=td.contract.input_schema,
-                    outputSchema=_output_schema_at(td.contract, version),
+                    outputSchema=td.contract.output_schema,
                     icons=td.icons,
                     annotations=td.annotations,
                 )
             )
         return tools
 
-    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Sequence[Content]:
-        _, result = await self._call_tool(name, arguments)
-        return result.content
+    def output_schema(self, name: str) -> dict[str, Any] | None:
+        """The output schema of a tool, or None if its result has no ``structuredContent``."""
+        return self._tool(name).contract.output_schema
 
-    async def call_tool_result(self, name: str, arguments: dict[str, Any], version: str) -> CallToolResult:
-        """Call a tool and return what a client at protocol ``version`` gets.
-
-        The version changes the packaging, not the data (ADR 0005): a tool that advertises an ``outputSchema`` at
-        ``version`` also returns its value as ``structuredContent``, next to the one text block with the same JSON
-        that 2026-07-28 (Tools, Structured Content) recommends.
-        """
-        _check_version(version)
-        contract, result = await self._call_tool(name, arguments)
-        content = [_block_at(block, version) for block in result.content]
-        if _output_schema_at(contract, version) is None:
-            return {"content": content}
-        return {"content": content, "structuredContent": result.data}
-
-    async def _call_tool(self, name: str, arguments: dict[str, Any]) -> tuple[Contract, Result]:
+    def _tool(self, name: str) -> ToolDef:
         td = self._tools.get(name)
         if td is None:
             raise ToolError(f"Unknown tool: {name}")
+        return td
 
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> CallToolResult:
+        """Call a tool and return its result.
+
+        A tool with an output schema also returns its value as ``structuredContent``, next to the one text block with
+        the same JSON that 2026-07-28 (Tools, Structured Content) recommends.
+        """
+        td = self._tool(name)
         try:
             value = await call_awaiting(td.fn, td.contract.arguments(arguments) | _context_argument(td.context_kwarg))
         except ToolError:
@@ -293,11 +275,15 @@ class Registry:
             raise ToolError(str(e)) from e
 
         try:
-            return td.contract, td.contract.result(value)
+            result = td.contract.result(value)
         except Exception as e:
             described = td.contract.output_schema is not None
             reason = "Tool output does not match its output schema" if described else "Failed to serialize tool output"
             raise ToolError(f"{reason}: {e}") from e
+
+        if td.contract.output_schema is None:
+            return {"content": result.content}
+        return {"content": result.content, "structuredContent": result.data}
 
     # -- Resource registration ----------------------------------------------
 
@@ -579,39 +565,3 @@ def _unpassable(parameter: inspect.Parameter, *, variadic: bool) -> str | None:
     if parameter.kind is parameter.VAR_KEYWORD:
         return f"takes **{parameter.name}, which a tool's input schema cannot describe"
     return None
-
-
-def _check_version(version: str) -> None:
-    if version not in SUPPORTED_PROTOCOL_VERSIONS:
-        raise ValueError(
-            f"Unknown protocol version: {version}. Known versions: {', '.join(SUPPORTED_PROTOCOL_VERSIONS)}"
-        )
-
-
-def _output_schema_at(contract: Contract, version: str | None) -> dict[str, Any] | None:
-    """The ``outputSchema`` a tool advertises at ``version``, or None for a legacy version without one.
-
-    2025-03-26 has no ``outputSchema``. Legacy versions up to 2025-11-25 require ``type: "object"`` at the root,
-    and clients reject the whole ``tools/list`` otherwise; 2026-07-28 allows any JSON Schema.
-    """
-    rule = VERSION_RULES[version].structured_output if version is not None else StructuredOutput.OBJECT
-    if contract.output_schema is None or rule is StructuredOutput.NONE:
-        return None
-    if rule is StructuredOutput.ANY or contract.output_schema.get("type") == "object":
-        return contract.output_schema
-    return None
-
-
-def prompt_at(result: GetPromptResult, version: str) -> GetPromptResult:
-    """``result`` as a client at ``version`` gets it, as a copy (``_block_at``)."""
-    messages = [m.model_copy(update={"content": _block_at(m.content, version)}) for m in result.messages]
-    return result.model_copy(update={"messages": messages})
-
-
-def _block_at(block: Content, version: str) -> Content:
-    """``block`` as a client at ``version`` gets it: a ``ResourceLink`` becomes a text block ``<name>: <uri>`` at a
-    version without resource_link blocks (``VersionRules.resource_links``), and every other block stays.
-    """
-    if isinstance(block, ResourceLink) and not VERSION_RULES[version].resource_links:
-        return TextContent(text=f"{block.name}: {block.uri}")
-    return block

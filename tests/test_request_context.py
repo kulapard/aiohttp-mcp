@@ -44,7 +44,7 @@ class TestDirectToolCalls:
 
     async def test_tool_call_without_http_context(self, mcp_with_simple_tools: AiohttpMCP) -> None:
         """Test that tools work without HTTP request context."""
-        result = await mcp_with_simple_tools.call_tool("echo_with_context", {"message": "hello"})
+        result = (await mcp_with_simple_tools.call_tool("echo_with_context", {"message": "hello"}))["content"]
         assert len(result) == 1
         content = result[0]
         assert isinstance(content, TextContent)
@@ -478,7 +478,7 @@ class TestRequestContextDataVerification:
     async def test_verify_headers_through_tool_call(self, mcp_with_verification_tools: AiohttpMCP) -> None:
         """Test that calling tools directly returns expected data structure."""
         # Call tool without HTTP context
-        result = await mcp_with_verification_tools.call_tool("verify_headers", {})
+        result = (await mcp_with_verification_tools.call_tool("verify_headers", {}))["content"]
         assert len(result) == 1
         content = result[0]
         assert isinstance(content, TextContent)
@@ -494,7 +494,7 @@ class TestRequestContextDataVerification:
 
     async def test_tool_returns_structured_data(self, mcp_with_verification_tools: AiohttpMCP) -> None:
         """Verify tools return properly structured data."""
-        result = await mcp_with_verification_tools.call_tool("verify_headers", {})
+        result = (await mcp_with_verification_tools.call_tool("verify_headers", {}))["content"]
         assert len(result) == 1
         assert isinstance(result[0], TextContent)
 

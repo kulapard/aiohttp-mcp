@@ -1,4 +1,4 @@
-"""MCP protocol Pydantic models (2025-11-25 spec, plus the 2026-07-28 additions).
+"""MCP protocol Pydantic models: the public classes, with the fields of every version.
 
 Defines all JSON-RPC and MCP entity types needed for the protocol,
 replacing imports from the `mcp` package.
@@ -77,10 +77,6 @@ class VersionRules:
     error_statuses: Mapping[int, HTTPStatus]
     # A client that disconnects cancels its request; otherwise the request runs on and its messages are dropped
     disconnect_cancels: bool
-    # A resource_link content block exists. 2025-03-26 has none: CallToolResult.content and PromptMessage.content
-    # allow only text, image, audio and embedded resource blocks (schema/2025-03-26/schema.ts), so a ResourceLink
-    # goes out as a text block "<name>: <uri>", which keeps the link visible to the model (issue #152)
-    resource_links: bool
 
 
 _LEGACY = VersionRules(
@@ -99,7 +95,6 @@ _LEGACY = VersionRules(
     # 2025-11-25, Streamable HTTP, Sending Messages to the Server, item 6: "Disconnection SHOULD NOT be interpreted
     # as the client cancelling its request"
     disconnect_cancels=False,
-    resource_links=True,
 )
 
 # Every version the server speaks, newest first, and how a request served at it is handled
@@ -126,11 +121,10 @@ VERSION_RULES: dict[str, VersionRules] = {
         # 2026-07-28, Streamable HTTP, Cancellation: "Closing the SSE response stream MUST be treated by the server
         # as cancellation of that request"
         disconnect_cancels=True,
-        resource_links=True,
     ),
     "2025-11-25": _LEGACY,
     "2025-06-18": _LEGACY,
-    "2025-03-26": replace(_LEGACY, structured_output=StructuredOutput.NONE, batches=True, resource_links=False),
+    "2025-03-26": replace(_LEGACY, structured_output=StructuredOutput.NONE, batches=True),
 }
 
 # Latest version the initialize handshake can negotiate
@@ -234,6 +228,7 @@ class Icon(BaseModel):
     src: str
     mimeType: str | None = None
     sizes: list[str] | None = None
+    theme: Literal["light", "dark"] | None = None
 
 
 class Annotations(BaseModel):
@@ -241,6 +236,8 @@ class Annotations(BaseModel):
 
     audience: list[Literal["user", "assistant"]] | None = None
     priority: Annotated[float, Field(ge=0.0, le=1.0)] | None = None
+    # An ISO 8601 timestamp, such as "2025-01-12T15:00:58Z"
+    lastModified: str | None = None
 
 
 class ToolAnnotations(BaseModel):
@@ -403,10 +400,10 @@ Content = TextContent | ImageContent | AudioContent | ResourceLink | EmbeddedRes
 
 
 class CallToolResult(TypedDict):
-    """A tool's ``content`` and ``structuredContent`` as a client at one protocol version gets them.
+    """A tool's ``content`` and, if it has an output schema, ``structuredContent``.
 
-    ``structuredContent`` is absent when the tool sends none at that version, and ``None`` when it sends JSON null:
-    a dict tells the two apart, which a pydantic model's ``==`` does not.
+    ``structuredContent`` is absent for a tool without an output schema, and ``None`` when the value is JSON null: a
+    dict tells the two apart, which a pydantic model's ``==`` does not.
     """
 
     content: list[Content]
@@ -483,6 +480,7 @@ class Implementation(BaseModel):
     title: str | None = None
     version: str
     websiteUrl: str | None = None
+    description: str | None = None
     icons: list[Icon] | None = None
 
 
