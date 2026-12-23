@@ -21,10 +21,13 @@ from aiohttp_mcp.protocol.models import (
     Content,
     EmbeddedResource,
     ImageContent,
+    JSONRPCError,
+    JSONRPCRequest,
     ResourceLink,
     TextContent,
     TextResourceContents,
 )
+from aiohttp_mcp.protocol.server import MCPServer
 
 PATH = "/mcp"
 
@@ -129,6 +132,13 @@ def rpc_params(protocol_version: str | None, params: dict[str, Any]) -> dict[str
     if protocol_version not in MODERN_PROTOCOL_VERSIONS:
         return params
     return {**params, **request_meta(protocol_version)}
+
+
+async def request_result(server: MCPServer, method: str, params: dict[str, Any], version: str) -> dict[str, Any]:
+    """The result ``server`` gives a request served at ``version``; an error response fails the test."""
+    response = await server.handle_request(JSONRPCRequest(id=1, method=method, params=params), version)
+    assert not isinstance(response, JSONRPCError), response
+    return response.result
 
 
 @asynccontextmanager
