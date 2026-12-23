@@ -9,7 +9,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
 from http import HTTPStatus
-from typing import Annotated, Any, Literal, NotRequired, TypedDict, get_args
+from typing import Annotated, Any, Literal, get_args
 
 from pydantic import AnyUrl, BaseModel, ConfigDict, Field, RootModel, field_validator
 
@@ -403,15 +403,17 @@ class ResourceLink(BaseModel):
 Content = TextContent | ImageContent | AudioContent | ResourceLink | EmbeddedResource
 
 
-class CallToolResult(TypedDict):
-    """A tool's ``content`` and, if it has an output schema, ``structuredContent``.
+class CallToolResult(BaseModel):
+    """What a tool returned, before the server converts it for a client.
 
-    ``structuredContent`` is absent for a tool without an output schema, and ``None`` when the value is JSON null: a
-    dict tells the two apart, which a pydantic model's ``==`` does not.
+    ``structuredContent`` is None both for a tool without an output schema and for a JSON null: the tool's
+    ``outputSchema`` tells the two apart.
     """
 
+    model_config = ConfigDict(extra="forbid")
+
     content: list[Content]
-    structuredContent: NotRequired[Any]
+    structuredContent: Any = None
 
 
 # ---------------------------------------------------------------------------

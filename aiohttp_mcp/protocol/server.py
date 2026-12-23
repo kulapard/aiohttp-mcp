@@ -390,11 +390,11 @@ class MCPServer:
                 "content": [{"type": "text", "text": str(e)}],
                 "isError": True,
             }
-        call_result: dict[str, Any] = {"content": _dump_all(result["content"], version, "content")}
+        call_result: dict[str, Any] = {"content": _dump_all(result.content, version, "content")}
         # Absent and null differ: at 2026-07-28 a tool declared -> int | None returns "structuredContent": null
         if output_schema is not None:
             if _publishes(output_schema, version):
-                call_result["structuredContent"] = result["structuredContent"]
+                call_result["structuredContent"] = result.structuredContent
             else:
                 log_change(version, "removed", "structuredContent")
         call_result["isError"] = False

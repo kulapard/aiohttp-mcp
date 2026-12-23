@@ -28,7 +28,7 @@ from pydantic import (
 )
 
 from aiohttp_mcp import AiohttpMCP
-from aiohttp_mcp.protocol.models import Content, ImageContent, TextContent
+from aiohttp_mcp.protocol.models import CallToolResult, Content, ImageContent, TextContent
 from aiohttp_mcp.protocol.registry import Registry, ToolError
 from aiohttp_mcp.protocol.server import MCPServer
 
@@ -269,7 +269,7 @@ class TestStructuredReturnSerialization:
         def get_user() -> UserModel:
             return UserModel(name="Alice", email="a@b.com")
 
-        result = (await mcp.call_tool("get_user", {}))["content"]
+        result = (await mcp.call_tool("get_user", {})).content
         assert len(result) == 1
         content = result[0]
         assert isinstance(content, TextContent)
@@ -282,7 +282,7 @@ class TestStructuredReturnSerialization:
         def get_user() -> UserDC:
             return UserDC(name="Bob", email="b@b.com")
 
-        result = (await mcp.call_tool("get_user", {}))["content"]
+        result = (await mcp.call_tool("get_user", {})).content
         assert len(result) == 1
         content = result[0]
         assert isinstance(content, TextContent)
@@ -295,7 +295,7 @@ class TestStructuredReturnSerialization:
         def get_user() -> UserDCWithDefaults:
             return UserDCWithDefaults(name="Alice", email="a@b.com")
 
-        result = (await mcp.call_tool("get_user", {}))["content"]
+        result = (await mcp.call_tool("get_user", {})).content
         content = result[0]
         assert isinstance(content, TextContent)
         assert json.loads(content.text) == {"name": "Alice", "email": "a@b.com", "age": 25}
@@ -307,7 +307,7 @@ class TestStructuredReturnSerialization:
         def get_admin() -> NestedModel:
             return NestedModel(user=UserModel(name="Alice", email="a@b.com"), role="admin")
 
-        result = (await mcp.call_tool("get_admin", {}))["content"]
+        result = (await mcp.call_tool("get_admin", {})).content
         content = result[0]
         assert isinstance(content, TextContent)
         assert json.loads(content.text) == {
@@ -323,7 +323,7 @@ class TestStructuredReturnSerialization:
         def get_user() -> UserModel:
             return UserModel(name="Alice", email="a@b.com")
 
-        result = (await mcp.call_tool("get_user", {}))["content"]
+        result = (await mcp.call_tool("get_user", {})).content
         content = result[0]
         assert isinstance(content, TextContent)
         # str(UserModel(...)) produces "name='Alice' email='a@b.com'" — must NOT appear
@@ -337,7 +337,7 @@ class TestStructuredReturnSerialization:
         def get_user() -> UserDC:
             return UserDC(name="Alice", email="a@b.com")
 
-        result = (await mcp.call_tool("get_user", {}))["content"]
+        result = (await mcp.call_tool("get_user", {})).content
         content = result[0]
         assert isinstance(content, TextContent)
         # str(UserDC(...)) produces "UserDC(name='Alice', email='a@b.com')" — must NOT appear
@@ -350,7 +350,7 @@ class TestStructuredReturnSerialization:
         async def get_user() -> UserModel:
             return UserModel(name="Async", email="async@b.com")
 
-        result = (await mcp.call_tool("get_user", {}))["content"]
+        result = (await mcp.call_tool("get_user", {})).content
         assert len(result) == 1
         content = result[0]
         assert isinstance(content, TextContent)
@@ -363,7 +363,7 @@ class TestStructuredReturnSerialization:
         async def get_user() -> UserDC:
             return UserDC(name="Async", email="async@b.com")
 
-        result = (await mcp.call_tool("get_user", {}))["content"]
+        result = (await mcp.call_tool("get_user", {})).content
         assert len(result) == 1
         content = result[0]
         assert isinstance(content, TextContent)
@@ -383,7 +383,7 @@ class TestBackwardCompatibility:
         def echo(msg: str) -> str:
             return msg
 
-        result = (await mcp.call_tool("echo", {"msg": "hello"}))["content"]
+        result = (await mcp.call_tool("echo", {"msg": "hello"})).content
         assert len(result) == 1
         content = result[0]
         assert isinstance(content, TextContent)
@@ -396,7 +396,7 @@ class TestBackwardCompatibility:
         def data() -> dict[str, str]:
             return {"key": "value"}
 
-        result = (await mcp.call_tool("data", {}))["content"]
+        result = (await mcp.call_tool("data", {})).content
         assert len(result) == 1
         content = result[0]
         assert isinstance(content, TextContent)
@@ -410,7 +410,7 @@ class TestBackwardCompatibility:
             return ["a", "b"]
 
         result = await mcp.call_tool("items", {})
-        assert result["content"] == [TextContent(text='["a","b"]')]
+        assert result.content == [TextContent(text='["a","b"]')]
 
     @pytest.mark.parametrize("value", ["raw string", TextContent(text="custom")], ids=["str", "content-block"])
     async def test_value_that_is_not_the_annotated_model_is_a_tool_error(self, value: Any) -> None:
@@ -431,7 +431,7 @@ class TestBackwardCompatibility:
         def get_user() -> UserModel:
             return {"name": "Alice", "email": "a@b.com"}  # type: ignore[return-value]
 
-        result = (await mcp.call_tool("get_user", {}))["content"]
+        result = (await mcp.call_tool("get_user", {})).content
         assert len(result) == 1
         content = result[0]
         assert isinstance(content, TextContent)
@@ -445,7 +445,7 @@ class TestBackwardCompatibility:
         def get_user() -> UserModel | None:
             return UserModel(name="Alice", email="a@b.com")
 
-        result = (await mcp.call_tool("get_user", {}))["content"]
+        result = (await mcp.call_tool("get_user", {})).content
         assert len(result) == 1
         content = result[0]
         assert isinstance(content, TextContent)
@@ -459,7 +459,7 @@ class TestBackwardCompatibility:
         def get_user() -> UserModel | None:
             return None
 
-        result = (await mcp.call_tool("get_user", {}))["content"]
+        result = (await mcp.call_tool("get_user", {})).content
         assert len(result) == 1
         content = result[0]
         assert isinstance(content, TextContent)
@@ -473,7 +473,7 @@ class TestBackwardCompatibility:
         def get_user() -> UserDC | None:
             return UserDC(name="Bob", email="b@b.com")
 
-        result = (await mcp.call_tool("get_user", {}))["content"]
+        result = (await mcp.call_tool("get_user", {})).content
         assert len(result) == 1
         content = result[0]
         assert isinstance(content, TextContent)
@@ -487,7 +487,7 @@ class TestBackwardCompatibility:
         def get_users() -> list[UserModel]:
             return [UserModel(name="Alice", email="a@b.com"), UserModel(name="Bob", email="b@b.com")]
 
-        result = (await mcp.call_tool("get_users", {}))["content"]
+        result = (await mcp.call_tool("get_users", {})).content
         assert len(result) == 1
         assert isinstance(result[0], TextContent)
         assert json.loads(result[0].text) == [
@@ -503,7 +503,7 @@ async def test_content_block_return_goes_to_content_unchanged(block: Content) ->
 
     tools = await registry.list_tools()
     assert tools[0].outputSchema is None
-    assert await registry.call_tool("block", {}) == {"content": [block]}
+    assert await registry.call_tool("block", {}) == CallToolResult(content=[block])
 
 
 class CheckedText(TextContent):
@@ -541,7 +541,7 @@ async def test_content_block_annotated_otherwise_goes_to_content_unchanged(annot
 
     tools = await registry.list_tools()
     assert tools[0].outputSchema is None
-    assert await registry.call_tool("block", {}) == {"content": [TextContent(text="hi")]}
+    assert await registry.call_tool("block", {}) == CallToolResult(content=[TextContent(text="hi")])
 
 
 @pytest.mark.skipif(sys.version_info < (3, 12), reason="type statement needs Python 3.12")
@@ -559,7 +559,7 @@ async def test_cyclic_alias_registers_without_output_schema() -> None:
 
     tools = await registry.list_tools()
     assert tools[0].outputSchema is None
-    assert await registry.call_tool("alias", {}) == {"content": [TextContent(text="hi")]}
+    assert await registry.call_tool("alias", {}) == CallToolResult(content=[TextContent(text="hi")])
 
 
 async def test_own_class_named_like_a_content_block_is_not_one() -> None:
@@ -578,7 +578,7 @@ async def test_own_class_named_like_a_content_block_is_not_one() -> None:
 
     tools = await registry.list_tools()
     result = await registry.call_tool("own", {})
-    assert (tools[0].outputSchema is not None, "structuredContent" in result) == (True, True)
+    assert (tools[0].outputSchema is not None, result.structuredContent) == (True, {"text": "hi"})
 
 
 @pytest.mark.parametrize("first", ["block", "own"])
@@ -598,8 +598,8 @@ async def test_same_forward_reference_in_two_modules_resolves_in_each(first: str
     schemas = {tool.name: tool.outputSchema is not None for tool in await registry.list_tools()}
     own_result = await registry.call_tool("own", {})
     assert schemas == {"block": False, "own": True}
-    assert await registry.call_tool("block", {}) == {"content": [TextContent(text="hi")]}
-    assert "structuredContent" in own_result
+    assert await registry.call_tool("block", {}) == CallToolResult(content=[TextContent(text="hi")])
+    assert own_result.structuredContent == {"text": "hi"}
 
 
 # A tool module whose return annotation names its own TypedDict in a forward reference (issue #150).
@@ -646,7 +646,7 @@ async def test_forward_reference_in_return_type_resolves_in_the_tool_module(
     tools = await registry.list_tools()
     result = await registry.call_tool("own", {})
     assert tools[0].outputSchema == text_schema(class_name)
-    assert result == {"content": [TextContent(text='{"text":"hi"}')], "structuredContent": {"text": "hi"}}
+    assert result == CallToolResult(content=[TextContent(text='{"text":"hi"}')], structuredContent={"text": "hi"})
     assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == []
 
 
@@ -685,7 +685,7 @@ async def test_forward_reference_to_a_typing_typed_dict_before_python_3_12_has_n
 
     tools = await registry.list_tools()
     assert tools[0].outputSchema is None
-    assert await registry.call_tool("own", {}) == {"content": [TextContent(text='{"text":"hi"}')]}
+    assert await registry.call_tool("own", {}) == CallToolResult(content=[TextContent(text='{"text":"hi"}')])
     assert "typing_extensions.TypedDict" in caplog.text
 
 
@@ -693,7 +693,7 @@ class Payload(typing_extensions.TypedDict):
     text: str
 
 
-SCHEMA_ONLY_RESULT = {"content": [TextContent(text='{"text":"hi"}')], "structuredContent": {"text": "hi"}}
+SCHEMA_ONLY_RESULT = CallToolResult(content=[TextContent(text='{"text":"hi"}')], structuredContent={"text": "hi"})
 
 
 async def test_return_type_comes_from_an_explicit_signature() -> None:
@@ -1001,7 +1001,7 @@ async def test_text_like_return_has_no_structured_content_at_2026_07_28(annotati
 
     tools = await mcp.list_tools()
     assert tools[0].outputSchema is None
-    assert await mcp.call_tool("tool", {}) == {"content": [TextContent(text=text)]}
+    assert await mcp.call_tool("tool", {}) == CallToolResult(content=[TextContent(text=text)])
 
 
 HI = TextContent(text="hi")
@@ -1040,7 +1040,7 @@ async def test_content_blocks_in_a_list_or_union_go_to_content_unchanged(annotat
     [tool] = await mcp.list_tools()
 
     assert tool.outputSchema is None
-    assert await mcp.call_tool("blocks", {}) == {"content": [HI]}
+    assert await mcp.call_tool("blocks", {}) == CallToolResult(content=[HI])
 
 
 # A recursive alias Python 3.11 can spell
@@ -1071,7 +1071,7 @@ async def test_content_block_below_annotated_or_a_reference_goes_to_content_unch
     [tool] = await mcp.list_tools()
 
     assert tool.outputSchema is None
-    assert await mcp.call_tool("blocks", {}) == {"content": [HI]}
+    assert await mcp.call_tool("blocks", {}) == CallToolResult(content=[HI])
 
 
 async def test_value_not_matching_its_schema_is_a_tool_error_at_every_version() -> None:
@@ -1104,7 +1104,7 @@ async def test_root_model_of_content_blocks_is_data() -> None:
 
     result = await mcp.call_tool("blocks", {})
 
-    assert result["structuredContent"][0]["text"] == "hi"
+    assert result.structuredContent[0]["text"] == "hi"
 
 
 @pytest.mark.parametrize(
@@ -1223,7 +1223,7 @@ async def test_value_of_a_tool_that_returns_blocks_goes_out_by_what_it_is(
     mcp = AiohttpMCP()
     mcp.add_tool(tool_fn, name="tool")
 
-    assert await mcp.call_tool("tool", {}) == {"content": [TextContent(text=text) for text in content]}
+    assert await mcp.call_tool("tool", {}) == CallToolResult(content=[TextContent(text=text) for text in content])
 
 
 async def test_block_in_a_nested_list_is_data() -> None:
@@ -1238,7 +1238,7 @@ async def test_block_in_a_nested_list_is_data() -> None:
     result = await mcp.call_tool("pairs", {})
 
     assert tool.outputSchema is not None
-    assert result["structuredContent"] == [[{"name": "a"}, HI.model_dump(mode="json", by_alias=True)]]
+    assert result.structuredContent == [[{"name": "a"}, HI.model_dump(mode="json", by_alias=True)]]
 
 
 class Shown:
@@ -1276,7 +1276,7 @@ async def test_content_of_a_tool_without_a_return_annotation(value: Any, content
     mcp = AiohttpMCP()
     mcp.add_tool(tool_fn, name="tool")
 
-    assert await mcp.call_tool("tool", {}) == {"content": content}
+    assert await mcp.call_tool("tool", {}) == CallToolResult(content=content)
 
 
 async def test_non_finite_float_without_a_return_annotation_is_a_tool_error() -> None:
@@ -1305,7 +1305,7 @@ async def test_items_of_a_list_declared_to_hold_blocks_are_one_block_each(value:
     def parts() -> list[str | TextContent]:
         return cast("list[str | TextContent]", value)
 
-    assert await mcp.call_tool("parts", {}) == {"content": content}
+    assert await mcp.call_tool("parts", {}) == CallToolResult(content=content)
 
 
 # -- Tests: NaN and Infinity in a structured result (issue #158) --
@@ -1366,7 +1366,7 @@ async def test_non_finite_float_under_a_serializer_without_return_type_goes_out_
 
     result = await mcp.call_tool("rounded", {})
 
-    assert result == {"content": [TextContent(text='{"x":null}')], "structuredContent": {"x": None}}
+    assert result == CallToolResult(content=[TextContent(text='{"x":null}')], structuredContent={"x": None})
 
 
 async def test_non_finite_float_under_a_serializer_with_return_type_is_a_tool_error() -> None:
@@ -1458,4 +1458,6 @@ async def test_model_changed_after_construction_to_break_a_constraint_goes_out_a
 
     result = await mcp.call_tool("count", {})
 
-    assert result == {"content": [TextContent(text=json.dumps(sent, separators=(",", ":")))], "structuredContent": sent}
+    assert result == CallToolResult(
+        content=[TextContent(text=json.dumps(sent, separators=(",", ":")))], structuredContent=sent
+    )

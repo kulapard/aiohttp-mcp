@@ -48,7 +48,7 @@ async def test_tool_with_title() -> None:
 async def test_call_tool(mcp: AiohttpMCP) -> None:
     register_mcp_resources(mcp)
 
-    call_result = (await mcp.call_tool("echo_tool", {"message": "test message"}))["content"]
+    call_result = (await mcp.call_tool("echo_tool", {"message": "test message"})).content
     assert len(call_result) == 1
     content = call_result[0]
     assert isinstance(content, TextContent)
@@ -157,7 +157,7 @@ async def test_add_tool() -> None:
     assert tools[0].name == "my_tool"
     assert tools[0].description == "A test tool"
 
-    result = (await mcp.call_tool("my_tool", {"message": "test"}))["content"]
+    result = (await mcp.call_tool("my_tool", {"message": "test"})).content
     assert len(result) == 1
 
 

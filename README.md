@@ -343,7 +343,7 @@ A float that is NaN or infinite is a tool error too, since JSON cannot carry it,
 
 The value is checked against the return type when it is converted, and an instance of a model or dataclass is sent as it is: pydantic does not validate it again. A model changed after construction, such as `x.n = -1` for `n: int = Field(gt=0)`, goes out with the value that breaks the constraint, and so does a stdlib dataclass built with such a value, which nothing validates. `model_config = ConfigDict(validate_assignment=True)` makes such an assignment raise inside the tool, and the call becomes a tool error. It covers assignment to that model's own fields only: not `model_construct()`, `model_copy(update=...)`, a change inside a list or dict field, or a nested model without the setting.
 
-`mcp.list_tools()` returns each tool with its full `outputSchema`, and `mcp.call_tool(name, arguments)` a `CallToolResult` dict with `content` and, for a tool with an output schema, `structuredContent`: what the function gives, before the server converts it for a client.
+`mcp.list_tools()` returns each tool with its full `outputSchema`, and `mcp.call_tool(name, arguments)` a `CallToolResult` with `content` and, for a tool with an output schema, `structuredContent` (`None` for any other tool): what the function gives, before the server converts it for a client.
 
 #### Fields by Protocol Version
 

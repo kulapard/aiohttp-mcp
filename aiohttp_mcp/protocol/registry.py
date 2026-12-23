@@ -281,9 +281,7 @@ class Registry:
             reason = "Tool output does not match its output schema" if described else "Failed to serialize tool output"
             raise ToolError(f"{reason}: {e}") from e
 
-        if td.contract.output_schema is None:
-            return {"content": result.content}
-        return {"content": result.content, "structuredContent": result.data}
+        return CallToolResult(content=result.content, structuredContent=result.data)
 
     # -- Resource registration ----------------------------------------------
 
