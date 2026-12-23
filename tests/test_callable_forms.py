@@ -21,10 +21,12 @@ import pytest
 from aiohttp_mcp import AiohttpMCP
 from aiohttp_mcp.protocol.context import Context
 from aiohttp_mcp.protocol.func_metadata import InvalidSignature
-from aiohttp_mcp.protocol.models import JSONRPCError, JSONRPCRequest, PromptMessage, TextContent
+from aiohttp_mcp.protocol.models import PromptMessage, TextContent
 from aiohttp_mcp.protocol.registry import Registry
 from aiohttp_mcp.protocol.server import MCPServer
 from aiohttp_mcp.utils.discover import discover_modules
+
+from .utils import request_result
 
 VERSIONS = ["2025-11-25", "2026-07-28"]
 
@@ -176,12 +178,6 @@ SUPPORTED: dict[str, Callable[..., Any]] = {
 }
 
 
-async def _handle(server: MCPServer, method: str, params: dict[str, Any], version: str) -> dict[str, Any]:
-    response = await server.handle_request(JSONRPCRequest(id=1, method=method, params=params), version)
-    assert not isinstance(response, JSONRPCError), response
-    return response.result
-
-
 @pytest.mark.parametrize("version", VERSIONS)
 @pytest.mark.parametrize("fn", SUPPORTED.values(), ids=SUPPORTED.keys())
 async def test_supported_form_as_tool(fn: Callable[..., Any], version: str) -> None:
@@ -189,11 +185,11 @@ async def test_supported_form_as_tool(fn: Callable[..., Any], version: str) -> N
     registry.register_tool(fn, name="t")
     server = MCPServer(registry=registry)
 
-    listed = await _handle(server, "tools/list", {}, version)
+    listed = await request_result(server, "tools/list", {}, version)
     schema = listed["tools"][0]["inputSchema"]
     assert (list(schema["properties"]), schema["required"]) == (["x"], ["x"])
 
-    result = await _handle(server, "tools/call", {"name": "t", "arguments": {"x": "a"}}, version)
+    result = await request_result(server, "tools/call", {"name": "t", "arguments": {"x": "a"}}, version)
     assert result["content"] == [{"type": "text", "text": "a!"}]
     assert not result.get("isError")
 
@@ -205,10 +201,10 @@ async def test_supported_form_as_resource(fn: Callable[..., Any], version: str) 
     registry.register_resource(fn, uri="r://{x}", name="r")
     server = MCPServer(registry=registry)
 
-    listed = await _handle(server, "resources/templates/list", {}, version)
+    listed = await request_result(server, "resources/templates/list", {}, version)
     assert [t["uriTemplate"] for t in listed["resourceTemplates"]] == ["r://{x}"]
 
-    result = await _handle(server, "resources/read", {"uri": "r://a"}, version)
+    result = await request_result(server, "resources/read", {"uri": "r://a"}, version)
     assert [c["text"] for c in result["contents"]] == ["a!"]
 
 
@@ -219,10 +215,10 @@ async def test_supported_form_as_prompt(fn: Callable[..., Any], version: str) ->
     registry.register_prompt(fn, name="p")
     server = MCPServer(registry=registry)
 
-    listed = await _handle(server, "prompts/list", {}, version)
+    listed = await request_result(server, "prompts/list", {}, version)
     assert listed["prompts"][0]["arguments"] == [{"name": "x", "required": True}]
 
-    result = await _handle(server, "prompts/get", {"name": "p", "arguments": {"x": "a"}}, version)
+    result = await request_result(server, "prompts/get", {"name": "p", "arguments": {"x": "a"}}, version)
     assert [m["content"]["text"] for m in result["messages"]] == ["a!"]
 
 
@@ -305,7 +301,7 @@ async def test_generator_as_tool(fn: Callable[..., Any], version: str) -> None:
     registry.register_tool(fn, name="t")
     server = MCPServer(registry=registry)
 
-    result = await _handle(server, "tools/call", {"name": "t", "arguments": {"x": "a"}}, version)
+    result = await request_result(server, "tools/call", {"name": "t", "arguments": {"x": "a"}}, version)
 
     assert (result["content"], result["isError"]) == ([{"type": "text", "text": '["a!"]'}], False)
 
@@ -318,7 +314,7 @@ async def test_generator_as_resource(fn: Callable[..., Any], version: str) -> No
     registry.register_resource(fn, uri="r://{x}", name="r")
     server = MCPServer(registry=registry)
 
-    result = await _handle(server, "resources/read", {"uri": "r://a"}, version)
+    result = await request_result(server, "resources/read", {"uri": "r://a"}, version)
 
     assert [c["text"] for c in result["contents"]] == ['["a!"]']
 
@@ -355,7 +351,7 @@ async def test_generator_as_prompt(fn: Callable[..., Any], version: str) -> None
     registry.register_prompt(fn, name="p")
     server = MCPServer(registry=registry)
 
-    result = await _handle(server, "prompts/get", {"name": "p", "arguments": {"x": "a"}}, version)
+    result = await request_result(server, "prompts/get", {"name": "p", "arguments": {"x": "a"}}, version)
 
     assert [m["content"]["text"] for m in result["messages"]] == ["a!"]
 
@@ -376,9 +372,9 @@ async def test_iterable_of_int_tool(fn: Callable[..., Any]) -> None:
     server = MCPServer(registry=registry)
     call = {"name": "t", "arguments": {"x": 1}}
 
-    legacy = await _handle(server, "tools/call", call, "2025-11-25")
-    modern = await _handle(server, "tools/call", call, "2026-07-28")
-    listed = await _handle(server, "tools/list", {}, "2026-07-28")
+    legacy = await request_result(server, "tools/call", call, "2025-11-25")
+    modern = await request_result(server, "tools/call", call, "2026-07-28")
+    listed = await request_result(server, "tools/list", {}, "2026-07-28")
 
     assert legacy["content"] == [{"type": "text", "text": "[0,1]"}]
     assert listed["tools"][0]["outputSchema"] == {"type": "array", "items": {"type": "integer"}}
@@ -482,8 +478,8 @@ async def test_variadic_parameters_of_resources_and_prompts(fn: Callable[..., An
     registry.register_prompt(fn, name="p")
     server = MCPServer(registry=registry)
 
-    resource = await _handle(server, "resources/read", {"uri": "r://a"}, version)
-    prompt = await _handle(server, "prompts/get", {"name": "p", "arguments": {"x": "a"}}, version)
+    resource = await request_result(server, "resources/read", {"uri": "r://a"}, version)
+    prompt = await request_result(server, "prompts/get", {"name": "p", "arguments": {"x": "a"}}, version)
 
     assert [c["text"] for c in resource["contents"]] == ["a!"]
     assert [m["content"]["text"] for m in prompt["messages"]] == ["a!"]
@@ -500,8 +496,8 @@ async def test_async_callable_instance_returns_structured_content() -> None:
     registry.register_tool(AsyncCount(), name="t")
     server = MCPServer(registry=registry)
 
-    listed = await _handle(server, "tools/list", {}, "2026-07-28")
-    result = await _handle(server, "tools/call", {"name": "t", "arguments": {"x": 1}}, "2026-07-28")
+    listed = await request_result(server, "tools/list", {}, "2026-07-28")
+    result = await request_result(server, "tools/call", {"name": "t", "arguments": {"x": 1}}, "2026-07-28")
 
     assert listed["tools"][0]["outputSchema"] == {"type": "integer"}
     assert (result["content"], result["structuredContent"], result["isError"]) == (
@@ -616,7 +612,7 @@ async def test_resource_whose_function_and_uri_match(fn: Callable[..., Any], uri
     registry.register_resource(fn, uri=uri, name="r")
     server = MCPServer(registry=registry)
 
-    result = await _handle(server, "resources/read", {"uri": read}, version)
+    result = await request_result(server, "resources/read", {"uri": read}, version)
 
     assert [c["text"] for c in result["contents"]] == ["a!"]
 
@@ -644,8 +640,8 @@ async def test_partial_as_call_follows_python(version: str) -> None:
     registry.register_tool(PartialCall(), name="t")
     server = MCPServer(registry=registry)
 
-    listed = await _handle(server, "tools/list", {}, version)
-    result = await _handle(server, "tools/call", {"name": "t", "arguments": {"x": "a"}}, version)
+    listed = await request_result(server, "tools/list", {}, version)
+    result = await request_result(server, "tools/call", {"name": "t", "arguments": {"x": "a"}}, version)
 
     expected = ({}, "instance!") if sys.version_info >= (3, 14) else ({"x": {"title": "X"}}, "a!")
     assert (listed["tools"][0]["inputSchema"]["properties"], result["content"][0]["text"]) == expected
@@ -708,7 +704,7 @@ async def test_wrapper_with_its_own_signature_as_resource(version: str) -> None:
     registry.register_resource(injects_db_with_signature, uri="r://{user_id}", name="r")
     server = MCPServer(registry=registry)
 
-    result = await _handle(server, "resources/read", {"uri": "r://u1"}, version)
+    result = await request_result(server, "resources/read", {"uri": "r://u1"}, version)
 
     assert [c["text"] for c in result["contents"]] == ["u1@DB"]
 
@@ -760,8 +756,8 @@ async def test_generator_annotation_decides_output_schema(fn: Callable[..., Any]
     registry.register_tool(fn, name="t")
     server = MCPServer(registry=registry)
 
-    listed = await _handle(server, "tools/list", {}, "2026-07-28")
-    result = await _handle(server, "tools/call", {"name": "t", "arguments": {"x": 1}}, "2026-07-28")
+    listed = await request_result(server, "tools/list", {}, "2026-07-28")
+    result = await request_result(server, "tools/call", {"name": "t", "arguments": {"x": 1}}, "2026-07-28")
 
     if has_schema:
         assert listed["tools"][0]["outputSchema"] == {"type": "array", "items": {"type": "integer"}}

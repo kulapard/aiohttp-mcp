@@ -149,8 +149,7 @@ class MCPServer:
         params = request.params or {}
 
         if method == "initialize":
-            result, _ = self._handle_initialize(params)
-            return JSONRPCResponse(id=request_id, result=result)
+            return JSONRPCResponse(id=request_id, result=self._handle_initialize(params))
 
         # 2026-07-28 removes logging/setLevel: a request asks for its own log level in _meta
         if method == "logging/setLevel" and not VERSION_RULES[served_version].request_log_level:
@@ -237,8 +236,8 @@ class MCPServer:
             result.setdefault("cacheScope", "private")
         return result
 
-    def _handle_initialize(self, params: dict[str, Any]) -> tuple[dict[str, Any], str]:
-        """Handle the initialize request. Returns (result_dict, negotiated_version)."""
+    def _handle_initialize(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Handle the initialize request."""
         client_version = params.get("protocolVersion", LATEST_PROTOCOL_VERSION)
 
         # initialize agrees only on a legacy version: 2026-07-28 has no handshake
@@ -268,7 +267,7 @@ class MCPServer:
         result_dict = result.model_dump(by_alias=True, exclude_none=True)
         result_dict["serverInfo"] = self._server_info_dict(negotiated_version)
 
-        return result_dict, negotiated_version
+        return result_dict
 
     async def _handle_discover(self, params: dict[str, Any], version: str) -> dict[str, Any]:
         """Handle a 2026-07-28 ``server/discover`` request."""
