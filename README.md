@@ -709,11 +709,14 @@ Runs the tests, then fails if a function of `aiohttp_mcp/` has a CRAP score of 8
 
 ### Checking the Tests with Mutants
 
-```bash
-make mutation
-```
+CI runs `make mutation` on pull requests; you do not need to run it before you push. It changes one thing at a time in the functions that differ from `origin/master`, in the modules listed under `only_mutate` in `pyproject.toml`, and fails if the tests do not notice a change. On master CI runs `make mutation-all`, which covers every function of these modules.
 
-Changes one thing at a time in the functions that differ from `origin/master`, in the modules listed under `only_mutate` in `pyproject.toml`, and fails if the tests do not notice a change. CI runs the same check on pull requests, and `make mutation-all`, which covers every function of these modules, on master. `uv run mutmut show <mutant>` prints the change of a mutant it names.
+If the check names mutants, run those and look at the change of each:
+
+```bash
+uv run mutmut run <mutant>...
+uv run mutmut show <mutant>
+```
 
 ### Linting
 

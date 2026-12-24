@@ -47,7 +47,7 @@ Review the code changes on branch `{{BRANCH}}` and improve code clarity, consist
 If you find improvements to make:
 
 1. Make the changes directly on this branch
-2. Run `make lint` (ruff, mypy, ty), `make crap` (the full test suite and the CRAP score) and `make mutation` (the mutation gate), and fix what they report until they pass. The hooks of `make lint` fix some files in place and then fail: run it again
+2. Run `make lint` (ruff, mypy, ty) and `make crap` (the full test suite and the CRAP score), and fix what they report until they pass. Leave the mutation gate to CI. The hooks of `make lint` fix some files in place and then fail: run it again
 3. Commit describing the refinements
 
 If the code is already clean and well-structured, do nothing.
