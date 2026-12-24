@@ -233,3 +233,14 @@ def test_main(
 
     assert mutation.main() == exit_code
     assert runs == ([] if names is None else [names])
+
+
+def test_a_renamed_module_still_listed_is_refused(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    (tmp_path / "aiohttp_mcp").mkdir()
+    (tmp_path / "aiohttp_mcp/renamed.py").write_text(SOURCE, encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text(PYPROJECT, encoding="utf-8")
+    monkeypatch.setattr(mutation, "ROOT", tmp_path)
+    monkeypatch.setattr(mutation, "git", lambda command, *_: PYPROJECT if command == "show" else "abc")
+
+    with pytest.raises(SystemExit, match=f"No files for only_mutate in pyproject.toml:\n  {ORIGIN}"):
+        mutation.changed_since_base([ORIGIN])

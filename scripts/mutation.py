@@ -138,12 +138,15 @@ def changed_since_base(modules: list[str]) -> set[str] | None:
         report("The settings or the release of mutmut changed: every mutant runs")
         return None
     tracked = set(git("ls-tree", "-r", "--name-only", base).splitlines())
+    paths = [file.relative_to(ROOT).as_posix() for file in sorted((ROOT / "aiohttp_mcp").rglob("*.py"))]
+    # A renamed module has no changed functions under its old name, and without mutmut no verdict would miss it
+    if missing := [module for module in modules if not any(fnmatch(path, module) for path in paths)]:
+        raise SystemExit("No files for only_mutate in pyproject.toml:\n" + "\n".join(f"  {m}" for m in missing))
     changed: set[str] = set()
-    for file in sorted((ROOT / "aiohttp_mcp").rglob("*.py")):
-        path = file.relative_to(ROOT).as_posix()
+    for path in paths:
         if any(fnmatch(path, module) for module in modules):
             before = git("show", f"{base}:{path}") if path in tracked else ""
-            changed |= changed_functions(path, before, file.read_text(encoding="utf-8"))
+            changed |= changed_functions(path, before, (ROOT / path).read_text(encoding="utf-8"))
     return changed
 
 
