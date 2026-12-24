@@ -153,25 +153,13 @@ def _extract_uri_params(uri_template: str) -> list[str]:
     return _URI_PARAM_RE.findall(uri_template)
 
 
-def _is_uri_template(uri: str) -> bool:
-    return bool(_URI_PARAM_RE.search(uri))
-
-
 def _match_uri(uri_template: str, uri: str) -> dict[str, str] | None:
     """Match a URI against a template, returning extracted params or None."""
-    regex_parts = []
-    last_end = 0
-    for m in _URI_PARAM_RE.finditer(uri_template):
-        regex_parts.append(re.escape(uri_template[last_end : m.start()]))
-        regex_parts.append(f"(?P<{m.group(1)}>[^/]+)")
-        last_end = m.end()
-    regex_parts.append(re.escape(uri_template[last_end:]))
-    full_pattern = "^" + "".join(regex_parts) + "$"
-
-    match = re.match(full_pattern, uri)
-    if match:
-        return match.groupdict()
-    return None
+    # split() alternates the text between parameters with their names: ['data://', 'org', '/', 'repo', '']
+    parts = _URI_PARAM_RE.split(uri_template)
+    pattern = "".join(f"(?P<{part}>[^/]+)" if i % 2 else re.escape(part) for i, part in enumerate(parts))
+    match = re.fullmatch(pattern, uri)
+    return match.groupdict() if match else None
 
 
 # ---------------------------------------------------------------------------
@@ -210,13 +198,11 @@ class Registry:
         tool_name = name or get_fn_name(fn)
         label = f"Tool {tool_name!r}"
         signature = resolved_signature(fn, label)
-        _check_callable(signature, label, variadic=False)
+        _check_callable(signature, label)
         tool_description = description or fn.__doc__ or ""
 
         ctx_kwarg = find_context_kwarg(signature)
-        skip_names = (ctx_kwarg,) if ctx_kwarg else ()
-
-        contract = Contract.of(fn, signature, label, skip_names=skip_names)
+        contract = Contract.of(fn, signature, label, skip_names=(ctx_kwarg,))
         refuse_x_mcp_header(contract.input_schema, get_fn_name(fn))
 
         if tool_name in self._tools and self._warn_on_duplicate_tools:
@@ -308,8 +294,8 @@ class Registry:
         signature = resolved_signature(fn, label)
         _check_callable(signature, label, variadic=True)
         resource_name = name or get_fn_name(fn)
-        is_template = _is_uri_template(uri)
-        uri_params = _extract_uri_params(uri) if is_template else []
+        uri_params = _extract_uri_params(uri)
+        is_template = bool(uri_params)
         ctx_kwarg = find_context_kwarg(signature)
         _check_uri_parameters(signature, label, uri_params, ctx_kwarg)
         # A parameter the URI does not name keeps its default
@@ -422,9 +408,7 @@ class Registry:
         signature = resolved_signature(fn, label)
         _check_callable(signature, label, variadic=True)
         ctx_kwarg = find_context_kwarg(signature)
-        contract = Contract.of(
-            fn, signature, label, (ctx_kwarg,) if ctx_kwarg else (), ready=(PromptMessage, GetPromptResult)
-        )
+        contract = Contract.of(fn, signature, label, (ctx_kwarg,), ready=(PromptMessage, GetPromptResult))
         _check_argument_names(contract, [p for p in signature.parameters.values() if p.name != ctx_kwarg], label)
 
         if prompt_name in self._prompts and self._warn_on_duplicate_prompts:
@@ -533,7 +517,7 @@ def _problems(error: ValidationError) -> str:
     return "; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in error.errors())
 
 
-def _check_callable(signature: inspect.Signature, label: str, *, variadic: bool) -> None:
+def _check_callable(signature: inspect.Signature, label: str, *, variadic: bool = False) -> None:
     """Raise ``InvalidSignature`` for a callable with ``signature`` that would register and then fail or answer wrongly.
 
     A positional-only parameter has a name the call cannot take: a tool's input schema or a resource template's

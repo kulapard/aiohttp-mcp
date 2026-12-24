@@ -91,14 +91,14 @@ class Contract:
         fn: Callable[..., Any],
         signature: inspect.Signature,
         label: str,
-        skip_names: Sequence[str] = (),
+        skip_names: Sequence[str | None] = (),
         ready: tuple[type, ...] = (),
     ) -> "Contract":
         """The contract of ``fn`` with ``signature``, resolved (``resolved_signature``).
 
         ``label`` names what is registered in a refusal, as ``Tool 'name'``. ``skip_names`` are parameters a client
-        does not pass, such as the ``Context``. ``ready`` are types that go out as they are, next to content blocks:
-        the messages of a prompt.
+        does not pass, such as the ``Context``; None, for a function without one, names no parameter. ``ready`` are
+        types that go out as they are, next to content blocks: the messages of a prompt.
         """
         try:
             arg_model = _argument_model(fn, signature, label, skip_names)
@@ -398,7 +398,7 @@ def _core_followed(
 
 
 def _argument_model(
-    fn: Callable[..., Any], signature: inspect.Signature, label: str, skip_names: Sequence[str]
+    fn: Callable[..., Any], signature: inspect.Signature, label: str, skip_names: Sequence[str | None]
 ) -> type[ArgModelBase]:
     """The pydantic model of the parameters of ``fn``, without ``skip_names``."""
     fields: dict[str, Any] = {}

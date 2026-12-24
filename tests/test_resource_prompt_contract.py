@@ -204,9 +204,23 @@ def test_parameter_with_an_alias_is_refused(options: dict[str, Any]) -> None:
     fn.__annotations__["x"] = Annotated[int, Field(**options)]
     registry = Registry()
 
-    with pytest.raises(InvalidSignature, match="parameter x has an alias"):
+    with pytest.raises(InvalidSignature, match=r"^Resource 'r://\{x\}' parameter x has an alias"):
         registry.register_resource(fn, uri="r://{x}")
-    with pytest.raises(InvalidSignature, match="parameter x has an alias"):
+    with pytest.raises(InvalidSignature, match=r"^Prompt 'p' parameter x has an alias"):
+        registry.register_prompt(fn, name="p")
+
+
+def test_parameter_starting_with_an_underscore_is_refused_with_the_function_name() -> None:
+    def fn(_x: int) -> int:
+        return _x
+
+    registry = Registry()
+
+    with pytest.raises(InvalidSignature, match=r"^Parameter _x of fn cannot start with '_'$"):
+        registry.register_tool(fn, name="t")
+    with pytest.raises(InvalidSignature, match=r"^Parameter _x of fn cannot start with '_'$"):
+        registry.register_resource(fn, uri="r://{_x}")
+    with pytest.raises(InvalidSignature, match=r"^Parameter _x of fn cannot start with '_'$"):
         registry.register_prompt(fn, name="p")
 
 
