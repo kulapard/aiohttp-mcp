@@ -158,7 +158,8 @@ def _match_uri(uri_template: str, uri: str) -> dict[str, str] | None:
     # split() alternates the text between parameters with their names: ['data://', 'org', '/', 'repo', '']
     parts = _URI_PARAM_RE.split(uri_template)
     pattern = "".join(f"(?P<{part}>[^/]+)" if i % 2 else re.escape(part) for i, part in enumerate(parts))
-    match = re.fullmatch(pattern, uri)
+    # Not fullmatch: "$" also matches before a final newline, which decides the template for a URI that ends in one
+    match = re.match(pattern + "$", uri)
     return match.groupdict() if match else None
 
 

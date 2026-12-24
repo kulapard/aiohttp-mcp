@@ -247,6 +247,20 @@ async def test_read_resource_passes_a_template_that_does_not_match(registry: Reg
     assert contents.text == "item-x"
 
 
+async def test_read_resource_template_matches_before_a_final_newline(registry: Registry) -> None:
+    def json_item(name: str) -> str:
+        return f"json-{name}"
+
+    def item(name: str) -> str:
+        return f"item-{name}"
+
+    registry.register_resource(json_item, uri="data://items/{name}.json")
+    registry.register_resource(item, uri="data://items/{name}")
+    [contents] = await registry.read_resource("data://items/book.json\n")
+    assert isinstance(contents, TextResourceContents)
+    assert contents.text == "json-book"
+
+
 async def test_read_unknown_resource_raises(registry: Registry) -> None:
     with pytest.raises(ValueError, match="Unknown resource"):
         await registry.read_resource("res://nonexistent")
