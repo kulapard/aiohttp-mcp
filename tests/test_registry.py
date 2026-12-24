@@ -10,10 +10,12 @@ from aiohttp_mcp.protocol.context import Context
 from aiohttp_mcp.protocol.contract import ArgModelBase
 from aiohttp_mcp.protocol.func_metadata import InvalidSignature
 from aiohttp_mcp.protocol.models import (
+    Annotations,
     GetPromptResult,
     PromptMessage,
     TextContent,
     TextResourceContents,
+    ToolAnnotations,
 )
 from aiohttp_mcp.protocol.registry import (
     PromptArgumentError,
@@ -91,6 +93,20 @@ async def test_list_tools_does_not_rebuild_the_input_schema(
     assert listed.inputSchema["properties"] == {"x": {"title": "X", "type": "integer"}}
 
 
+async def test_list_tools_carries_the_annotations(registry: Registry) -> None:
+    def tool(x: int) -> str:
+        return str(x)
+
+    registry.register_tool(tool, annotations=ToolAnnotations(readOnlyHint=True))
+    [listed] = await registry.list_tools()
+    assert (listed.description, listed.annotations) == ("", ToolAnnotations(readOnlyHint=True))
+
+
+def test_remove_unknown_tool_raises(registry: Registry) -> None:
+    with pytest.raises(ValueError, match=r"^Unknown tool: missing$"):
+        registry.remove_tool("missing")
+
+
 async def test_call_sync_tool(registry: Registry) -> None:
     def sync_tool(x: int) -> str:
         return f"result-{x}"
@@ -144,10 +160,44 @@ async def test_register_duplicate_resource_warns(registry: Registry, caplog: pyt
     async def res_fn() -> str:
         return "data"
 
-    registry.register_resource(res_fn, uri="res://dup")
     with caplog.at_level(logging.WARNING):
         registry.register_resource(res_fn, uri="res://dup")
-    assert "already registered" in caplog.text
+        assert caplog.messages == []
+        registry.register_resource(res_fn, uri="res://dup")
+    assert caplog.messages == ["Resource 'res://dup' is already registered, overwriting"]
+
+
+async def test_list_resources_carries_what_was_registered(registry: Registry) -> None:
+    def documented(x: str = "") -> str:
+        """From the docstring."""
+        return x
+
+    def undocumented(x: str = "") -> str:
+        return x
+
+    annotations = Annotations(audience=["user"], priority=0.5)
+    registry.register_resource(documented, uri="res://doc", mime_type="text/plain", annotations=annotations)
+    registry.register_resource(undocumented, uri="res://described", description="Given")
+    registry.register_resource(undocumented, uri="res://bare")
+    registry.register_resource(documented, uri="res://{x}", mime_type="text/csv", annotations=annotations)
+    registry.register_resource(undocumented, uri="res://described/{x}", description="Given")
+    registry.register_resource(undocumented, uri="res://bare/{x}")
+
+    listed = [(str(r.uri), r.description, r.mimeType, r.annotations) for r in await registry.list_resources()]
+    templates = [
+        (t.uriTemplate, t.description, t.mimeType, t.annotations) for t in await registry.list_resource_templates()
+    ]
+
+    assert listed == [
+        ("res://doc", "From the docstring.", "text/plain", annotations),
+        ("res://described", "Given", None, None),
+        ("res://bare", "", None, None),
+    ]
+    assert templates == [
+        ("res://{x}", "From the docstring.", "text/csv", annotations),
+        ("res://described/{x}", "Given", None, None),
+        ("res://bare/{x}", "", None, None),
+    ]
 
 
 async def test_sync_resource_call(registry: Registry) -> None:
@@ -184,6 +234,31 @@ async def test_resource_template_matching(registry: Registry) -> None:
     contents = list(result)
     assert isinstance(contents[0], TextResourceContents)
     assert contents[0].text == "hello-world"
+
+
+async def test_read_resource_passes_a_template_that_does_not_match(registry: Registry) -> None:
+    def item(name: str) -> str:
+        return f"item-{name}"
+
+    registry.register_resource(item, uri="other://{name}")
+    registry.register_resource(item, uri="data://{name}")
+    [contents] = await registry.read_resource("data://x")
+    assert isinstance(contents, TextResourceContents)
+    assert contents.text == "item-x"
+
+
+async def test_read_resource_template_matches_before_a_final_newline(registry: Registry) -> None:
+    def json_item(name: str) -> str:
+        return f"json-{name}"
+
+    def item(name: str) -> str:
+        return f"item-{name}"
+
+    registry.register_resource(json_item, uri="data://items/{name}.json")
+    registry.register_resource(item, uri="data://items/{name}")
+    [contents] = await registry.read_resource("data://items/book.json\n")
+    assert isinstance(contents, TextResourceContents)
+    assert contents.text == "json-book"
 
 
 async def test_read_unknown_resource_raises(registry: Registry) -> None:
@@ -293,6 +368,28 @@ async def test_get_prompt_names_every_missing_argument(registry: Registry) -> No
     registry.register_prompt(p)
     with pytest.raises(PromptArgumentError, match=r"^Missing required argument for prompt 'p': x, y, k$"):
         await registry.get_prompt("p", {})
+
+
+async def test_list_prompts_of_a_prompt_without_parameters_or_description(registry: Registry) -> None:
+    def bare() -> str:
+        return ""
+
+    registry.register_prompt(bare)
+    [prompt] = await registry.list_prompts()
+    assert (prompt.description, prompt.arguments) == ("", None)
+
+
+async def test_get_prompt_names_each_argument_that_does_not_convert(registry: Registry) -> None:
+    def p(n: int, items: list[int]) -> str:
+        return ""
+
+    registry.register_prompt(p)
+    with pytest.raises(PromptArgumentError) as raised:
+        await registry.get_prompt("p", {"n": "x", "items": '[1, "y"]'})
+    assert str(raised.value) == (
+        "Invalid argument for prompt 'p': n: Input should be a valid integer, unable to parse string as an integer; "
+        "items.1: Input should be a valid integer, unable to parse string as an integer"
+    )
 
 
 async def test_get_prompt_rejects_unexpected_argument(registry: Registry) -> None:

@@ -1382,7 +1382,7 @@ async def test_non_finite_float_without_a_return_annotation_is_a_tool_error() ->
     def ratio():  # type: ignore[no-untyped-def]
         return math.nan
 
-    with pytest.raises(ToolError, match="Failed to serialize tool output"):
+    with pytest.raises(ToolError, match=r"^Failed to serialize tool output$"):
         await mcp.call_tool("ratio", {})
 
 
