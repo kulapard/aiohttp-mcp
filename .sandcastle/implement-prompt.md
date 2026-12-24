@@ -33,7 +33,7 @@ Pick the highest-priority open issue that is not blocked by another open issue. 
 4. **Verify** — run all three, and fix what they report until they pass:
    - `make lint` — pre-commit with ruff, mypy strict, ty. Its hooks fix some files in place and then fail: run it again
    - `make crap` — the full test suite, then the CRAP score of every function (about a minute). While you work, run single files with `uv run pytest tests/test_<module>.py`
-   - `make mutation` — the mutation gate (a few minutes). `CLAUDE.md` says how to handle a surviving mutant
+   - `make mutation` — the mutation gate (up to a few minutes). Run it once, last, when the other two pass. If mutants survive, handle them as `CLAUDE.md` says, then run only those again, or all mutants of a function you edited
 5. **Commit** — make a single git commit. The message MUST:
    - Start with `RALPH:` prefix
    - Include the task completed and any PRD reference
@@ -45,7 +45,7 @@ Pick the highest-priority open issue that is not blocked by another open issue. 
 ## Rules
 
 - Work on **one issue per iteration**. Do not attempt multiple issues in a single iteration.
-- Do not commit until `make lint`, `make crap` and `make mutation` pass.
+- Do not commit until `make lint` and `make crap` pass and the mutants that `make mutation` named are handled.
 - Do not close the issue, push the branch or open a pull request. After the review, Sandcastle pushes the branch and opens the pull request.
 - Do not leave commented-out code or TODO comments in committed code.
 - If you are blocked (missing context, failing tests you cannot fix, external dependency), leave a comment on the issue and move on.
