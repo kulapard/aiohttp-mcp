@@ -168,8 +168,8 @@ jobs:
       - name: Run test
         run: pytest --ignore=tests/test_mcp_client_interop.py
 
-  # Every module on the list in pyproject.toml, not only the changed ones: a PR can weaken a test without touching the
-  # code. Over 10 minutes, split it into parallel jobs by module (#260)
+  # A PR checks the functions it changes, master every module on the list in pyproject.toml: a PR can weaken a test
+  # without touching the code, and that shows only there (#260)
   mutation:
     runs-on: ubuntu-latest
     needs:
@@ -178,6 +178,8 @@ jobs:
       - ty
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # the merge base with origin/master
       - name: Install the latest version of uv
         uses: astral-sh/setup-uv@v10.4.2
         with:
@@ -186,8 +188,8 @@ jobs:
           python-version: "3.14"
       - name: Install dependencies
         run: uv sync --all-extras
-      - name: Check that the tests notice every mutant
-        run: make mutation
+      - name: Check that the tests notice the mutants
+        run: make ${{ github.event_name == 'pull_request' && 'mutation' || 'mutation-all' }}
 
   # https://github.com/marketplace/actions/alls-green#why
   check: # This job does nothing and is only used for the branch protection
