@@ -4,11 +4,11 @@ Tests MCPServer.handle_request, which handles one JSON-RPC request and returns i
 """
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Annotated, Any
 
 import pytest
-from pydantic import AfterValidator, TypeAdapter
+from pydantic import AfterValidator, AnyUrl, TypeAdapter
 
 from aiohttp_mcp.protocol.context import Context, get_current_context
 from aiohttp_mcp.protocol.models import (
@@ -22,6 +22,8 @@ from aiohttp_mcp.protocol.models import (
     JSONRPCNotification,
     JSONRPCRequest,
     JSONRPCResponse,
+    ReadResourceContents,
+    TextResourceContents,
 )
 from aiohttp_mcp.protocol.registry import Registry, ToolError
 from aiohttp_mcp.protocol.server import MCPServer
@@ -845,6 +847,23 @@ class TestResultShapes:
 
         assert "title" not in result[field][0]
         assert [r.getMessage() for r in caplog.records] == [f"Protocol 2025-03-26: removed {field}[0].title"]
+
+    async def test_log_names_the_field_the_contents_of_a_resource_leave_out(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A registry may return contents with ``_meta``, which 2025-03-26 does not have."""
+
+        class MetaRegistry(Registry):
+            async def read_resource(self, uri: AnyUrl | str) -> Iterable[ReadResourceContents]:
+                return [TextResourceContents.model_validate({"uri": str(uri), "text": "x", "_meta": {"a": 1}})]
+
+        request = JSONRPCRequest(id=1, method="resources/read", params={"uri": "t://r"})
+
+        with caplog.at_level(logging.DEBUG, logger="aiohttp_mcp.protocol.versions"):
+            result = await _run_request(MCPServer(registry=MetaRegistry()), request, "2025-03-26")
+
+        assert result == {"contents": [{"uri": "t://r", "text": "x"}]}
+        assert [r.getMessage() for r in caplog.records] == ["Protocol 2025-03-26: removed contents[0]._meta"]
 
 
 class TestSubscriptionListen:

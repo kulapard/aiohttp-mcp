@@ -376,8 +376,7 @@ class MCPServer:
             if e.uri != uri:
                 raise
             raise _ResourceNotFoundError(e.uri, VERSION_RULES[version].unknown_resource_code) from e
-        # Nothing in the contents of a resource is removed at any version, so the path is never logged
-        return {"contents": _dump_all(contents, version, "contents")}  # pragma: no mutate
+        return {"contents": _dump_all(contents, version, "contents")}
 
     async def _call_tool(self, params: dict[str, Any], version: str) -> dict[str, Any]:
         name = params.get("name")
