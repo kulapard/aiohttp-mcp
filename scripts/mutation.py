@@ -6,9 +6,11 @@ the check, one this script does not know included, and so does a listed module w
 or mutmut could not parse it.
 
 By default only the mutants of changed functions run: those whose source differs from the merge base with
-``origin/master``, uncommitted changes included. A pull request that weakens a test without touching the code, or
-changes a constant outside a function, passes here and fails on master, where ``--all`` runs every mutant. A change of
-``[tool.mutmut]`` or of the mutmut release runs every mutant too: it can bring mutants to functions that did not change.
+``origin/master``, uncommitted changes included. If there are none, mutmut does not run, and a listed module fails only
+if it has no file. So a pull request that weakens a test without touching the code, changes a constant outside a
+function, or moves every function out of a listed module can pass here and fail on master, where ``--all`` runs every
+mutant. A change of ``[tool.mutmut]`` or of the mutmut release runs every mutant too: it can bring mutants to functions
+that did not change.
 
 Usage: ``uv run scripts/mutation.py [--all]``. ``make mutation`` and ``make mutation-all`` remove earlier results first.
 """
