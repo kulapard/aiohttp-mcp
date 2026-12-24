@@ -203,7 +203,7 @@ class Registry:
         tool_description = description or fn.__doc__ or ""
 
         ctx_kwarg = find_context_kwarg(signature)
-        contract = Contract.of(fn, signature, label, skip_names=(ctx_kwarg,))
+        contract = Contract.of(fn, signature, label, skip_names=[p for p in signature.parameters if p == ctx_kwarg])
         refuse_x_mcp_header(contract.input_schema, get_fn_name(fn))
 
         if tool_name in self._tools and self._warn_on_duplicate_tools:
@@ -409,7 +409,13 @@ class Registry:
         signature = resolved_signature(fn, label)
         _check_callable(signature, label, variadic=True)
         ctx_kwarg = find_context_kwarg(signature)
-        contract = Contract.of(fn, signature, label, (ctx_kwarg,), ready=(PromptMessage, GetPromptResult))
+        contract = Contract.of(
+            fn,
+            signature,
+            label,
+            [p for p in signature.parameters if p == ctx_kwarg],
+            ready=(PromptMessage, GetPromptResult),
+        )
         _check_argument_names(contract, [p for p in signature.parameters.values() if p.name != ctx_kwarg], label)
 
         if prompt_name in self._prompts and self._warn_on_duplicate_prompts:
