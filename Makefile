@@ -1,4 +1,4 @@
-.PHONY: install build clean publish test crap crap-check mutation lint env sandcastle
+.PHONY: install build clean publish test crap crap-check mutation mutation-all lint env sandcastle
 
 # Load environment variables from .env file if it exists
 -include .env
@@ -71,12 +71,16 @@ crap-check:
 	uv run coverage json -q -o coverage.json
 	uv run scripts/crap.py coverage.json
 
-# Run the tests on every mutant of the modules under the gate, then check that they notice each one.
+# Run the tests on the mutants of the functions changed since master, and check that they notice each one.
 # From scratch: mutmut keeps a verdict of an earlier run that a change it does not track, as in tests/utils.py, may flip
 mutation:
 	rm -rf mutants
-	uv run mutmut run
 	uv run scripts/mutation.py
+
+# The same on every mutant of the modules under the gate
+mutation-all:
+	rm -rf mutants
+	uv run scripts/mutation.py --all
 
 cov-dev:
 	@uv run pytest --cov-report=html
@@ -119,7 +123,8 @@ help:
 	@echo "  make publish    - Publish to PyPI (requires UV_PUBLISH_TOKEN in .env)"
 	@echo "  make test       - Run tests"
 	@echo "  make crap       - Run tests, then check the CRAP score of every function"
-	@echo "  make mutation   - Check that the tests notice every mutant of the modules under the gate"
+	@echo "  make mutation   - Check that the tests notice the mutants of the functions changed since master"
+	@echo "  make mutation-all - The same for every mutant of the modules under the gate"
 	@echo "  make lint       - Run linting"
 	@echo "  make format     - Format code"
 	@echo "  make sandcastle - Run agents on the open issues labelled Sandcastle"

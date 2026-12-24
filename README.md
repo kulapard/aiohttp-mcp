@@ -713,7 +713,7 @@ Runs the tests, then fails if a function of `aiohttp_mcp/` has a CRAP score of 8
 make mutation
 ```
 
-Changes one thing at a time in the modules listed under `only_mutate` in `pyproject.toml`, and fails if the tests do not notice a change. CI runs the same check. `uv run mutmut show <mutant>` prints the change of a mutant it names.
+Changes one thing at a time in the functions that differ from `origin/master`, in the modules listed under `only_mutate` in `pyproject.toml`, and fails if the tests do not notice a change. CI runs the same check on pull requests, and `make mutation-all`, which covers every function of these modules, on master. `uv run mutmut show <mutant>` prints the change of a mutant it names.
 
 ### Linting
 

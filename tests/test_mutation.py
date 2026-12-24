@@ -53,7 +53,7 @@ def test_verdict_names_a_mutant_with_any_other_outcome(outcome: str) -> None:
 
 
 def test_verdict_without_mutants() -> None:
-    assert mutation.verdict([ORIGIN], {}) == (False, "No mutants: run make mutation")
+    assert mutation.verdict([ORIGIN], {}) == (False, "No mutants: mutmut did not get to generate them")
 
 
 def test_verdict_names_a_listed_module_without_mutants() -> None:
@@ -70,3 +70,97 @@ def test_verdict_finds_the_mutants_of_a_package_and_of_a_pattern(module: str) ->
     passed, _ = mutation.verdict([module], {"aiohttp_mcp.protocol.versions.x_convert__mutmut_1": "killed"})
 
     assert passed
+
+
+def test_verdict_on_changed_functions_leaves_out_the_others() -> None:
+    longer = "aiohttp_mcp.origin.x__is_local_origin_too__mutmut_1"  # its name starts with that of FIRST
+    found = {FIRST: "killed", METHOD: "not checked", longer: "not checked"}
+
+    assert mutation.verdict([ORIGIN], found, {"aiohttp_mcp.origin.x__is_local_origin"}) == (
+        True,
+        "The tests notice all 1 mutants: 1 killed",
+    )
+
+
+def test_verdict_refuses_a_changed_function_mutmut_did_not_get_to() -> None:
+    passed, message = mutation.verdict([ORIGIN], {METHOD: "not checked"}, {"aiohttp_mcp.origin.xǁOriginCheckǁallows"})
+
+    assert not passed
+    assert METHOD in message
+
+
+def test_verdict_on_a_changed_function_without_mutants() -> None:
+    assert mutation.verdict([ORIGIN], {FIRST: "not checked"}, {"aiohttp_mcp.origin.x_plain"}) == (
+        True,
+        "The changed functions have no mutants, so mutmut found nothing to run",
+    )
+
+
+MODULE = """\
+LIMIT = 1
+
+def first(a=1):
+    def nested():
+        return a
+    return nested
+
+class Check:
+    @property
+    def size(self):
+        return 1
+
+    @size.setter
+    def size(self, value):
+        pass
+
+    async def allows(self):
+        return True  # pragma: no mutate
+"""
+CHECK_SIZE = "aiohttp_mcp.origin.xǁCheckǁsize"
+CHECK_ALLOWS = "aiohttp_mcp.origin.xǁCheckǁallows"
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "changed"),
+    [
+        pytest.param("", "", set(), id="nothing"),
+        pytest.param("LIMIT = 1\n", "LIMIT = 2\n\n\n", set(), id="constant, which also moves the functions"),
+        pytest.param("a=1", "a=2", {"aiohttp_mcp.origin.x_first"}, id="default"),
+        pytest.param("return a\n", "return -a\n", {"aiohttp_mcp.origin.x_first"}, id="nested function"),
+        pytest.param("        pass", "        self.v = value", {CHECK_SIZE}, id="setter"),
+        pytest.param("    @property\n", "", {CHECK_SIZE}, id="removed decorator"),
+        pytest.param("  # pragma: no mutate", "", {CHECK_ALLOWS}, id="removed pragma"),
+        pytest.param("def first", "def second", {"aiohttp_mcp.origin.x_second"}, id="new name"),
+    ],
+)
+def test_changed_functions(old: str, new: str, changed: set[str]) -> None:
+    assert mutation.changed_functions(ORIGIN, MODULE, MODULE.replace(old, new, 1)) == changed
+
+
+def test_every_function_of_a_new_module_is_changed() -> None:
+    path = "aiohttp_mcp/protocol/versions/__init__.py"
+
+    assert mutation.changed_functions(path, "", "def convert(): ...") == {"aiohttp_mcp.protocol.versions.x_convert"}
+
+
+PYPROJECT = """\
+[project]
+version = "1"
+[dependency-groups]
+dev = ["mutmut==3.10.0", "ruff>=0.17"]
+[tool.mutmut]
+only_mutate = ["aiohttp_mcp/origin.py"]
+"""
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "same"),
+    [
+        ('version = "1"', 'version = "2"', True),
+        ("ruff>=0.17", "ruff>=0.18", True),
+        ("mutmut==3.10.0", "mutmut==3.11.0", False),
+        ("origin.py", "app.py", False),
+    ],
+)
+def test_gate_changes_with_mutmut_only(old: str, new: str, same: bool) -> None:
+    assert (mutation.gate(PYPROJECT) == mutation.gate(PYPROJECT.replace(old, new))) is same
