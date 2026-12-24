@@ -21,7 +21,6 @@ import subprocess
 import sys
 import tomllib
 from collections import Counter
-from collections.abc import Iterator
 from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any
@@ -80,28 +79,25 @@ def verdict(modules: list[str], found: dict[str, str], functions: set[str] | Non
     )
 
 
-def functions_of(path: str, source: str) -> dict[str, list[str]]:
-    """The source of each function and method of the module at ``path``, by the name mutmut gives it.
+def functions_of(path: str, source: str) -> dict[str, str]:
+    """The source of each function mutmut can mutate in the module at ``path``, by the name mutmut gives it.
 
-    A list, since a property's getter and setter share a name. A nested function belongs to the one around it.
+    Those are the functions at the top level and the methods of the classes there. A nested function belongs to the one
+    around it. Of definitions that share a name, as overloads and properties do, the last counts: mutmut leaves out
+    functions with such decorators.
     """
     module = path.removesuffix(".py").removesuffix("/__init__").replace("/", ".")
     lines = source.split("\n")  # as ast counts them: splitlines() also breaks at a form feed or U+2028
-    found: dict[str, list[str]] = {}
-
-    def definitions(node: ast.AST, prefix: str) -> Iterator[tuple[str, ast.FunctionDef | ast.AsyncFunctionDef]]:
-        for child in ast.iter_child_nodes(node):
-            if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef):
-                yield f"{module}.{prefix}{child.name}", child
-            elif isinstance(child, ast.ClassDef):
-                yield from definitions(child, f"xǁ{child.name}ǁ")
-            else:
-                yield from definitions(child, prefix)
-
-    for name, function in definitions(ast.parse(source), "x_"):
-        # From the first decorator; whole lines, so that a comment counts: it may be "pragma: no mutate"
-        start = min([function.lineno, *(decorator.lineno for decorator in function.decorator_list)])
-        found.setdefault(name, []).append("\n".join(lines[start - 1 : function.end_lineno]))
+    found: dict[str, str] = {}
+    for statement in ast.parse(source).body:
+        prefix, body = (
+            (f"xǁ{statement.name}ǁ", statement.body) if isinstance(statement, ast.ClassDef) else ("x_", [statement])
+        )
+        for function in body:
+            if isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef):
+                # From the first decorator; whole lines, so that a comment counts: it may be "pragma: no mutate"
+                start = min([function.lineno, *(decorator.lineno for decorator in function.decorator_list)])
+                found[f"{module}.{prefix}{function.name}"] = "\n".join(lines[start - 1 : function.end_lineno])
     return found
 
 

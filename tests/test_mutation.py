@@ -112,10 +112,6 @@ class Check:
     def size(self):
         return 1
 
-    @size.setter
-    def size(self, value):
-        pass
-
     async def allows(self):
         return True  # pragma: no mutate
 """
@@ -130,7 +126,6 @@ CHECK_ALLOWS = "aiohttp_mcp.origin.xǁCheckǁallows"
         pytest.param("LIMIT = 1\n", "LIMIT = 2\n\n\n", set(), id="constant, which also moves the functions"),
         pytest.param("a=1", "a=2", {"aiohttp_mcp.origin.x_first"}, id="default"),
         pytest.param("return a\n", "return -a\n", {"aiohttp_mcp.origin.x_first"}, id="nested function"),
-        pytest.param("        pass", "        self.v = value", {CHECK_SIZE}, id="setter"),
         pytest.param("    @property\n", "", {CHECK_SIZE}, id="removed decorator"),
         pytest.param("  # pragma: no mutate", "", {CHECK_ALLOWS}, id="removed pragma"),
         pytest.param("LIMIT = 1", "# \f \u2028\nLIMIT = 1", set(), id="characters only splitlines() breaks at"),
@@ -243,4 +238,12 @@ def test_a_renamed_module_still_listed_is_refused(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(mutation, "git", lambda command, *_: PYPROJECT if command == "show" else "abc")
 
     with pytest.raises(SystemExit, match=f"No files for only_mutate in pyproject.toml:\n  {ORIGIN}"):
+        mutation.changed_since_base([ORIGIN])
+
+
+def test_a_missing_base_is_refused(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "--quiet", str(tmp_path)], check=True)
+    monkeypatch.setattr(mutation, "ROOT", tmp_path)
+
+    with pytest.raises(SystemExit, match=r"git merge-base origin/master HEAD failed: .*origin/master"):
         mutation.changed_since_base([ORIGIN])
