@@ -3,6 +3,9 @@
 Nothing here runs mutmut, which ``test-floors`` does not install.
 """
 
+import subprocess
+from pathlib import Path
+
 import mutation  # scripts/ is on the path: pythonpath in [tool.pytest.ini_options]
 import pytest
 
@@ -130,6 +133,7 @@ CHECK_ALLOWS = "aiohttp_mcp.origin.xǁCheckǁallows"
         pytest.param("        pass", "        self.v = value", {CHECK_SIZE}, id="setter"),
         pytest.param("    @property\n", "", {CHECK_SIZE}, id="removed decorator"),
         pytest.param("  # pragma: no mutate", "", {CHECK_ALLOWS}, id="removed pragma"),
+        pytest.param("LIMIT = 1", "# \f \u2028\nLIMIT = 1", set(), id="characters only splitlines() breaks at"),
         pytest.param("def first", "def second", {"aiohttp_mcp.origin.x_second"}, id="new name"),
     ],
 )
@@ -164,3 +168,68 @@ only_mutate = ["aiohttp_mcp/origin.py"]
 )
 def test_gate_changes_with_mutmut_only(old: str, new: str, same: bool) -> None:
     assert (mutation.gate(PYPROJECT) == mutation.gate(PYPROJECT.replace(old, new))) is same
+
+
+def test_a_change_below_a_form_feed_is_seen() -> None:
+    before = "# \f\ndef first():\n    return 1\n"
+
+    assert mutation.changed_functions(ORIGIN, before, before.replace("1", "2")) == {"aiohttp_mcp.origin.x_first"}
+
+
+SOURCE = "def first(): ...\n"
+FIRST_PATTERN = "aiohttp_mcp.origin.x_first__mutmut_*"
+KILLED = "aiohttp_mcp.origin.x_first__mutmut_1: killed\n"
+OTHER = "aiohttp_mcp.origin.x_other__mutmut_1: not checked\n"
+
+
+@pytest.mark.parametrize(
+    ("args", "source", "pyproject", "run", "results", "names", "exit_code"),
+    [
+        pytest.param([], SOURCE, PYPROJECT, (0, ""), "", None, 0, id="nothing changed"),
+        pytest.param([], SOURCE + "#\ndef first(): 1", PYPROJECT, (0, ""), KILLED, [FIRST_PATTERN], 0, id="killed"),
+        pytest.param([], "def first(): 1", PYPROJECT, (1, "boom"), KILLED, [FIRST_PATTERN], 1, id="failed run"),
+        pytest.param(
+            [], "def first(): 1", PYPROJECT, (1, mutation.NOTHING_MATCHES), OTHER, [FIRST_PATTERN], 0, id="no mutants"
+        ),
+        pytest.param(
+            [], "def first(): 1", PYPROJECT, (-9, ""), OTHER, [FIRST_PATTERN], 1, id="no mutants, interrupted run"
+        ),
+        pytest.param([], SOURCE, PYPROJECT.replace("3.10", "3.11"), (0, ""), KILLED, [], 0, id="another mutmut"),
+        pytest.param(["--all"], SOURCE, PYPROJECT, (0, ""), KILLED, [], 0, id="all"),
+        pytest.param(["--all"], SOURCE, PYPROJECT, (0, ""), OTHER, [], 1, id="all, one not checked"),
+    ],
+)
+def test_main(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    args: list[str],
+    source: str,
+    pyproject: str,
+    run: tuple[int, str],
+    results: str,
+    names: list[str] | None,
+    exit_code: int,
+) -> None:
+    """``names`` are the patterns ``mutmut run`` gets, none for every mutant; None if it does not run."""
+    (tmp_path / "aiohttp_mcp").mkdir()
+    (tmp_path / ORIGIN).write_text(source, encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text(pyproject, encoding="utf-8")
+    base = {"pyproject.toml": PYPROJECT, ORIGIN: SOURCE}
+    runs: list[list[str]] = []
+
+    def git(command: str, *rest: str) -> str:
+        return {"merge-base": "abc\n", "ls-tree": "\n".join(base)}.get(command) or base[rest[0].removeprefix("abc:")]
+
+    def mutmut(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        if "results" in command:
+            return subprocess.CompletedProcess(command, 0, stdout=results)
+        runs.append(command[len(mutation.MUTMUT) + 1 :])
+        return subprocess.CompletedProcess(command, run[0], stderr=run[1])
+
+    monkeypatch.setattr(mutation, "ROOT", tmp_path)
+    monkeypatch.setattr(mutation, "git", git)
+    monkeypatch.setattr(subprocess, "run", mutmut)
+    monkeypatch.setattr("sys.argv", ["mutation.py", *args])
+
+    assert mutation.main() == exit_code
+    assert runs == ([] if names is None else [names])

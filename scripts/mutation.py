@@ -29,6 +29,8 @@ PASSED = frozenset({"killed", "timeout"})
 ROOT = Path(__file__).resolve().parent.parent
 BASE = "origin/master"
 MUTMUT = ["uv", "run", "mutmut"]
+# What mutmut 3.10.0 fails with when no mutant has a name it was given
+NOTHING_MATCHES = "AssertionError: Filtered for specific mutants, but nothing matches"
 
 
 def outcomes(results: str) -> dict[str, str]:
@@ -82,7 +84,7 @@ def functions_of(path: str, source: str) -> dict[str, list[str]]:
     A list, since a property's getter and setter share a name. A nested function belongs to the one around it.
     """
     module = path.removesuffix(".py").removesuffix("/__init__").replace("/", ".")
-    lines = source.splitlines()
+    lines = source.split("\n")  # as ast counts them: splitlines() also breaks at a form feed or U+2028
     found: dict[str, list[str]] = {}
 
     def definitions(node: ast.AST, prefix: str) -> Iterator[tuple[str, ast.FunctionDef | ast.AsyncFunctionDef]]:
@@ -158,15 +160,23 @@ def main() -> int:
         if not functions:
             return 0
 
-    # Its exit code does not matter: a run that failed leaves mutants "not checked", which the verdict refuses. It also
-    # fails when no mutant matches, as for a changed function that has none
-    subprocess.run([*MUTMUT, "run", *(f"{name}__mutmut_*" for name in sorted(functions or ()))], cwd=ROOT)
+    run = subprocess.run(
+        [*MUTMUT, "run", *(f"{name}__mutmut_*" for name in sorted(functions or ()))],
+        cwd=ROOT,
+        check=False,
+        stderr=subprocess.PIPE,
+        encoding="utf-8",
+    )
+    # A changed function may have no mutants. Any other failure is one, whatever the outcomes it left
+    failed = run.returncode != 0 and not (functions and NOTHING_MATCHES in run.stderr)
+    if failed:
+        sys.stderr.write(f"{run.stderr}mutmut run failed with exit code {run.returncode}\n")
     results = subprocess.run(
         [*MUTMUT, "results", "--all", "true"], cwd=ROOT, check=True, stdout=subprocess.PIPE, encoding="utf-8"
     )
     passed, message = verdict(modules, outcomes(results.stdout), functions)
     (sys.stdout if passed else sys.stderr).write(message + "\n")
-    return 0 if passed else 1
+    return 0 if passed and not failed else 1
 
 
 if __name__ == "__main__":
