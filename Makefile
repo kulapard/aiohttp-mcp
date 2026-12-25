@@ -77,7 +77,7 @@ mutation:
 	rm -rf mutants
 	uv run scripts/mutation.py
 
-# The same on every mutant of the modules under the gate
+# The same on every mutant of the package
 mutation-all:
 	rm -rf mutants
 	uv run scripts/mutation.py --all
@@ -124,7 +124,7 @@ help:
 	@echo "  make test       - Run tests"
 	@echo "  make crap       - Run tests, then check the CRAP score of every function"
 	@echo "  make mutation   - Check that the tests notice the mutants of the functions changed since master"
-	@echo "  make mutation-all - The same for every mutant of the modules under the gate"
+	@echo "  make mutation-all - The same for every mutant of the package"
 	@echo "  make lint       - Run linting"
 	@echo "  make format     - Format code"
 	@echo "  make sandcastle - Run agents on the open issues labelled Sandcastle"

@@ -173,6 +173,22 @@ async def test_add_tool() -> None:
     assert len(result) == 1
 
 
+class Forecast:
+    def __call__(self) -> str:
+        return "sunny"
+
+    def tomorrow(self) -> str:
+        return "rain"
+
+
+async def test_default_name_of_a_callable_that_is_not_a_function() -> None:
+    mcp = AiohttpMCP()
+    mcp.add_tool(Forecast())
+    mcp.add_tool(Forecast().tomorrow)
+
+    assert [tool.name for tool in await mcp.list_tools()] == ["Forecast", "tomorrow"]
+
+
 async def test_remove_tool() -> None:
     mcp = AiohttpMCP()
 
@@ -194,11 +210,13 @@ async def test_tool_with_enhanced_parameters() -> None:
     mcp = AiohttpMCP()
 
     icon = Icon(src="https://example.com/icon.png")
+    annotations = ToolAnnotations(readOnlyHint=True)
 
     @mcp.tool(
         name="enhanced_tool",
         title="Enhanced Tool",
         description="Tool with extra parameters",
+        annotations=annotations,
         icons=[icon],
     )
     def enhanced_tool(value: int) -> int:
@@ -210,6 +228,8 @@ async def test_tool_with_enhanced_parameters() -> None:
     tool = tools[0]
     assert tool.name == "enhanced_tool"
     assert tool.title == "Enhanced Tool"
+    assert tool.annotations == annotations
+    assert tool.icons == [icon]
 
 
 async def test_resource_with_enhanced_parameters() -> None:
@@ -392,6 +412,25 @@ def test_version_that_is_not_a_string_raises_at_construction() -> None:
     version: Any = None
     with pytest.raises(ValidationError, match="version"):
         AiohttpMCP(version=version)
+
+
+def test_defaults_warn_of_duplicates_and_leave_the_log_level(caplog: pytest.LogCaptureFixture) -> None:
+    def forecast() -> str:
+        return "sunny"
+
+    with caplog.at_level(logging.WARNING, logger="aiohttp_mcp"):
+        mcp = AiohttpMCP()
+        assert logging.getLogger("aiohttp_mcp").level == logging.WARNING
+        for _ in range(2):
+            mcp.add_tool(forecast)
+            mcp.add_resource(forecast, "weather://forecast")
+            mcp.add_prompt(forecast)
+
+    assert caplog.messages == [
+        "Tool 'forecast' is already registered, overwriting",
+        "Resource 'weather://forecast' is already registered, overwriting",
+        "Prompt 'forecast' is already registered, overwriting",
+    ]
 
 
 @pytest.mark.parametrize(

@@ -3,7 +3,9 @@
 Nothing here runs mutmut, which ``test-floors`` does not install.
 """
 
+import os
 import subprocess
+import sys
 from pathlib import Path
 
 import mutation  # scripts/ is on the path: pythonpath in [tool.pytest.ini_options]
@@ -27,7 +29,7 @@ def test_outcomes_refuse_another_line(line: str) -> None:
 
 
 def test_verdict_killed_and_timeout_pass() -> None:
-    assert mutation.verdict([ORIGIN], {FIRST: "timeout", METHOD: "killed"}) == (
+    assert mutation.verdict({FIRST: "timeout", METHOD: "killed"}) == (
         True,
         "The tests notice all 2 mutants: 1 killed, 1 timeout",
     )
@@ -49,51 +51,35 @@ def test_verdict_killed_and_timeout_pass() -> None:
     ],
 )
 def test_verdict_names_a_mutant_with_any_other_outcome(outcome: str) -> None:
-    assert mutation.verdict([ORIGIN], {FIRST: "killed", METHOD: outcome}) == (
+    assert mutation.verdict({FIRST: "killed", METHOD: outcome}) == (
         False,
         f"Mutants the tests do not notice (uv run mutmut show <mutant>):\n  {METHOD}: {outcome}",
     )
 
 
 def test_verdict_without_mutants() -> None:
-    assert mutation.verdict([ORIGIN], {}) == (False, "No mutants: mutmut did not get to generate them")
-
-
-def test_verdict_names_a_listed_module_without_mutants() -> None:
-    modules = [ORIGIN, "aiohttp_mcp/renamed.py", "aiohttp_mcp/protocol/*"]
-
-    assert mutation.verdict(modules, {FIRST: "killed"}) == (
-        False,
-        "No mutants in:\n  aiohttp_mcp/renamed.py\n  aiohttp_mcp/protocol/*",
-    )
-
-
-@pytest.mark.parametrize("module", ["aiohttp_mcp/protocol/versions/__init__.py", "aiohttp_mcp/protocol/*"])
-def test_verdict_finds_the_mutants_of_a_package_and_of_a_pattern(module: str) -> None:
-    passed, _ = mutation.verdict([module], {"aiohttp_mcp.protocol.versions.x_convert__mutmut_1": "killed"})
-
-    assert passed
+    assert mutation.verdict({}) == (False, "No mutants: mutmut did not get to generate them")
 
 
 def test_verdict_on_changed_functions_leaves_out_the_others() -> None:
     longer = "aiohttp_mcp.origin.x__is_local_origin_too__mutmut_1"  # its name starts with that of FIRST
     found = {FIRST: "killed", METHOD: "not checked", longer: "not checked"}
 
-    assert mutation.verdict([ORIGIN], found, {"aiohttp_mcp.origin.x__is_local_origin"}) == (
+    assert mutation.verdict(found, {"aiohttp_mcp.origin.x__is_local_origin"}) == (
         True,
         "The tests notice all 1 mutants: 1 killed",
     )
 
 
 def test_verdict_refuses_a_changed_function_mutmut_did_not_get_to() -> None:
-    passed, message = mutation.verdict([ORIGIN], {METHOD: "not checked"}, {"aiohttp_mcp.origin.xǁOriginCheckǁallows"})
+    passed, message = mutation.verdict({METHOD: "not checked"}, {"aiohttp_mcp.origin.xǁOriginCheckǁallows"})
 
     assert not passed
     assert METHOD in message
 
 
 def test_verdict_on_a_changed_function_without_mutants() -> None:
-    assert mutation.verdict([ORIGIN], {FIRST: "not checked"}, {"aiohttp_mcp.origin.x_plain"}) == (
+    assert mutation.verdict({FIRST: "not checked"}, {"aiohttp_mcp.origin.x_plain"}) == (
         True,
         "The changed functions have no mutants, so mutmut found nothing to run",
     )
@@ -148,7 +134,7 @@ version = "1"
 [dependency-groups]
 dev = ["mutmut==3.10.0", "ruff>=0.17"]
 [tool.mutmut]
-only_mutate = ["aiohttp_mcp/origin.py"]
+pytest_add_cli_args = ["--no-cov"]
 """
 
 
@@ -158,7 +144,7 @@ only_mutate = ["aiohttp_mcp/origin.py"]
         ('version = "1"', 'version = "2"', True),
         ("ruff>=0.17", "ruff>=0.18", True),
         ("mutmut==3.10.0", "mutmut==3.11.0", False),
-        ("origin.py", "app.py", False),
+        ("--no-cov", "--quiet", False),
     ],
 )
 def test_gate_changes_with_mutmut_only(old: str, new: str, same: bool) -> None:
@@ -192,6 +178,7 @@ OTHER = "aiohttp_mcp.origin.x_other__mutmut_1: not checked\n"
         pytest.param([], SOURCE, PYPROJECT.replace("3.10", "3.11"), (0, ""), KILLED, [], 0, id="another mutmut"),
         pytest.param(["--all"], SOURCE, PYPROJECT, (0, ""), KILLED, [], 0, id="all"),
         pytest.param(["--all"], SOURCE, PYPROJECT, (0, ""), OTHER, [], 1, id="all, one not checked"),
+        pytest.param(["--all"], SOURCE, PYPROJECT, (0, ""), "", [], 1, id="all, no mutants"),
     ],
 )
 def test_main(
@@ -230,15 +217,31 @@ def test_main(
     assert runs == ([] if names is None else [names])
 
 
-def test_a_renamed_module_still_listed_is_refused(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    (tmp_path / "aiohttp_mcp").mkdir()
-    (tmp_path / "aiohttp_mcp/renamed.py").write_text(SOURCE, encoding="utf-8")
+def test_a_new_module_is_checked(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    (tmp_path / "aiohttp_mcp/utils").mkdir(parents=True)
+    (tmp_path / ORIGIN).write_text(SOURCE, encoding="utf-8")
+    (tmp_path / "aiohttp_mcp/utils/new.py").write_text(SOURCE, encoding="utf-8")
     (tmp_path / "pyproject.toml").write_text(PYPROJECT, encoding="utf-8")
-    monkeypatch.setattr(mutation, "ROOT", tmp_path)
-    monkeypatch.setattr(mutation, "git", lambda command, *_: PYPROJECT if command == "show" else "abc")
+    base = {"abc:pyproject.toml": PYPROJECT, f"abc:{ORIGIN}": SOURCE}
 
-    with pytest.raises(SystemExit, match=f"No files for only_mutate in pyproject.toml:\n  {ORIGIN}"):
-        mutation.changed_since_base([ORIGIN])
+    def git(command: str, *rest: str) -> str:
+        return {"merge-base": "abc", "ls-tree": ORIGIN}.get(command) or base[rest[0]]
+
+    monkeypatch.setattr(mutation, "ROOT", tmp_path)
+    monkeypatch.setattr(mutation, "git", git)
+
+    assert mutation.changed_since_base() == {"aiohttp_mcp.utils.new.x_first"}
+
+
+@pytest.mark.parametrize(
+    ("message", "fails"), [("Unsupported syntax in aiohttp_mcp/new.py (...), skipping", True), ("other", False)]
+)
+def test_a_module_mutmut_cannot_parse_fails_the_run(message: str, fails: bool) -> None:
+    warn = f"import warnings; warnings.warn(SyntaxWarning({message!r}))"
+
+    done = subprocess.run([sys.executable, "-c", warn], env={**os.environ, **mutation.PARSE_ERRORS_FAIL}, check=False)
+
+    assert (done.returncode != 0) is fails
 
 
 def test_a_missing_base_is_refused(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -246,4 +249,4 @@ def test_a_missing_base_is_refused(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
     monkeypatch.setattr(mutation, "ROOT", tmp_path)
 
     with pytest.raises(SystemExit, match=r"git merge-base origin/master HEAD failed: .*origin/master"):
-        mutation.changed_since_base([ORIGIN])
+        mutation.changed_since_base()
