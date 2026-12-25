@@ -72,7 +72,8 @@ async def test_log_levels() -> None:
 async def test_log_at_an_unknown_level_raises(min_level: LoggingLevel | None) -> None:
     """Whether or not the request asks for log messages, so a tool's mistake shows at every version."""
     ctx = Context(RequestContext(log_level=min_level), send_notification=AsyncMock())
-    with pytest.raises(ValueError, match="Unknown log level: 'verbose'"):
+    levels = "debug, info, notice, warning, error, critical, alert, emergency"
+    with pytest.raises(ValueError, match=f"^Unknown log level: 'verbose'; expected one of {levels}$"):
         await ctx.log("verbose", "m")  # type: ignore[arg-type]
 
 
@@ -128,7 +129,7 @@ async def test_report_progress_without_progress_token() -> None:
 
 async def test_read_resource_raises_without_reader() -> None:
     ctx = Context()
-    with pytest.raises(RuntimeError, match="read_resource is not available"):
+    with pytest.raises(RuntimeError, match=r"^read_resource is not available outside of a server request$"):
         await ctx.read_resource("res://x")
 
 
@@ -156,7 +157,7 @@ async def test_set_and_get_current_context() -> None:
 
 async def test_get_current_context_raises_when_unset() -> None:
     set_current_context(None)
-    with pytest.raises(ValueError, match="No MCP context is currently set"):
+    with pytest.raises(ValueError, match=r"^No MCP context is currently set$"):
         get_current_context()
 
 
@@ -194,10 +195,12 @@ def test_find_context_kwarg_union_type() -> None:
     assert context_kwarg(fn) == "ctx"
 
 
-def test_find_context_kwarg_generic_alias_of_context() -> None:
+@pytest.mark.parametrize("optional", [False, True])
+def test_find_context_kwarg_generic_alias_of_context(optional: bool) -> None:
     def fn(x: int, ctx: Context) -> None: ...
 
-    fn.__annotations__["ctx"] = types.GenericAlias(Context, (int,))
+    alias = types.GenericAlias(Context, (int,))
+    fn.__annotations__["ctx"] = alias | None if optional else alias
 
-    # Not through resolved_signature: Context takes no type parameters, so the alias does not resolve
+    # Not through resolved_signature: Context takes no type parameters, so before Python 3.15 the alias does not resolve
     assert find_context_kwarg(inspect.signature(fn)) == "ctx"

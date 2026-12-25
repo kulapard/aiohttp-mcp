@@ -4,9 +4,12 @@ from typing import Any
 
 import pytest
 from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
 
 import aiohttp_mcp
-from aiohttp_mcp import AiohttpMCP, AppBuilder, build_mcp_app, setup_mcp_subapp
+from aiohttp_mcp import AiohttpMCP, AppBuilder, Context, build_mcp_app, setup_mcp_subapp
+
+from .utils import rpc_headers
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +39,40 @@ async def test_app_initialization(mcp: AiohttpMCP, request: pytest.FixtureReques
     app = request.getfixturevalue(app_fixture)
     assert isinstance(app, web.Application), type(app)
     assert has_route(app, TEST_PATH)
+
+
+def test_default_path(mcp: AiohttpMCP) -> None:
+    parent = web.Application()
+    setup_mcp_subapp(parent, mcp)
+
+    assert has_route(parent, "/mcp")
+    assert has_route(build_mcp_app(mcp), "/mcp")
+    assert has_route(AppBuilder(mcp=mcp).build(), "/mcp")
+
+
+def test_subapp_gives_mcp_the_parent_application(mcp: AiohttpMCP, subapp: web.Application) -> None:
+    assert mcp.app is subapp
+
+
+@pytest.mark.parametrize(
+    ("settings", "content_type"),
+    [({}, "text/event-stream"), ({"json_response": True}, "application/json")],
+    ids=["default", "json_response"],
+)
+async def test_subapp_response_format(mcp: AiohttpMCP, settings: dict[str, Any], content_type: str) -> None:
+    @mcp.tool()
+    async def notify(ctx: Context) -> str:
+        await ctx.info("started")  # A notification opens the stream (ADR 0002)
+        return "done"
+
+    app = web.Application()
+    setup_mcp_subapp(app, mcp, **settings)
+    message = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "notify"}}
+
+    async with TestClient(TestServer(app)) as http:
+        response = await http.post("/mcp", json=message, headers=rpc_headers("2025-11-25"))
+
+        assert (response.status, response.content_type) == (200, content_type)
 
 
 async def test_streamable_http_app_initialization() -> None:

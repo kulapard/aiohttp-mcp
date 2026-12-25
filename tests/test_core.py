@@ -6,7 +6,7 @@ import pytest
 from aiohttp import web
 from pydantic import ValidationError
 
-from aiohttp_mcp import AiohttpMCP, Annotations, Icon, Tool, ToolError
+from aiohttp_mcp import AiohttpMCP, Annotations, Icon, Tool, ToolAnnotations, ToolError
 from aiohttp_mcp.protocol.models import (
     SERVER_INFO_META_KEY,
     JSONRPCRequest,
@@ -139,7 +139,7 @@ async def test_setup_app_twice_error() -> None:
     mcp.setup_app(app1)
     assert mcp.app is app1
 
-    with pytest.raises(RuntimeError, match=r"Application has already been set. Cannot set it again."):
+    with pytest.raises(RuntimeError, match=r"^Application has already been set\. Cannot set it again\.$"):
         mcp.setup_app(app2)
 
 
@@ -150,12 +150,24 @@ async def test_add_tool() -> None:
         """Process a message."""
         return f"Processed: {message}"
 
-    mcp.add_tool(my_function, name="my_tool", description="A test tool")
+    icon = Icon(src="https://example.com/icon.png")
+    annotations = ToolAnnotations(readOnlyHint=True)
+    mcp.add_tool(
+        my_function,
+        name="my_tool",
+        title="My Tool",
+        description="A test tool",
+        annotations=annotations,
+        icons=[icon],
+    )
 
     tools = await mcp.list_tools()
     assert len(tools) == 1
     assert tools[0].name == "my_tool"
+    assert tools[0].title == "My Tool"
     assert tools[0].description == "A test tool"
+    assert tools[0].annotations == annotations
+    assert tools[0].icons == [icon]
 
     result = (await mcp.call_tool("my_tool", {"message": "test"})).content
     assert len(result) == 1
@@ -211,12 +223,12 @@ async def test_resource_with_enhanced_parameters() -> None:
         name="test_resource",
         title="Test Resource",
         description="Enhanced resource",
-        mime_type="text/plain",
+        mime_type="text/markdown",
         icons=[icon],
         annotations=annotations,
     )
-    def test_resource() -> str:
-        """Test resource."""
+    def read() -> str:
+        """Docstring the description replaces."""
         return "resource content"
 
     resources = await mcp.list_resources()
@@ -224,6 +236,10 @@ async def test_resource_with_enhanced_parameters() -> None:
     resource = resources[0]
     assert resource.name == "test_resource"
     assert resource.title == "Test Resource"
+    assert resource.description == "Enhanced resource"
+    assert resource.mimeType == "text/markdown"
+    assert resource.icons == [icon]
+    assert resource.annotations == annotations
 
 
 async def test_prompt_with_enhanced_parameters() -> None:
@@ -237,8 +253,8 @@ async def test_prompt_with_enhanced_parameters() -> None:
         description="Prompt with icons",
         icons=[icon],
     )
-    def enhanced_prompt(value: str) -> str:
-        """Enhanced prompt."""
+    def ask(value: str) -> str:
+        """Docstring the description replaces."""
         return f"Prompt: {value}"
 
     prompts = await mcp.list_prompts()
@@ -246,6 +262,8 @@ async def test_prompt_with_enhanced_parameters() -> None:
     prompt = prompts[0]
     assert prompt.name == "enhanced_prompt"
     assert prompt.title == "Enhanced Prompt"
+    assert prompt.description == "Prompt with icons"
+    assert prompt.icons == [icon]
 
 
 async def test_get_context() -> None:
@@ -302,10 +320,11 @@ async def test_add_resource_directly() -> None:
     async def my_resource() -> str:
         return "resource-data"
 
-    mcp.add_resource(my_resource, uri="res://direct")
+    mcp.add_resource(my_resource, uri="res://direct", title="Direct")
     resources = await mcp.list_resources()
     assert len(resources) == 1
     assert str(resources[0].uri) == "res://direct"
+    assert resources[0].title == "Direct"
 
     result = list(await mcp.read_resource("res://direct"))
     assert isinstance(result[0], TextResourceContents)
