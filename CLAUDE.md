@@ -73,3 +73,4 @@ Docs ship in the same PR as the change. Each fact has one home:
 - Triage labels: `docs/agents/triage-labels.md`
 - Glossary and ADRs, how to use them: `docs/agents/domain.md`
 - Before dispatching a worker, start its spec from `docs/agents/worker-brief.md` (implement an issue) or `docs/agents/review-brief.md` (review a PR)
+- The OpenHands reviewer of pull requests takes its focus from `.agents/skills/custom-codereview-guide.md`
