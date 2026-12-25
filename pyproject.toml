@@ -64,7 +64,6 @@ dev = [
     "coverage>=7.17.3",  # scripts/crap.py: one entry per function, a property's getter and setter included
     "mcp>=2.3.0,<3.0.0",
     "mutmut==3.10.0",  # exact: new mutations of another release would fail unrelated PRs (#260)
-    "mypy>=1.15.0",
     "python-dotenv>=1.1.0",
     "anthropic>=0.49.0",
     "httpx>=0.28.1",
@@ -74,17 +73,31 @@ dev = [
     "pytest-cov>=6.1.1",
     "pytest-sugar>=1.0.0",
     "ruff>=0.17.8",
+    "ty==1.5.0",  # exact: new checks of another release would fail unrelated PRs
 ]
 
 [tool.hatch.build]
 only-packages = true
 
-[tool.mypy]
-strict = true
-exclude = ["^mutants/"]
+[tool.ty.environment]
+# tests/test_crap.py and tests/test_mutation.py import scripts/crap.py and scripts/mutation.py as crap and mutation
+extra-paths = ["scripts"]
 
-[tool.ty.src]
-exclude = ["tests/"]
+[tool.ty.rules]
+# Off by default. Together with the ANN rules of ruff they stand in for a strict mode, which ty does not have
+dynamic-function-decorator-return = "error"
+missing-type-argument = "error"
+possibly-unresolved-reference = "error"
+unsound-assignment = "error"
+unsound-return = "error"
+unsound-yield = "error"
+
+[[tool.ty.overrides]]
+# It builds aliases inside expressions, some only on Python 3.12+, where an inline ignore is unused on 3.11
+include = ["tests/test_output_schema.py"]
+
+[tool.ty.overrides.rules]
+invalid-type-alias-type = "ignore"
 
 [tool.ruff]
 line-length = 120
@@ -103,6 +116,7 @@ select = [
     "T20", # flake8-print
     "UP", # pyupgrade
     "PLC0415", # import should be at the top-level of a file
+    "ANN", # flake8-annotations: ty does not report a missing annotation
     "ASYNC", # flake8-async: calls that block the event loop
     "BLE", # flake8-blind-except: a broad except that neither logs the traceback nor re-raises
     "LOG", # flake8-logging
@@ -110,6 +124,9 @@ select = [
     "PLE", # pylint errors
     "TRY400", # logging.error in an except, where logging.exception keeps the traceback
     "TRY401", # the exception repeated in the message of logging.exception
+]
+ignore = [
+    "ANN401", # Any: the library handles arbitrary annotations and JSON
 ]
 
 [tool.ruff.lint.per-file-ignores]

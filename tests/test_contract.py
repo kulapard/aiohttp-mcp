@@ -11,6 +11,7 @@ from typing_extensions import TypeAliasType
 from aiohttp_mcp import AiohttpMCP
 from aiohttp_mcp.protocol.contract import Contract
 from aiohttp_mcp.protocol.func_metadata import InvalidSignature, call_awaiting, resolved_signature
+from aiohttp_mcp.protocol.typedefs import get_fn_name
 
 from .utils import Node
 
@@ -30,7 +31,7 @@ class Deployment(BaseModel):
 
 def contract(fn: Callable[..., Any], skip_names: tuple[str, ...] = ()) -> Contract:
     """The contract of ``fn`` as registration builds it, with the resolved signature of a tool named after it."""
-    label = f"Tool {fn.__name__!r}"
+    label = f"Tool {get_fn_name(fn)!r}"
     return Contract.of(fn, resolved_signature(fn, label), label, skip_names)
 
 
@@ -40,7 +41,7 @@ class Point(BaseModel):
 
 # Recursive aliases: their published schemas are a $ref that leads back to itself
 Tree = TypeAliasType("Tree", "list[Tree] | int")
-Loop = TypeAliasType("Loop", "Loop | str")  # type: ignore[misc]  # pydantic accepts it
+Loop = TypeAliasType("Loop", "Loop | str")  # pydantic accepts it  # ty: ignore[cyclic-type-alias-definition]
 # Its published schema is a $ref to a definition that holds another $ref
 TreeOrText = TypeAliasType("TreeOrText", Tree | str)
 # Its published schema is a $ref to another document, which no $defs of the input schema holds
@@ -81,7 +82,7 @@ async def test_skip_names() -> None:
 
 
 async def test_unannotated_parameter() -> None:
-    def f(x) -> str:  # type: ignore[no-untyped-def]
+    def f(x) -> str:  # noqa: ANN001
         return str(x)
 
     meta = contract(f)
@@ -270,7 +271,7 @@ async def test_x_mcp_header_is_refused_until_it_is_supported(fn: Callable[..., N
         AiohttpMCP().add_tool(fn)
 
     assert str(error.value) == (
-        f"Parameter {parameter} of {fn.__name__} has x-mcp-header in its input schema, which is not supported"
+        f"Parameter {parameter} of {get_fn_name(fn)} has x-mcp-header in its input schema, which is not supported"
     )
 
 
@@ -377,7 +378,7 @@ async def test_pre_parse_json_ignores_text_that_is_not_json() -> None:
     [
         pytest.param(Json[list[int]], "[1,2]", [1, 2], id="type-json-list"),
         pytest.param(Json[Point], '{"x":1}', Point(x=1), id="type-json-model"),
-        pytest.param(Json[int | None], "null", None, id="type-json-null"),  # type: ignore[misc]
+        pytest.param(Json[int | None], "null", None, id="type-json-null"),
         pytest.param(Json[list[int]] | None, "[1,2]", [1, 2], id="anyOf-json-list"),
         pytest.param(str | None, '{"a":1}', '{"a":1}', id="anyOf-object"),
         pytest.param(str | dict[str, int], "[1]", "[1]", id="anyOf-array"),
@@ -431,7 +432,7 @@ async def test_json_string_of_a_type_the_schema_allows_is_parsed(annotation: Any
 async def test_json_string_for_an_unannotated_parameter_stays_a_string() -> None:
     """Its published schema is ``"type": "string"``."""
 
-    def f(x):  # type: ignore[no-untyped-def]
+    def f(x):  # noqa: ANN001, ANN202
         return x
 
     assert contract(f).arguments({"x": "[1]"}) == {"x": "[1]"}

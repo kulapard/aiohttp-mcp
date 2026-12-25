@@ -114,7 +114,7 @@ def _changes(full: Any, dumped: Any, path: str) -> Iterator[tuple[str, str]]:
             yield "replaced", path
             return
         for name, value in full.items():
-            where = f"{path}.{name}" if path else name
+            where = f"{path}.{name}" if path else str(name)
             if name in dumped:
                 yield from _changes(value, dumped[name], where)
             else:

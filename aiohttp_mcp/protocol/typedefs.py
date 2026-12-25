@@ -20,7 +20,7 @@ ResourceReader = Callable[[str], Awaitable[Iterable[Any]]]
 
 
 def get_fn_name(fn: Callable[..., Any]) -> str:
-    """Get the __name__ of a callable, with type narrowing for ty/mypy."""
+    """Get the __name__ of a callable, with type narrowing for ty."""
     if isinstance(fn, types.FunctionType):
         return fn.__name__
-    return getattr(fn, "__name__", type(fn).__name__)
+    return getattr(fn, "__name__", type(fn).__name__)  # ty: ignore[unsound-return]

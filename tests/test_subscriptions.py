@@ -72,7 +72,7 @@ async def next_event(response: ClientResponse) -> dict[str, Any]:
         if line.startswith("data: "):
             data.append(line.removeprefix("data: "))
         elif not line and data:
-            return json.loads("\n".join(data))  # type: ignore[no-any-return]
+            return json.loads("\n".join(data))
 
 
 @pytest.mark.parametrize("request_id", [7, "sub-1"])

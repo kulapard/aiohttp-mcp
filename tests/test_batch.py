@@ -12,7 +12,7 @@ Which arrays admission refuses, and which elements it answers in their place, is
 import asyncio
 import contextlib
 import json
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from http import HTTPStatus
 from typing import Any
@@ -20,6 +20,7 @@ from typing import Any
 import pytest
 from aiohttp import ClientError, ClientSession, web
 from aiohttp.test_utils import TestClient, TestServer
+from aiohttp.typedefs import Handler
 from aiohttp_sse import EventSourceResponse
 from yarl import URL
 
@@ -299,9 +300,9 @@ async def test_requests_run_to_completion_after_the_client_closes_the_stream() -
         return "done"
 
     @web.middleware
-    async def mark_handled(request: web.Request, handler: Any) -> web.StreamResponse:
+    async def mark_handled(request: web.Request, handler: Handler) -> web.StreamResponse:
         try:
-            return await handler(request)  # type: ignore[no-any-return]
+            return await handler(request)
         finally:
             handled.set()
 
@@ -377,9 +378,9 @@ async def test_a_request_that_fails_to_send_does_not_cancel_the_others() -> None
             raise RuntimeError("hook fails")
 
     @web.middleware
-    async def mark_handled(request: web.Request, handler: Any) -> web.StreamResponse:
+    async def mark_handled(request: web.Request, handler: Handler) -> web.StreamResponse:
         try:
-            return await handler(request)  # type: ignore[no-any-return]
+            return await handler(request)
         finally:
             handled.set()
 
@@ -420,10 +421,10 @@ async def test_cancelled_handler_ends_after_every_request_of_the_batch(json_resp
         return "done"
 
     @web.middleware
-    async def deadline(request: web.Request, handler: Any) -> web.StreamResponse:
+    async def deadline(request: web.Request, handler: Handler) -> web.StreamResponse:
         try:
             async with asyncio.timeout(0.05):
-                return await handler(request)  # type: ignore[no-any-return]
+                return await handler(request)
         except TimeoutError:
             seen_at_deadline.append(list(cleaned_up))
             return web.Response(status=HTTPStatus.GATEWAY_TIMEOUT)
@@ -511,7 +512,7 @@ async def test_request_cancelled_on_its_own_gets_an_error_in_its_place(json_resp
     @mcp.tool()
     async def cancelled() -> str:
         """Cancel its own task, or await a future that was cancelled"""
-        future: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+        future: asyncio.Future[str] = asyncio.Future()
         if own_task:
             task = asyncio.current_task()
             assert task is not None
@@ -568,10 +569,10 @@ async def test_nothing_opens_the_stream_while_a_cancelled_handler_waits_for_its_
         return "done"
 
     @web.middleware
-    async def deadline(request: web.Request, handler: Any) -> web.StreamResponse:
+    async def deadline(request: web.Request, handler: Handler) -> web.StreamResponse:
         try:
             async with asyncio.timeout(0.04):
-                return await handler(request)  # type: ignore[no-any-return]
+                return await handler(request)
         except TimeoutError:
             return web.Response(status=HTTPStatus.GATEWAY_TIMEOUT)
 
@@ -636,7 +637,7 @@ WAITING_BATCH = [
 
 
 @asynccontextmanager
-async def posting_the_batch(url: str) -> AsyncIterator[None]:
+async def posting_the_batch(url: str) -> AsyncGenerator[None]:
     """A client that posts WAITING_BATCH on a connection of its own, and closes it on exit."""
     body = json.dumps(WAITING_BATCH).encode()
     target = URL(url)

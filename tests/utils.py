@@ -1,7 +1,7 @@
 import asyncio
 import contextlib
 import json
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -110,7 +110,7 @@ NAME_PARAMS = {"tools/call": "name", "prompts/get": "name", "resources/read": "u
 
 def rpc_headers(protocol_version: str | None, message: dict[str, Any] | None = None) -> dict[str, str]:
     """The headers of a POST; at a modern version, with the ``Mcp-Method`` and ``Mcp-Name`` of request ``message``."""
-    headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
+    headers: dict[str, str] = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
     if protocol_version is not None:
         headers[MCP_PROTOCOL_VERSION_HEADER] = protocol_version
     if message is None or "id" not in message or protocol_version not in VERSION_RULES:
@@ -144,7 +144,7 @@ async def request_result(server: MCPServer, method: str, params: dict[str, Any],
 @asynccontextmanager
 async def run_on_default_runner(
     app: web.Application, path: str, *, handler_cancellation: bool = False
-) -> AsyncIterator[str]:
+) -> AsyncGenerator[str]:
     """Serve like production: aiohttp's default runner keeps a handler running after its client disconnects.
 
     aiohttp's TestServer cancels the handler instead, which hides what a disconnect does to the transport;

@@ -1,6 +1,6 @@
 # Coding Standards
 
-What to hold a change against in review. `CLAUDE.md` has the rules of the project (protocol facts, `VERSION_RULES`, `Contract`, admission, dependencies, testing, where docs go) and `docs/adr/` its decisions: they apply too and are not repeated here. ruff, mypy and ty check formatting, imports, types and complexity, so leave those to `make lint`.
+What to hold a change against in review. `CLAUDE.md` has the rules of the project (protocol facts, `VERSION_RULES`, `Contract`, admission, dependencies, testing, where docs go) and `docs/adr/` its decisions: they apply too and are not repeated here. ruff and ty check formatting, imports, types and complexity, so leave those to `make lint`.
 
 ## Scope
 

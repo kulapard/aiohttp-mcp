@@ -418,7 +418,9 @@ def _publishes(output_schema: dict[str, Any], version: str) -> bool:
     reject the whole ``tools/list`` otherwise; 2026-07-28 allows any JSON Schema.
     """
     rule = VERSION_RULES[version].structured_output
-    return rule is StructuredOutput.ANY or (rule is StructuredOutput.OBJECT and output_schema.get("type") == "object")
+    return rule is StructuredOutput.ANY or (
+        rule is StructuredOutput.OBJECT and bool(output_schema.get("type") == "object")
+    )
 
 
 def _error(request_id: RequestId, code: int, message: str, data: Any = None) -> JSONRPCError:

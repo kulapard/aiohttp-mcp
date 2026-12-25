@@ -150,7 +150,7 @@ _URI_PARAM_RE = re.compile(r"\{(\w+)\}")
 
 def _extract_uri_params(uri_template: str) -> list[str]:
     """Extract parameter names from a URI template like 'echo://{message}'."""
-    return _URI_PARAM_RE.findall(uri_template)
+    return _URI_PARAM_RE.findall(uri_template)  # ty: ignore[unsound-return]  # one group, so strings
 
 
 def _match_uri(uri_template: str, uri: str) -> dict[str, str] | None:
@@ -160,7 +160,7 @@ def _match_uri(uri_template: str, uri: str) -> dict[str, str] | None:
     pattern = "".join(f"(?P<{part}>[^/]+)" if i % 2 else re.escape(part) for i, part in enumerate(parts))
     # Not fullmatch: "$" also matches before a final newline, which decides the template for a URI that ends in one
     match = re.match(pattern + "$", uri)
-    return match.groupdict() if match else None
+    return match.groupdict() if match else None  # ty: ignore[unsound-return]  # every group takes part in a match
 
 
 # ---------------------------------------------------------------------------

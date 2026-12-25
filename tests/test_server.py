@@ -296,7 +296,7 @@ class TestToolsCall:
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
         def count() -> int:
-            return SECRET  # type: ignore[return-value]
+            return SECRET  # ty: ignore[invalid-explicit-return]
 
         assert await _tool_error_text(count, {}) == "Tool output does not match its output schema"
         _assert_traceback_logged(caplog, "ValidationError", "validate_python")
