@@ -48,7 +48,7 @@ class Tagged:
 def module(monkeypatch: pytest.MonkeyPatch, source: str, name: str = "tool_of_217") -> dict[str, Any]:
     """The namespace of a new module ``name`` in ``sys.modules``, with ``Tagged`` and then ``source`` run in it."""
     created = types.ModuleType(name)
-    created.Tagged = Tagged  # type: ignore[attr-defined]
+    created.Tagged = Tagged  # ty: ignore[missing-attribute]
     monkeypatch.setitem(sys.modules, name, created)
     exec(source, vars(created))
     return vars(created)
@@ -272,7 +272,7 @@ async def test_class_defined_below_the_tool_resolves_once_it_is_defined(monkeypa
 async def test_partial_with_its_own_signature_has_no_tool_module(monkeypatch: pytest.MonkeyPatch) -> None:
     # inspect.signature stops at the partial's explicit __signature__, which has no globals to look names up in
     tool: functools.partial[Any] = functools.partial(module(monkeypatch, PRELUDE + ICON + returns("Icon"))["own"])
-    tool.__signature__ = inspect.Signature(return_annotation=list["Icon"])  # type: ignore[attr-defined,name-defined]  # noqa: F821
+    tool.__signature__ = inspect.Signature(return_annotation=list["Icon"])  # noqa: F821  # ty: ignore[missing-attribute, unresolved-reference]
     registry = Registry()
 
     with pytest.raises(InvalidSignature, match="name 'Icon' is not defined"):

@@ -10,7 +10,7 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime
 from enum import StrEnum
 from http import HTTPStatus
-from typing import Annotated, Any, Literal, get_args
+from typing import Annotated, Any, Literal, cast, get_args
 
 from pydantic import AnyUrl, BaseModel, ConfigDict, Field, RootModel, field_validator
 
@@ -144,7 +144,7 @@ CLIENT_CAPABILITIES_META_KEY: str = "io.modelcontextprotocol/clientCapabilities"
 LOG_LEVEL_META_KEY: str = "io.modelcontextprotocol/logLevel"
 # Logging, Log Levels: the syslog severities, least severe first
 LoggingLevel = Literal["debug", "info", "notice", "warning", "error", "critical", "alert", "emergency"]
-LOG_LEVELS: tuple[LoggingLevel, ...] = get_args(LoggingLevel)
+LOG_LEVELS: tuple[LoggingLevel, ...] = cast("tuple[LoggingLevel, ...]", get_args(LoggingLevel))
 # 2026-07-28 server identity in each result's _meta
 SERVER_INFO_META_KEY: str = "io.modelcontextprotocol/serverInfo"
 # 2026-07-28 subscription ID: the JSON-RPC id of the subscriptions/listen request, in the _meta of every message on

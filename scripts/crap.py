@@ -16,7 +16,7 @@ import sys
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TypedDict
+from typing import TypedDict, cast
 
 # Every function must score below this (#220): a complexity of 7 at most, and more coverage the more complex
 CEILING = 8.0
@@ -157,9 +157,9 @@ def verdict(found: list[Score], ceiling: float) -> tuple[bool, str]:
 def main(argv: list[str]) -> int:
     if len(argv) != 1:
         raise SystemExit("Usage: uv run scripts/crap.py coverage.json")
-    report: CoverageReport = json.loads(Path(argv[0]).read_text())
+    report = cast(CoverageReport, json.loads(Path(argv[0]).read_text()))
     ruff = subprocess.run(RUFF, cwd=ROOT, check=True, stdout=subprocess.PIPE, text=True)
-    diagnostics: list[RuffDiagnostic] = json.loads(ruff.stdout)
+    diagnostics = cast(list[RuffDiagnostic], json.loads(ruff.stdout))
     passed, message = verdict(scores(report, complexities(diagnostics, ROOT)), CEILING)
     (sys.stdout if passed else sys.stderr).write(message + "\n")
     return 0 if passed else 1

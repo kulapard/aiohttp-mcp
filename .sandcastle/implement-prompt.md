@@ -31,7 +31,7 @@ Pick the highest-priority open issue that is not blocked by another open issue. 
 2. **Plan** — decide what to change and why. Keep the change as small as possible.
 3. **Execute** — use RGR (Red → Green → Repeat → Refactor): write a failing test first, then write the implementation to pass it.
 4. **Verify** — run all three, and fix what they report until they pass:
-   - `make lint` — pre-commit with ruff, mypy strict, ty. Its hooks fix some files in place and then fail: run it again
+   - `make lint` — pre-commit with ruff, ty. Its hooks fix some files in place and then fail: run it again
    - `make crap` — the full test suite, then the CRAP score of every function (about a minute). While you work, run single files with `uv run pytest tests/test_<module>.py`
    - `make mutation` — the mutation gate (up to a few minutes). Run it once, last, when the other two pass. If mutants survive, handle them as `CLAUDE.md` says, then run only those again, or all mutants of a function you edited
 5. **Commit** — make a single git commit. The message MUST:

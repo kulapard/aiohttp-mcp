@@ -73,7 +73,7 @@ async def test_log_at_an_unknown_level_raises(min_level: LoggingLevel | None) ->
     """Whether or not the request asks for log messages, so a tool's mistake shows at every version."""
     ctx = Context(RequestContext(log_level=min_level), send_notification=AsyncMock())
     with pytest.raises(ValueError, match="Unknown log level: 'verbose'"):
-        await ctx.log("verbose", "m")  # type: ignore[arg-type]
+        await ctx.log("verbose", "m")  # ty: ignore[invalid-argument-type]
 
 
 async def test_log_at_a_level_outside_the_helpers() -> None:
@@ -183,7 +183,7 @@ def test_find_context_kwarg_not_found() -> None:
 
 
 def test_find_context_kwarg_no_annotation() -> None:
-    def fn(x) -> None: ...  # type: ignore[no-untyped-def]
+    def fn(x) -> None: ...  # noqa: ANN001
 
     assert context_kwarg(fn) is None
 

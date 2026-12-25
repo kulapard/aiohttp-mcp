@@ -360,7 +360,7 @@ class AnnotatedMask(TextContent):
 
 
 class Png(ImageContent):
-    data: Base64Bytes  # type: ignore[assignment]
+    data: Base64Bytes  # ty: ignore[incompatible-attribute-override]
 
 
 @pytest.mark.parametrize("version", VERSIONS)

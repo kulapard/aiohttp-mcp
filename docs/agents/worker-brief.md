@@ -49,7 +49,7 @@ Name the requirement that forces it and the simplest design without that require
 
 1. Read the issue, the spec sections it cites and the code it names.
 2. Build test-first with the `tdd` skill, one red-green slice at a time.
-3. Run `uv run mypy .` and the test files you touch as you go, `make lint` before every commit, and the full `uv run pytest --cov-report=term-missing` at the end. Cover every line you add or change.
+3. Run `uv run ty check` and the test files you touch as you go, `make lint` before every commit, and the full `uv run pytest --cov-report=term-missing` at the end. Cover every line you add or change.
 4. Update the docs in the same branch, per the Documentation Policy in `CLAUDE.md`.
 5. Commit in the style of `git log --oneline -15`.
 6. Run the `code-review` skill over all commits since `master`; fix what it finds.

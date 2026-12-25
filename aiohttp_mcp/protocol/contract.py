@@ -457,7 +457,7 @@ def _field_definition(param: inspect.Parameter) -> tuple[str, Any]:
         field_kwargs["alias"] = field_name
         field_name = f"field_{field_name}"
 
-    annotated_type = Annotated[(annotation, *field_metadata, Field(**field_kwargs))]  # type: ignore[valid-type]
+    annotated_type = Annotated[(annotation, *field_metadata, Field(**field_kwargs))]
 
     if param.default is not inspect.Parameter.empty:
         return field_name, (annotated_type, param.default)
@@ -555,4 +555,4 @@ def _allowed_json_types(schema: Any, definitions: dict[str, Any], seen: set[str]
     branches = schema.get("anyOf", schema.get("oneOf"))
     if branches is None:
         return every_type
-    return frozenset().union(*(_allowed_json_types(branch, definitions, seen) for branch in branches))
+    return frozenset[str]().union(*(_allowed_json_types(branch, definitions, seen) for branch in branches))

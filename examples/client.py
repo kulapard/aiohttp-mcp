@@ -26,7 +26,7 @@ MAX_TOKENS = 1000
 
 
 class MCPClient:
-    def __init__(self: Self):
+    def __init__(self: Self) -> None:
         # Initialize session and client objects
         self.session: ClientSession | None = None
         self.exit_stack: AsyncExitStack = AsyncExitStack()
@@ -105,7 +105,7 @@ class MCPClient:
                             ToolResultBlockParam(
                                 type="tool_result",
                                 tool_use_id=content.id,
-                                content=call_tool_result.content,  # type: ignore[typeddict-item]  # ty: ignore[invalid-argument-type]
+                                content=call_tool_result.content,  # ty: ignore[invalid-argument-type]
                             )
                         ],
                     )

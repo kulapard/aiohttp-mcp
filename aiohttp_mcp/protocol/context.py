@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, get_args, get_origin
 
 if TYPE_CHECKING:
-    from aiohttp.web import Request
+    from aiohttp.web import Application, Request
 
 from .models import LOG_LEVELS, LoggingLevel
 from .typedefs import NotificationSender, ResourceReader
@@ -73,7 +73,7 @@ class Context:
         return self._request_context.protocol_version
 
     @property
-    def app(self) -> Any:
+    def app(self) -> Application:
         """The aiohttp Application instance for the current request.
 
         Use this to access shared state stored on the app::

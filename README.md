@@ -724,7 +724,7 @@ uv run mutmut show <mutant>
 make lint
 ```
 
-It runs the pre-commit hooks (ruff, codespell and the file checks), mypy and ty. Every commit must pass it.
+It runs the pre-commit hooks (ruff, codespell and the file checks) and ty. Every commit must pass it.
 
 ## Contributing
 
