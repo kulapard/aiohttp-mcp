@@ -759,16 +759,45 @@ async def test_cancel_count_left_by_a_middleware_does_not_lose_the_batch(middlew
     assert (response.status, sorted(messages, key=json.dumps)) == (HTTPStatus.OK, sorted(expected, key=json.dumps))
 
 
-async def test_respond_batch_sends_nothing_of_a_request_after_its_response() -> None:
+async def test_waiting_notification_is_dropped_once_its_request_is_answered() -> None:
+    """Two tasks of a request notify while the stream opens, and the tool returns once it has opened: the first
+    message goes out, and the second, still waiting behind it, is dropped instead of following the response."""
+    prepared = asyncio.Event()
+    tasks: list[asyncio.Task[None]] = []
+    mcp = AiohttpMCP()
+
+    @mcp.tool()
+    async def race(ctx: Context) -> str:
+        """Notify from two tasks, and return once the stream has opened"""
+        tasks.append(asyncio.create_task(ctx.info("first")))
+        tasks.append(asyncio.create_task(ctx.info("second")))
+        await prepared.wait()
+        return "done"
+
+    async def signal_prepared(request: web.Request, response: web.StreamResponse) -> None:
+        prepared.set()
+
+    app = build_mcp_app(mcp, path=TEST_PATH)
+    app.on_response_prepare.append(signal_prepared)
+    async with TestClient(TestServer(app)) as http, asyncio.timeout(5.0):
+        response = await http.post(TEST_PATH, json=[tools_call("race", 1)], headers=rpc_headers(None))
+        messages = await response_messages(response)
+        await asyncio.gather(*tasks)
+
+    assert messages == [log_message("first"), text_result(1, "done")]
+
+
+@pytest.mark.parametrize("text", ["late", "\ud800"], ids=["serializable", "not-serializable"])
+async def test_respond_batch_sends_nothing_of_a_request_after_its_response(text: str) -> None:
     """The transport's own guard, without MCPServer's: a notification a request sends after its handle returned is
-    dropped, while another request of the batch still runs and sends."""
+    dropped, even one that cannot be serialized, while another request of the batch still runs and sends."""
     late_sent = asyncio.Event()
     leftovers: list[asyncio.Task[None]] = []
 
     async def early(send: NotificationSink, method_found: Callable[[], None]) -> JSONRPCResponse | JSONRPCError:
         async def send_late() -> None:
             await asyncio.sleep(0.01)
-            await send(JSONRPCNotification(method="notifications/message", params={"level": "info", "data": "late"}))
+            await send(JSONRPCNotification(method="notifications/message", params={"level": "info", "data": text}))
             late_sent.set()
 
         leftovers.append(asyncio.create_task(send_late()))

@@ -146,6 +146,23 @@ class TestRequestContextAccess:
         yield client
         await client.close()
 
+    @pytest.mark.parametrize("json_response", [False, True])
+    async def test_tool_reads_the_http_request(self, mcp_with_context_tool: AiohttpMCP, json_response: bool) -> None:
+        """In SSE and in JSON mode."""
+        call = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "check_cookie", "arguments": {"cookie_name": "session"}},
+        }
+        app = build_mcp_app(mcp_with_context_tool, path="/mcp", json_response=json_response)
+        async with TestClient(TestServer(app)) as http:
+            headers = {**rpc_headers("2025-11-25", call), "Cookie": "session=abc"}
+            response = await http.post("/mcp", json=call, headers=headers)
+            message = await response.json()
+
+        assert message["result"]["structuredContent"] == {"cookie_name": "session", "exists": True, "value": "abc"}
+
     async def test_access_authorization_header_sse(self, client_sse: TestClient[web.Request, web.Application]) -> None:
         """Test accessing Authorization header via Streamable HTTP transport."""
         headers = {
