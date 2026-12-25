@@ -212,3 +212,85 @@ async def test_response_is_not_written_after_a_failed_write(monkeypatch: pytest.
     await asyncio.gather(*tasks)
 
     assert [json.loads(data).get("method", "response") for data in writes] == ["notifications/message"]
+
+
+async def test_nothing_is_written_after_a_failed_write(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The request runs on after a notification found its client gone: its later notifications and its response are
+    dropped, not written to the failed stream."""
+    writes: list[str] = []
+
+    async def prepare(self: EventSourceResponse, request: web.Request) -> None:
+        self._ping_task = asyncio.create_task(asyncio.sleep(3600))
+
+    async def send(self: EventSourceResponse, data: str, event: str | None = None) -> None:
+        writes.append(json.loads(data)["params"]["data"])
+        raise ConnectionResetError
+
+    monkeypatch.setattr(EventSourceResponse, "prepare", prepare)
+    monkeypatch.setattr(EventSourceResponse, "send", send)
+
+    async def handle(notify: Any, method_found: Any) -> JSONRPCResponse:
+        for text in ("first", "second"):
+            await notify(JSONRPCNotification(method="notifications/message", params={"level": "info", "data": text}))
+        return JSONRPCResponse(id=1, result={})
+
+    await respond(MagicMock(spec=web.Request), handle, "2025-11-25")
+
+    assert writes == ["first"]
+
+
+async def test_notification_after_a_failed_request_opens_no_stream(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The transport's own guard, without MCPServer's: ``handle`` raises, which the endpoint answers with 500, and a
+    task it left running notifies afterwards."""
+    prepared: list[EventSourceResponse] = []
+    sinks: list[Any] = []
+
+    async def prepare(self: EventSourceResponse, request: web.Request) -> None:
+        prepared.append(self)
+        raise ConnectionResetError
+
+    monkeypatch.setattr(EventSourceResponse, "prepare", prepare)
+
+    async def handle(notify: Any, method_found: Any) -> JSONRPCResponse:
+        sinks.append(notify)
+        raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await respond(MagicMock(spec=web.Request), handle, "2025-11-25")
+    await sinks[0](JSONRPCNotification(method="notifications/message", params={"level": "info", "data": "late"}))
+
+    assert prepared == []
+
+
+async def test_cancelled_opening_logs_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The event loop shuts down while the stream opens, which cancels every task, the opening too: asyncio has no
+    failed callback to report."""
+    loop = asyncio.get_running_loop()
+    loop_errors: list[str | None] = []
+    loop.set_exception_handler(lambda _, context: loop_errors.append(context.get("message")))
+    openings: list[asyncio.Task[Any] | None] = []
+    opening_started = asyncio.Event()
+
+    async def prepare(self: EventSourceResponse, request: web.Request) -> None:
+        openings.append(asyncio.current_task())
+        opening_started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(EventSourceResponse, "prepare", prepare)
+
+    async def handle(notify: Any, method_found: Any) -> JSONRPCResponse:
+        await notify(JSONRPCNotification(method="notifications/message", params={"level": "info", "data": "first"}))
+        return JSONRPCResponse(id=1, result={})
+
+    handler = asyncio.create_task(respond(MagicMock(spec=web.Request), handle, "2025-11-25"))
+    try:
+        async with asyncio.timeout(5.0):
+            await opening_started.wait()
+            for task in (openings[0], handler):
+                assert task is not None
+                task.cancel()
+            await asyncio.wait({handler})
+    finally:
+        loop.set_exception_handler(None)
+
+    assert (handler.cancelled(), loop_errors) == (True, [])

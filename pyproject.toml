@@ -146,6 +146,8 @@ only_mutate = [
     "aiohttp_mcp/origin.py",
     "aiohttp_mcp/protocol/*.py",
     "aiohttp_mcp/utils/discover.py",
+    "aiohttp_mcp/streamable_http.py",
+    "aiohttp_mcp/streamable_http_endpoint.py",
 ]
 # Logger calls: the whole call, on however many lines it is written
 do_not_mutate_patterns = ['\blogger\.(debug|info|warning|error|exception|critical)\(']

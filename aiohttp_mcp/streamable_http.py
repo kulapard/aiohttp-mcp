@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable, Iterable
 from http import HTTPStatus
 from typing import Any, TypeVar
 
-from aiohttp import web
+from aiohttp import hdrs, web
 from aiohttp_sse import EventSourceResponse
 from pydantic_core import PydanticSerializationError
 
@@ -30,8 +30,6 @@ logger = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
 
-SSE_HEADERS = {"Cache-Control": "no-cache, no-transform", "Connection": "keep-alive"}
-
 
 def error_response(
     error_message: str,
@@ -42,13 +40,13 @@ def error_response(
     data: Any = None,
 ) -> web.Response:
     """An HTTP error response whose body is a JSON-RPC error; without ``request_id`` the error has no id."""
-    response_headers = {"Content-Type": CONTENT_TYPE_JSON}
+    response_headers: dict[str, str] = {hdrs.CONTENT_TYPE: CONTENT_TYPE_JSON}
     if headers:
         response_headers.update(headers)
     error = ErrorData(code=error_code, message=error_message, data=data)
     jsonrpc_error = JSONRPCError(error=error) if request_id is None else JSONRPCError(id=request_id, error=error)
     return web.Response(
-        body=jsonrpc_error.model_dump_json(by_alias=True, exclude_none=True),
+        body=jsonrpc_error.model_dump_json(exclude_none=True),
         status=status_code,
         headers=response_headers,
     )
@@ -57,9 +55,9 @@ def error_response(
 def json_response(message: JSONRPCResponse | JSONRPCError | None, status: HTTPStatus = HTTPStatus.OK) -> web.Response:
     """The request's response as one JSON object, or no body for 202 Accepted."""
     return web.Response(
-        body=message.model_dump_json(by_alias=True, exclude_none=True) if message is not None else None,
+        body=message.model_dump_json(exclude_none=True) if message is not None else None,
         status=status,
-        headers={"Content-Type": CONTENT_TYPE_JSON},
+        headers={hdrs.CONTENT_TYPE: CONTENT_TYPE_JSON},
     )
 
 
@@ -69,7 +67,7 @@ def json_batch_response(messages: list[JSONRPCResponse | JSONRPCError]) -> web.R
     ``-32603`` with its id, so that the others still reach the client."""
     return web.Response(
         body=f"[{','.join(_dump(message) for message in messages)}]",
-        headers={"Content-Type": CONTENT_TYPE_JSON},
+        headers={hdrs.CONTENT_TYPE: CONTENT_TYPE_JSON},
     )
 
 
@@ -153,23 +151,24 @@ class _HeldResponse:
         self._request = request
         # The handler's task: once it is being cancelled, as by a middleware's deadline, nothing opens the stream, so
         # that the response the cancellation leads to is the only one, however long the requests take to stop
-        self._handler = asyncio.current_task()
+        handler = asyncio.current_task()
+        assert handler is not None  # A coroutine always runs in a task
+        self._handler = handler
         # The handler's cancel count before this response: a cancel a middleware took and did not uncancel(), as a
         # TaskGroup that handled a child's failure leaves on Python 3.11, is not the handler's
-        self._cancels_before = self._handler.cancelling() if self._handler is not None else 0
-        self._sse = EventSourceResponse(headers=SSE_HEADERS, allow_all_methods=True)
+        self._cancels_before = handler.cancelling()
+        # The stream, once its headers went out: it then has pings to stop, and the handler returns it
+        self._sse: EventSourceResponse | None = None
         # Prepares the SSE stream: started once, by the first notification or by the timer, awaited by every write
-        self._opening: asyncio.Task[Any] | None = None
+        self._opening: asyncio.Task[EventSourceResponse] | None = None
         # Held by a write from before it waits for the opening until it has sent: a notification already waiting
         # for the stream goes out before the response, and none follows it
         self._writing = asyncio.Lock()
         self._timer: asyncio.TimerHandle | None = None
-        # True once the stream's headers went out: it then has pings to stop, and the handler returns it
-        self._streaming = False
-        # False once the response is decided, the handler ends or the client is gone: no notification is sent after
-        self._accepting = True
-        # True once a write failed: the client is gone, and the response is not sent either
-        self._gone = False
+        # Set once the response is decided or the handler ends: no notification is sent after
+        self._ended = asyncio.Event()
+        # Set once a write failed: the client is gone, and neither a notification nor the response is sent after
+        self._gone = asyncio.Event()
 
     def start_timer(self) -> None:
         """Open the stream if the request sends nothing within aiohttp-sse's ping interval from now.
@@ -188,7 +187,7 @@ class _HeldResponse:
         # on is not open, and waiting for it would wait for itself
         if not self._accepts(answered) or _preparing.get() is self:
             return
-        data = notification.model_dump_json(by_alias=True, exclude_none=True)
+        data = notification.model_dump_json()
         async with self._writing:
             # Checked again: the response may have been decided while this waited
             if self._accepts(answered):
@@ -209,26 +208,28 @@ class _HeldResponse:
 
     def streamed(self) -> web.StreamResponse:
         """What the handler returns once every message is sent: the stream, unless the client left before it opened."""
-        if not self._streaming:
+        if self._sse is None:
             # aiohttp drops this response unsent
             return web.Response()
         return self._sse
 
     def _accepts(self, answered: asyncio.Event | None) -> bool:
-        return self._accepting and (answered is None or not answered.is_set())
+        if self._ended.is_set() or self._gone.is_set():
+            return False
+        return answered is None or not answered.is_set()
 
     async def _write_response(self, data: str) -> None:
         async with self._writing:
             # Checked under the lock: a write the response waited for may have failed
-            if not self._gone:
+            if not self._gone.is_set():
                 await self._write(data)
 
     async def finish(self, response: JSONRPCResponse | JSONRPCError, served_version: str) -> web.StreamResponse:
         """Send the response: as JSON if nothing has opened the stream, else as the stream's last event."""
         if self._timer is not None:
             self._timer.cancel()
-        # Closed before the write, so that nothing a still running task sends can follow the response
-        self._accepting = False
+        # Set before the write, so that nothing a still running task sends can follow the response
+        self._ended.set()
         if self._opening is None:
             return json_response(response, response_status(response, served_version))
         # The stream has started: an error goes out on it, since the client gets no second response
@@ -241,19 +242,16 @@ class _HeldResponse:
         Runs on every exit of the handler, a cancelled one included, which skips ``finish``: a task the tool left
         running must not open a stream after it.
         """
-        self._accepting = False
+        self._ended.set()
         if self._timer is not None:
             self._timer.cancel()
         if self._opening is None:
             return
-        if self._opening.done():
-            self._stop_pings(self._opening)
-        else:
-            # Only an opened stream has pings to stop. Stopped from the opening itself, so that they stop even if
-            # the handler is cancelled while it waits here
-            self._opening.add_done_callback(self._stop_pings)
-            await asyncio.wait({self._opening})
-        if self._streaming:
+        # Only an opened stream has pings to stop. Stopped from the opening itself, so that they stop even if the
+        # handler is cancelled while it waits here
+        self._opening.add_done_callback(self._stop_pings)
+        await asyncio.wait({self._opening})
+        if self._sse is not None:
             try:
                 await self._sse.wait()
             except asyncio.CancelledError:
@@ -262,8 +260,8 @@ class _HeldResponse:
                 if self._handler_cancelling():
                     raise
 
-    def _stop_pings(self, opening: asyncio.Task[Any]) -> None:
-        if self._streaming:
+    def _stop_pings(self, opening: asyncio.Task[EventSourceResponse]) -> None:
+        if self._sse is not None:
             self._sse.stop_streaming()
 
     def _open_stream(self) -> None:
@@ -273,18 +271,20 @@ class _HeldResponse:
             # retrieved
             self._opening.add_done_callback(_retrieve_exception)
 
-    async def _prepare(self) -> None:
+    async def _prepare(self) -> EventSourceResponse:
         if self._request.transport is None:
             # aiohttp-sse asserts a transport on Linux, where it sets TCP_USER_TIMEOUT: a gone client must not reach it
-            raise ConnectionResetError("Client is gone")
+            raise ConnectionResetError
         # Marks the opening and the tasks it starts, which copy its context, even before it is self._opening, as
         # under an eager task factory. Set in the opening's own context, which ends with it
         _preparing.set(self)
-        await self._sse.prepare(self._request)
-        self._streaming = True
+        sse = EventSourceResponse(allow_all_methods=True)
+        await sse.prepare(self._request)
+        self._sse = sse
+        return sse
 
     def _handler_cancelling(self) -> bool:
-        return self._handler is not None and self._handler.cancelling() > self._cancels_before
+        return self._handler.cancelling() > self._cancels_before
 
     async def _write(self, data: str) -> None:
         self._open_stream()
@@ -295,24 +295,23 @@ class _HeldResponse:
             # Not cancelled with a sender cancelled meanwhile: the opening is shared. asyncio.wait rather than
             # asyncio.shield, which logs an opening that fails after its awaiter was cancelled at ERROR (Python 3.14)
             await asyncio.wait({self._opening})
-            self._opening.result()
-            await self._sse.send(data=data, event="message")
+            sse = self._opening.result()
+            await sse.send(data=data, event="message")
         except (ConnectionResetError, TimeoutError):
             # ConnectionResetError: the client closed the stream. TimeoutError: aiohttp-sse found the client
             # stalled past its send timeout and aborted the connection
             logger.debug("Client is gone: dropping the messages of this request from now on")
-            self._accepting = False
-            self._gone = True
+            self._gone.set()
 
 
 def _dump(response: JSONRPCResponse | JSONRPCError) -> str:
     """``response`` as JSON, or a ``-32603`` error with its id if it cannot be serialized."""
     try:
-        return response.model_dump_json(by_alias=True, exclude_none=True)
+        return response.model_dump_json(exclude_none=True)
     except PydanticSerializationError:
         logger.exception("Cannot serialize the response")
         error = ErrorData(code=INTERNAL_ERROR, message=INTERNAL_ERROR_MESSAGE)
-        return JSONRPCError(id=response.id, error=error).model_dump_json(by_alias=True, exclude_none=True)
+        return JSONRPCError(id=response.id, error=error).model_dump_json(exclude_none=True)
 
 
 def _retrieve_exception(task: asyncio.Task[Any]) -> None:

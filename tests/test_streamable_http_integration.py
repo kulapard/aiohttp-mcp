@@ -523,7 +523,7 @@ async def test_response_follows_a_notification_waiting_for_the_stream(
     call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
     app = build_mcp_app(mcp, path=TEST_PATH)
     with patch.object(EventSourceResponse, "prepare", signalling_prepare):
-        async with TestClient(TestServer(app)) as http:
+        async with TestClient(TestServer(app)) as http, asyncio.timeout(5.0):
             response = await http.post(TEST_PATH, json=call, headers=rpc_headers(protocol_version, call))
             messages = await response_messages(response)
             await asyncio.gather(*tasks)
@@ -870,7 +870,7 @@ class TestResponseThatCannotBeSerialized:
             return "\ud800"
 
         app = build_mcp_app(mcp, path=TEST_PATH)
-        async with TestClient(TestServer(app)) as http:
+        async with TestClient(TestServer(app)) as http, asyncio.timeout(5.0):
             response = await http.post(TEST_PATH, json=tools_call("bad_result"), headers=rpc_headers(None))
             *notifications, last = await response_messages(response)
 
