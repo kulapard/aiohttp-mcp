@@ -77,6 +77,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Registering a tool or prompt under a name already taken logged "already registered, overwriting" before the function was checked, so a function refused with `InvalidSignature` left that warning in the log though the old tool or prompt stayed. The warning is now logged only when the new one replaces it, as for a resource
 
 ### Changed
+- `ctx.app` is typed `aiohttp.web.Application` instead of `Any`, so a type checker checks its use and gives `ctx.app[key]` the type of the `web.AppKey`. Nothing changes at runtime
 - Clients no longer get the text of an unexpected exception, which can hold details of the server such as a connection string (issue #271). The server log has the exception with its traceback, now for tool errors too:
   - **A tool that raises anything but `ToolError`** gives the tool error `Error executing tool '<name>'`. A tool that raises, for example, `ValueError("...")` as feedback to the model must raise `ToolError("...")` instead, whose text the client still gets, as it does the validation error of arguments that do not match the input schema
   - **A tool result that does not match the output schema, or cannot be serialized,** gives `Tool output does not match its output schema` or `Failed to serialize tool output`, without the validation error, which quoted the value

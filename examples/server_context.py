@@ -3,7 +3,7 @@
 This example shows a real-world pattern:
 1. Store shared resources (DB pools, config, API clients) on the aiohttp app
 2. Access per-request data (auth credentials, user identity) via ctx
-3. Use ctx.app["key"] to read shared state from tools
+3. Use ctx.app[key], with a web.AppKey, to read shared state from tools
 
 Run with: uv run python examples/server_context.py
 """
@@ -21,7 +21,7 @@ from aiohttp_mcp import AiohttpMCP, build_mcp_app, get_current_context
 class DatabasePool:
     """Simulated database connection pool."""
 
-    def __init__(self, connection_string: str):
+    def __init__(self, connection_string: str) -> None:
         self.connection_string = connection_string
         self.is_connected = False
 
@@ -62,7 +62,7 @@ class DatabasePool:
 class ExternalAPIClient:
     """Simulated external API client."""
 
-    def __init__(self, base_url: str, api_key: str):
+    def __init__(self, base_url: str, api_key: str) -> None:
         self.base_url = base_url
         self.api_key = api_key
 
@@ -74,6 +74,12 @@ class ExternalAPIClient:
             "user": user_id,
             "api_key_used": self.api_key[:10] + "...",
         }
+
+
+# Keys of the shared resources on the aiohttp app; each carries the type of its value
+db_pool_key = web.AppKey("db_pool", DatabasePool)
+api_client_key = web.AppKey("api_client", ExternalAPIClient)
+config_key = web.AppKey("config", dict[str, Any])
 
 
 # Create MCP server
@@ -106,7 +112,7 @@ def get_user_id() -> str:
 async def query_database(sql: str) -> str:
     """Execute a database query with user identity for logging."""
     ctx = get_current_context()
-    db_pool: DatabasePool = ctx.app["db_pool"]
+    db_pool = ctx.app[db_pool_key]
     user_id = get_user_id()
     request = ctx.request
     client_ip = request.remote if request else "unknown"
@@ -128,7 +134,7 @@ async def query_database(sql: str) -> str:
 async def check_permissions(action: str) -> dict[str, object]:
     """Check if the current user has permission to perform an action."""
     ctx = get_current_context()
-    db_pool: DatabasePool = ctx.app["db_pool"]
+    db_pool = ctx.app[db_pool_key]
     user_id = get_user_id()
 
     permissions = await db_pool.get_user_permissions(user_id)
@@ -148,7 +154,7 @@ async def check_permissions(action: str) -> dict[str, object]:
 async def call_external_service(endpoint: str) -> dict[str, object]:
     """Call an external API using shared client and user identity."""
     ctx = get_current_context()
-    api_client: ExternalAPIClient = ctx.app["api_client"]
+    api_client = ctx.app[api_client_key]
     user_id = get_user_id()
 
     await ctx.info(f"External API call by user '{user_id}': {endpoint}")
@@ -164,7 +170,7 @@ async def call_external_service(endpoint: str) -> dict[str, object]:
 def get_config() -> dict[str, object]:
     """Get application configuration stored on the app."""
     ctx = get_current_context()
-    config: dict[str, Any] = ctx.app["config"]
+    config = ctx.app[config_key]
     user_id = get_user_id()
 
     return {
@@ -181,8 +187,8 @@ def get_config() -> dict[str, object]:
 def get_context_info() -> dict[str, Any]:
     """Show all available context information (for debugging)."""
     ctx = get_current_context()
-    config: dict[str, Any] = ctx.app["config"]
-    db_pool: DatabasePool = ctx.app["db_pool"]
+    config = ctx.app[config_key]
+    db_pool = ctx.app[db_pool_key]
     user_id = get_user_id()
 
     result: dict[str, Any] = {
@@ -191,7 +197,7 @@ def get_context_info() -> dict[str, Any]:
         "app_state": {
             "db_connected": db_pool.is_connected,
             "config_keys": list(config.keys()),
-            "api_client_available": "api_client" in ctx.app,
+            "api_client_available": api_client_key in ctx.app,
         },
     }
 
@@ -226,9 +232,9 @@ async def startup(app: web.Application) -> AsyncIterator[None]:
     }
 
     # Store shared resources on the aiohttp app
-    app["db_pool"] = db_pool
-    app["api_client"] = api_client
-    app["config"] = config
+    app[db_pool_key] = db_pool
+    app[api_client_key] = api_client
+    app[config_key] = config
 
     print("=== Startup Complete ===\n")
 

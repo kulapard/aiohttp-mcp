@@ -50,11 +50,6 @@ coverage.json
 htmlcov/
 mutants/
 
-# mypy
-.mypy_cache/
-.dmypy.json
-dmypy.json
-
 # Ruff
 .ruff_cache/
 

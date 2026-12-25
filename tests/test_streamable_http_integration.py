@@ -573,8 +573,8 @@ async def test_response_prepare_hook_that_logs_does_not_block_the_stream(
     app = build_mcp_app(build_notifying_mcp(), path=TEST_PATH)
     app.on_response_prepare.append(log_on_prepare)
     loop = asyncio.get_running_loop()
-    if eager:
-        loop.set_task_factory(asyncio.eager_task_factory)  # type: ignore[attr-defined,unused-ignore]
+    if eager and sys.version_info >= (3, 12):  # the condition of the skip, for ty
+        loop.set_task_factory(asyncio.eager_task_factory)
     try:
         async with TestClient(TestServer(app)) as http, asyncio.timeout(2.0):
             response = await http.post(TEST_PATH, json=call, headers=rpc_headers(protocol_version, call))

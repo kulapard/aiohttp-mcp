@@ -222,8 +222,8 @@ class TestOutputSchemaGeneration:
         assert tools[0].outputSchema is None
 
 
-def _no_annotation_tool(msg: str):  # type: ignore[no-untyped-def]
-    """Tool without return annotation — defined at module level to avoid mypy error."""
+def _no_annotation_tool(msg: str):  # noqa: ANN202
+    """Tool without return annotation"""
     return msg
 
 
@@ -254,7 +254,7 @@ class TestErrorPaths:
 
         @mcp.tool()
         def get_user() -> UserModel:
-            return object()  # type: ignore[return-value]
+            return object()  # ty: ignore[invalid-explicit-return]
 
         with pytest.raises(ToolError, match="does not match its output schema"):
             await mcp.call_tool("get_user", {})
@@ -433,7 +433,7 @@ class TestBackwardCompatibility:
 
         @mcp.tool()
         def get_user() -> UserModel:
-            return {"name": "Alice", "email": "a@b.com"}  # type: ignore[return-value]
+            return {"name": "Alice", "email": "a@b.com"}  # ty: ignore[invalid-explicit-return]
 
         result = (await mcp.call_tool("get_user", {})).content
         assert len(result) == 1
@@ -525,11 +525,13 @@ TEXT_CONTENT_ANNOTATIONS = [
     pytest.param("'TextContent'", id="quoted-under-postponed-evaluation"),
     pytest.param(CheckedText, id="subclass-with-validator"),
     pytest.param(
-        typing_extensions.TypeAliasType("Checked", CheckedText), id="extensions-alias-of-a-subclass-with-validator"
+        typing_extensions.TypeAliasType("Checked", CheckedText),
+        id="extensions-alias-of-a-subclass-with-validator",
     ),
     pytest.param(
         typing_extensions.TypeAliasType(
-            "Outer", Annotated[typing_extensions.TypeAliasType("Inner", CheckedText), "note"]
+            "Outer",
+            Annotated[typing_extensions.TypeAliasType("Inner", CheckedText), "note"],  # ty: ignore[invalid-type-form]
         ),
         id="extensions-alias-of-an-annotated-alias",
     ),
@@ -734,7 +736,7 @@ async def test_return_type_comes_from_an_explicit_signature() -> None:
     async def tool() -> dict[str, object]:
         return {"text": "hi", "internal": 42}
 
-    tool.__signature__ = inspect.signature(tool).replace(return_annotation=Payload)  # type: ignore[attr-defined]
+    tool.__signature__ = inspect.signature(tool).replace(return_annotation=Payload)  # ty: ignore[missing-attribute]
     registry = Registry()
     registry.register_tool(tool)
 
@@ -829,8 +831,8 @@ async def test_partial_with_its_own_signature_whose_function_wraps_it_back_regis
         return {"text": "hi"}
 
     tool = functools.partial(base)
-    tool.__signature__ = inspect.signature(base)  # type: ignore[attr-defined]
-    base.__wrapped__ = tool  # type: ignore[attr-defined]
+    tool.__signature__ = inspect.signature(base)  # ty: ignore[missing-attribute]
+    base.__wrapped__ = tool  # ty: ignore[missing-attribute]
     registry = Registry()
     registry.register_tool(tool, name="cycle")
 
@@ -842,7 +844,7 @@ async def test_partial_with_its_own_signature_whose_function_wraps_it_back_regis
 async def test_partial_whose_signature_is_none_resolves_in_its_function_module() -> None:
     # inspect.signature goes on to the partial's func when __signature__ is None
     tool = functools.partial(own_typed_dict_tool("OnlyHere", "Annotated['OnlyHere', 'note']"))
-    tool.__signature__ = None  # type: ignore[attr-defined]
+    tool.__signature__ = None  # ty: ignore[missing-attribute]
     registry = Registry()
     registry.register_tool(tool, name="own")
 
@@ -854,8 +856,8 @@ async def test_partial_whose_signature_is_none_resolves_in_its_function_module()
 async def test_wrapper_whose_signature_is_none_resolves_in_its_own_module() -> None:
     # inspect.signature does not go on to __wrapped__ when there is a __signature__, though it is None
     tool = own_typed_dict_tool("OnlyHere", "Annotated['OnlyHere', 'note']")
-    tool.__wrapped__ = lambda: None  # type: ignore[attr-defined]
-    tool.__signature__ = None  # type: ignore[attr-defined]
+    tool.__wrapped__ = lambda: None  # ty: ignore[missing-attribute]
+    tool.__signature__ = None  # ty: ignore[missing-attribute]
     registry = Registry()
     registry.register_tool(tool, name="own")
 
@@ -870,7 +872,7 @@ def test_partial_whose_function_wraps_it_back_is_refused(registered: str) -> Non
         return 1
 
     tool = functools.partial(base)
-    base.__wrapped__ = tool  # type: ignore[attr-defined]
+    base.__wrapped__ = tool  # ty: ignore[missing-attribute]
 
     with pytest.raises(InvalidSignature, match=r"^Tool 'cycle' "):
         Registry().register_tool(tool if registered == "partial" else base, name="cycle")
@@ -1167,7 +1169,7 @@ async def test_value_not_matching_its_schema_is_a_tool_error_at_every_version() 
 
     @mcp.tool()
     def count() -> int:
-        return "many"  # type: ignore[return-value]
+        return "many"  # ty: ignore[invalid-explicit-return]
 
     for version in [*LEGACY_VERSIONS, "2026-07-28"]:
         result = await request_result(mcp.server, "tools/call", {"name": "count"}, version)
@@ -1366,7 +1368,7 @@ IMAGE = ImageContent(data="abc", mimeType="image/png")
     ],
 )
 async def test_content_of_a_tool_without_a_return_annotation(value: Any, content: list[Content]) -> None:
-    def tool_fn():  # type: ignore[no-untyped-def]
+    def tool_fn():  # noqa: ANN202
         return value
 
     mcp = AiohttpMCP()
@@ -1379,7 +1381,7 @@ async def test_non_finite_float_without_a_return_annotation_is_a_tool_error() ->
     mcp = AiohttpMCP()
 
     @mcp.tool()
-    def ratio():  # type: ignore[no-untyped-def]
+    def ratio():  # noqa: ANN202
         return math.nan
 
     with pytest.raises(ToolError, match=r"^Failed to serialize tool output$"):
@@ -1440,7 +1442,7 @@ class Rounded(BaseModel):
     x: float
 
     @field_serializer("x")
-    def two_places(self, x: float):  # type: ignore[no-untyped-def]
+    def two_places(self, x: float):  # noqa: ANN201
         return round(x, 2)
 
 

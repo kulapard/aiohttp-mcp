@@ -37,7 +37,6 @@ clean:
 	rm -f `find . -type f -name '.*~' `
 	rm -rf `find . -name ".cache"`
 	rm -rf `find . -name ".pytest_cache"`
-	rm -rf `find . -name ".mypy_cache"`
 	rm -rf `find . -name ".ruff_cache"`
 	rm -rf htmlcov
 	rm -rf *.egg-info
@@ -87,13 +86,10 @@ cov-dev:
 	@open -n "file://`pwd`/htmlcov/index.html"
 
 # Run linting
-lint: pre-commit mypy ty
-
-mypy:
-	uv run mypy .
+lint: pre-commit ty
 
 ty:
-	uvx ty check
+	uv run ty check
 
 pre-commit:
 	uv run pre-commit run --all-files

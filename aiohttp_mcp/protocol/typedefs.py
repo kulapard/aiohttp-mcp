@@ -20,4 +20,4 @@ ResourceReader = Callable[[str], Awaitable[Iterable[Any]]]
 
 def get_fn_name(fn: Callable[..., Any]) -> str:
     """The ``__name__`` of a callable, or its class's for one without, such as a callable instance."""
-    return getattr(fn, "__name__", type(fn).__name__)
+    return getattr(fn, "__name__", type(fn).__name__)  # ty: ignore[unsound-return]

@@ -102,7 +102,7 @@ async def returns_coroutine(x: str) -> Any:
 
 
 def returns_future(x: str) -> "asyncio.Future[str]":
-    future: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+    future: asyncio.Future[str] = asyncio.Future()
     future.set_result(x + "!")
     return future
 
@@ -145,9 +145,9 @@ def returns_self_awaiting(x: str) -> str:
     return SelfAwaiting(x + "!")
 
 
-@types.coroutine
+@types.coroutine  # ty: ignore[dynamic-function-decorator-return]
 def generator_based_coroutine(x: str) -> Any:
-    yield from asyncio.sleep(0)
+    yield from asyncio.sleep(0)  # ty: ignore[not-iterable]
     return x + "!"
 
 
@@ -667,7 +667,7 @@ def injects_db_with_signature(**kwargs: Any) -> str:
 
 
 # The recipe for a wrapper that injects an argument: its own signature, without what it injects
-injects_db_with_signature.__signature__ = inspect.signature(lookup).replace(  # type: ignore[attr-defined]
+injects_db_with_signature.__signature__ = inspect.signature(lookup).replace(  # ty: ignore[missing-attribute]
     parameters=[inspect.signature(lookup).parameters["user_id"]]
 )
 

@@ -17,7 +17,7 @@ import contextlib
 import gc
 import json
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
@@ -86,7 +86,7 @@ def build_app(tool: Tool, handled: asyncio.Event, *, json_response: bool) -> web
 
 
 @asynccontextmanager
-async def calling_the_tool(url: str, protocol_version: str) -> AsyncIterator[None]:
+async def calling_the_tool(url: str, protocol_version: str) -> AsyncGenerator[None]:
     """A client that posts a call of the tool on a connection of its own, and closes it on exit.
 
     Its own socket, so that the close does not depend on how the aiohttp client treats a cancelled request.
@@ -339,7 +339,7 @@ async def next_message(response: ClientResponse) -> dict[str, Any]:
         line = await response.content.readline()
         assert line, "the stream ended"
         if line.startswith(b"data: "):
-            return json.loads(line.removeprefix(b"data: "))  # type: ignore[no-any-return]
+            return json.loads(line.removeprefix(b"data: "))
 
 
 @pytest.mark.parametrize("handler_cancellation", [False, True])

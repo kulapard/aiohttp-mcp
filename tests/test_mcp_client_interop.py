@@ -4,7 +4,7 @@ import asyncio
 import datetime
 import json
 import math
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from http import HTTPStatus
 from typing import Any
@@ -86,7 +86,7 @@ def build_app_builder(*, json_response: bool) -> AppBuilder:
     @mcp.tool()
     async def broken_user() -> User:
         """Return a value that does not match the declared type"""
-        return "not a user"  # type: ignore[return-value]
+        return "not a user"  # ty: ignore[invalid-explicit-return]
 
     @mcp.tool()
     async def aliased() -> Aliased:
@@ -97,7 +97,7 @@ def build_app_builder(*, json_response: bool) -> AppBuilder:
     async def mutated_user() -> User:
         """Return a model made invalid after construction"""
         user = User(name="Ann", age=30)
-        user.age = "oops"  # type: ignore[assignment]
+        user.age = "oops"  # ty: ignore[invalid-assignment]
         return user
 
     @mcp.tool()
@@ -108,7 +108,7 @@ def build_app_builder(*, json_response: bool) -> AppBuilder:
     @mcp.tool()
     async def coerced() -> dict[str, int]:
         """Return a value the output type coerces"""
-        return {"count": "3"}  # type: ignore[dict-item]
+        return {"count": "3"}  # ty: ignore[invalid-explicit-return]
 
     @mcp.resource("config://{service}")
     async def config(service: str) -> str:
@@ -124,7 +124,7 @@ def build_app_builder(*, json_response: bool) -> AppBuilder:
 
 
 @asynccontextmanager
-async def run_server(app_builder: AppBuilder) -> AsyncIterator[str]:
+async def run_server(app_builder: AppBuilder) -> AsyncGenerator[str]:
     async with TestServer(app_builder.build()) as server:
         yield str(server.make_url(PATH))
 
@@ -231,7 +231,7 @@ async def test_official_legacy_client_sets_a_log_level_that_no_later_request_kee
 
     async with run_server(build_app_builder(json_response=False)) as url:
         async with Client(url, mode="legacy", logging_callback=on_log) as client:
-            await client.set_logging_level("error")
+            await client.set_logging_level("error")  # ty: ignore[deprecated]
             # Without sessions the level changes nothing: the next request still gets its info message
             await client.call_tool("add", {"a": 1, "b": 2})
 
@@ -483,7 +483,7 @@ def build_structured_app_builder(*, json_response: bool) -> AppBuilder:
 
     @mcp.tool()
     async def wrong_count() -> int:
-        return "many"  # type: ignore[return-value]
+        return "many"  # ty: ignore[invalid-explicit-return]
 
     return AppBuilder(mcp=mcp, path=PATH, json_response=json_response)
 

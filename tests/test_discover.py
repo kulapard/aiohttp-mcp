@@ -77,11 +77,11 @@ def test_import_package_modules(test_project: Path, monkeypatch: MonkeyPatch) ->
     discover._import_package_modules("package1")
 
     # Verify modules were imported
-    # Ignore mypy errors for dynamic imports
-    import package1  # type: ignore[import-not-found]
-    import package1.module1  # type: ignore[import-not-found]
-    import package1.module2  # type: ignore[import-not-found]
-    import package1.subpackage.submodule  # type: ignore[import-not-found]
+    # ty cannot resolve them: they exist only while the test runs
+    import package1  # ty: ignore[import-not-found]
+    import package1.module1  # ty: ignore[import-not-found]
+    import package1.module2  # ty: ignore[import-not-found]
+    import package1.subpackage.submodule  # ty: ignore[import-not-found]
 
     # We know these attributes exist because we created them
     pkg1_mod1: Any = package1.module1
