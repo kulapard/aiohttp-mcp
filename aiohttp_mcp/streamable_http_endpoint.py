@@ -10,7 +10,7 @@ from collections.abc import Callable, Coroutine
 from http import HTTPStatus
 from typing import Any
 
-from aiohttp import web
+from aiohttp import hdrs, web
 
 from .admission import AdmittedBatch, Refused, admit
 from .protocol.models import (
@@ -66,7 +66,7 @@ class StreamableHTTPEndpoint:
     gets 405: without sessions there is no standalone GET stream and nothing for DELETE to end.
     """
 
-    def __init__(self, server: MCPServer, json_response: bool = False) -> None:
+    def __init__(self, server: MCPServer, json_response: bool) -> None:
         self.server = server
         self.json_response = json_response
         # The task of every request that runs, with the applications its request was routed through
@@ -148,36 +148,37 @@ class StreamableHTTPEndpoint:
         self,
         request: web.Request,
         handling: Coroutine[Any, Any, JSONRPCResponse | JSONRPCError],
-        *,
-        disconnect_cancels: bool,
+        served_version: str,
     ) -> JSONRPCResponse | JSONRPCError:
         """Await ``handling`` in its own task, checking every ``CONNECTION_CHECK_INTERVAL`` whether the client is
         still there.
 
-        With ``disconnect_cancels`` a client that is gone cancels the request: this raises
+        At a version with ``disconnect_cancels`` a client that is gone cancels the request: this raises
         ``asyncio.CancelledError`` into the handler, as aiohttp does when it cancels the handler on a disconnect
-        (``handler_cancellation=True``), and the request sends nothing more. Without it the request runs on: when
+        (``handler_cancellation=True``), and the request sends nothing more. At any other the request runs on: when
         aiohttp cancels the handler on the disconnect, the request goes on in its own task. Any other cancel of the
         handler, such as shutdown or the application's timeout, cancels the request at every version. A cancel
         less than ``CONNECTION_CHECK_INTERVAL`` after the client has gone is taken for the disconnect.
         """
+        disconnect_cancels = VERSION_RULES[served_version].disconnect_cancels
         task = asyncio.create_task(handling)
         self._running[task] = tuple(request.match_info.apps)
         task.add_done_callback(self._forget)
-        # The client was seen gone before any cancel: from then on a cancel of the handler is not the disconnect's
-        seen_gone = False
+        # None once the client was seen gone before any cancel: there is nothing left to check, and from then on a
+        # cancel of the handler is not the disconnect's
+        check_after: float | None = CONNECTION_CHECK_INTERVAL
         try:
             while True:
-                done, _ = await asyncio.wait({task}, timeout=None if seen_gone else CONNECTION_CHECK_INTERVAL)
+                done, _ = await asyncio.wait({task}, timeout=check_after)
                 if done:
                     return task.result()
                 if _client_gone(request):
                     if disconnect_cancels:
                         logger.debug("Client is gone: cancelling its request")
                         raise asyncio.CancelledError
-                    seen_gone = True
+                    check_after = None
         except asyncio.CancelledError:
-            if not disconnect_cancels and not seen_gone and _cancelled_on_disconnect(request):
+            if not disconnect_cancels and check_after is not None and _cancelled_on_disconnect(request):
                 # aiohttp cancelled the handler because the client left: the request runs on
                 raise
             self._cancel(task)
@@ -189,7 +190,7 @@ class StreamableHTTPEndpoint:
         if request.method != "POST":
             # 2025-11-25 allows 405 for GET and DELETE (Streamable HTTP, Listening for Messages from the Server and
             # Session Management); 2026-07-28 has no GET stream and no sessions. RFC 9110 requires Allow on a 405
-            return error_response("Method Not Allowed", HTTPStatus.METHOD_NOT_ALLOWED, headers={"Allow": "POST"})
+            return error_response("Method Not Allowed", HTTPStatus.METHOD_NOT_ALLOWED, headers={hdrs.ALLOW: "POST"})
 
         # The id of the JSON-RPC request this POST carries, once admission has read it: every later error carries it
         rpc_request_id: RequestId | None = None
@@ -232,43 +233,38 @@ class StreamableHTTPEndpoint:
 
         ``handle_request`` answers what this raises with 500.
         """
-        disconnect_cancels = VERSION_RULES[served_version].disconnect_cancels
         subscription = self.server.open_subscription(rpc_request, served_version)
         if isinstance(subscription, JSONRPCError):
-            return json_response(subscription, response_status(subscription, served_version))
-        if subscription is not None:
-            # Always SSE, also in JSON mode: its acknowledgement opens the stream, which carries the completion
-            # result when the subscription ends
-            return await respond(
-                request,
-                lambda send, method_found: self._handle_until_disconnect(
-                    request, self._listen(request, subscription, send), disconnect_cancels=disconnect_cancels
-                ),
-                served_version,
-            )
-        if self.json_response:
+            # Always -32602, to which no version ties a status
+            return json_response(subscription)
+        # A subscription is always SSE, also in JSON mode: its acknowledgement opens the stream, which carries the
+        # completion result when the subscription ends
+        if self.json_response and subscription is None:
             # A JSON response carries only the response: the request's notifications are dropped
             response = await self._handle_until_disconnect(
                 request,
                 self.server.handle_request(rpc_request, served_version, http_request=request),
-                disconnect_cancels=disconnect_cancels,
+                served_version,
             )
             return json_response(response, response_status(response, served_version))
-        return await respond(
-            request,
-            lambda send, method_found: self._handle_until_disconnect(
-                request,
-                self.server.handle_request(
+
+        def handle(
+            send: NotificationSink, method_found: Callable[[], None]
+        ) -> Coroutine[Any, Any, JSONRPCResponse | JSONRPCError]:
+            handling: Coroutine[Any, Any, JSONRPCResponse | JSONRPCError]
+            if subscription is not None:
+                handling = self._listen(request, subscription, send)
+            else:
+                handling = self.server.handle_request(
                     rpc_request,
                     served_version,
                     http_request=request,
                     send_notification=send,
                     method_found=method_found,
-                ),
-                disconnect_cancels=disconnect_cancels,
-            ),
-            served_version,
-        )
+                )
+            return self._handle_until_disconnect(request, handling, served_version)
+
+        return await respond(request, handle, served_version)
 
     async def _handle_batch(self, request: web.Request, batch: AdmittedBatch) -> web.StreamResponse:
         """Handle the requests of a batch concurrently, and answer each.
@@ -310,7 +306,7 @@ class StreamableHTTPEndpoint:
         return await self._handle_until_disconnect(
             request,
             self._handle_element(request, element, served_version, send_notification, method_found),
-            disconnect_cancels=VERSION_RULES[served_version].disconnect_cancels,
+            served_version,
         )
 
     async def _handle_element(
