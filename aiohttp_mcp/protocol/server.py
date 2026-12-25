@@ -181,7 +181,8 @@ class MCPServer:
         try:
             result = await self._dispatch(method, params, served_version, method_found)
         finally:
-            running = False
+            # None is as falsy as False, and ``and running`` is all that reads it
+            running = False  # pragma: no mutate
             reset_current_context(token)
         return JSONRPCResponse(id=request_id, result=self._with_modern_fields(result, method, served_version))
 
@@ -202,13 +203,15 @@ class MCPServer:
         # Subscriptions, Receiving Notifications: the subscription ID "is the JSON-RPC ID of the
         # `subscriptions/listen` request"
         meta = {SUBSCRIPTION_ID_META_KEY: request.id}
+        # subscriptions/listen is not a CACHEABLE_METHODS member, so a method of None adds the same fields
+        completed = self._with_modern_fields({"_meta": dict(meta)}, request.method, served_version)  # pragma: no mutate
         return Subscription(
             acknowledgement=JSONRPCNotification(
                 method="notifications/subscriptions/acknowledged", params={"_meta": meta, "notifications": {}}
             ),
             completion=JSONRPCResponse(
                 id=request.id,
-                result=self._with_modern_fields({"_meta": dict(meta)}, request.method, served_version),
+                result=completed,
             ),
         )
 
@@ -241,7 +244,7 @@ class MCPServer:
 
     def _handle_initialize(self, params: dict[str, Any]) -> dict[str, Any]:
         """Handle the initialize request."""
-        client_version = params.get("protocolVersion", LATEST_PROTOCOL_VERSION)
+        client_version = params.get("protocolVersion")
 
         # initialize agrees only on a legacy version: 2026-07-28 has no handshake
         if client_version in LEGACY_PROTOCOL_VERSIONS:
@@ -267,7 +270,7 @@ class MCPServer:
         )
 
         # Serialize with version-aware field handling
-        result_dict = result.model_dump(by_alias=True, exclude_none=True)
+        result_dict = result.model_dump(exclude_none=True)
         result_dict["serverInfo"] = self._server_info_dict(negotiated_version)
 
         return result_dict
@@ -287,7 +290,7 @@ class MCPServer:
             capabilities=capabilities,
             instructions=self.instructions,
         )
-        return result.model_dump(mode="json", exclude_none=True)
+        return result.model_dump(exclude_none=True)
 
     async def _dispatch(
         self, method: str, params: dict[str, Any], version: str, method_found: Callable[[], None] | None = None
@@ -476,4 +479,5 @@ def _set_level(params: dict[str, Any]) -> dict[str, Any]:
 
 def _known_level(value: Any) -> LoggingLevel | None:
     """``value`` if it is a log level, else None."""
-    return cast(LoggingLevel, value) if value in LOG_LEVELS else None
+    # cast(None, value) returns value: a cast does nothing at run time
+    return cast(LoggingLevel, value) if value in LOG_LEVELS else None  # pragma: no mutate

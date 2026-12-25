@@ -3,11 +3,12 @@
 Tests MCPServer.handle_request, which handles one JSON-RPC request and returns its response.
 """
 
-from collections.abc import Callable
+import logging
+from collections.abc import Callable, Iterable
 from typing import Annotated, Any
 
 import pytest
-from pydantic import AfterValidator, TypeAdapter
+from pydantic import AfterValidator, AnyUrl, TypeAdapter
 
 from aiohttp_mcp.protocol.context import Context, get_current_context
 from aiohttp_mcp.protocol.models import (
@@ -21,6 +22,8 @@ from aiohttp_mcp.protocol.models import (
     JSONRPCNotification,
     JSONRPCRequest,
     JSONRPCResponse,
+    ReadResourceContents,
+    TextResourceContents,
 )
 from aiohttp_mcp.protocol.registry import Registry, ToolError
 from aiohttp_mcp.protocol.server import MCPServer
@@ -789,3 +792,107 @@ class TestListCursor:
     ) -> None:
         result = await _run_request(server, JSONRPCRequest(id=1, method=method, params=params))
         assert "_error" not in result
+
+
+MODERN = "2026-07-28"
+
+
+class TestResultShapes:
+    async def test_initialize_result_has_exactly_the_fields_of_the_spec(self) -> None:
+        server = MCPServer(name="test-server", version="2.0.0", instructions="Be kind")
+        request = JSONRPCRequest(id=1, method="initialize", params={"protocolVersion": "2025-06-18"})
+
+        assert await _run_request(server, request) == {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {"logging": {}, "prompts": {}, "resources": {}, "tools": {}},
+            "serverInfo": {"name": "test-server", "version": "2.0.0"},
+            "instructions": "Be kind",
+        }
+
+    async def test_initialize_without_a_version_agrees_on_the_latest(self, server: MCPServer) -> None:
+        result = await _run_request(server, JSONRPCRequest(id=1, method="initialize"))
+
+        assert result["protocolVersion"] == LATEST_PROTOCOL_VERSION
+
+    async def test_discover_lists_the_supported_versions_and_capabilities(self) -> None:
+        server = MCPServer(instructions="Be kind")
+
+        result = await _run_request(server, JSONRPCRequest(id=1, method="server/discover"), MODERN)
+
+        assert result["supportedVersions"] == server.supported_versions
+        assert result["capabilities"] == {"logging": {}, "prompts": {}, "resources": {}, "tools": {}}
+        assert result["instructions"] == "Be kind"
+
+    @pytest.mark.parametrize(
+        ("method", "field"),
+        [
+            ("tools/list", "tools"),
+            ("resources/list", "resources"),
+            ("resources/templates/list", "resourceTemplates"),
+            ("prompts/list", "prompts"),
+        ],
+    )
+    async def test_log_names_the_field_a_list_leaves_out(
+        self, method: str, field: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """2025-03-26 has no ``title``: the debug log says where in the result the server left it out."""
+        registry = Registry()
+        registry.register_tool(lambda: "x", name="t", title="T")
+        registry.register_resource(lambda: "x", uri="t://r", name="r", title="R")
+        registry.register_resource(lambda m: "x", uri="e://{m}", name="e", title="E")
+        registry.register_prompt(lambda: "x", name="p", title="P")
+
+        with caplog.at_level(logging.DEBUG, logger="aiohttp_mcp.protocol.versions"):
+            result = await _run_request(MCPServer(registry=registry), JSONRPCRequest(id=1, method=method), "2025-03-26")
+
+        assert "title" not in result[field][0]
+        assert [r.getMessage() for r in caplog.records] == [f"Protocol 2025-03-26: removed {field}[0].title"]
+
+    async def test_log_names_the_field_the_contents_of_a_resource_leave_out(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A registry may return contents with ``_meta``, which 2025-03-26 does not have."""
+
+        class MetaRegistry(Registry):
+            async def read_resource(self, uri: AnyUrl | str) -> Iterable[ReadResourceContents]:
+                return [TextResourceContents.model_validate({"uri": str(uri), "text": "x", "_meta": {"a": 1}})]
+
+        request = JSONRPCRequest(id=1, method="resources/read", params={"uri": "t://r"})
+
+        with caplog.at_level(logging.DEBUG, logger="aiohttp_mcp.protocol.versions"):
+            result = await _run_request(MCPServer(registry=MetaRegistry()), request, "2025-03-26")
+
+        assert result == {"contents": [{"uri": "t://r", "text": "x"}]}
+        assert [r.getMessage() for r in caplog.records] == ["Protocol 2025-03-26: removed contents[0]._meta"]
+
+
+class TestSubscriptionListen:
+    def test_without_notifications_is_invalid_params(self, server: MCPServer) -> None:
+        request = JSONRPCRequest(id=7, method="subscriptions/listen", params={})
+
+        refusal = server.open_subscription(request, MODERN)
+
+        assert isinstance(refusal, JSONRPCError)
+        assert refusal.error.code == INVALID_PARAMS
+        assert refusal.error.message == "Invalid params: notifications must be an object"
+
+    def test_acknowledges_and_completes(self, server: MCPServer) -> None:
+        request = JSONRPCRequest(id=7, method="subscriptions/listen", params={"notifications": {}})
+
+        subscription = server.open_subscription(request, MODERN)
+
+        assert subscription is not None
+        assert not isinstance(subscription, JSONRPCError)
+        assert subscription.acknowledgement.method == "notifications/subscriptions/acknowledged"
+        assert subscription.completion.id == 7
+        assert subscription.completion.result["resultType"] == "complete"
+        assert "ttlMs" not in subscription.completion.result
+
+
+class TestSetLevelMessage:
+    async def test_unknown_level_says_so(self, server: MCPServer) -> None:
+        request = JSONRPCRequest(id=1, method="logging/setLevel", params={"level": "verbose"})
+
+        result = await _run_request(server, request, "2025-11-25")
+
+        assert result["_error"]["message"] == "Invalid params: unknown log level"
