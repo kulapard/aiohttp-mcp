@@ -72,15 +72,20 @@ def test_answered(login: str, head: str, expected: bool) -> None:
 
 
 @pytest.mark.parametrize(
-    ("ref", "source", "expected"),
+    ("ref", "source", "draft", "expected"),
     [
-        pytest.param("sandcastle/sequential-reviewer/1", {"full_name": "kulapard/aiohttp-mcp"}, True, id="own"),
-        pytest.param("kulapard/sandcastle", {"full_name": "kulapard/aiohttp-mcp"}, False, id="another-branch"),
-        pytest.param("sandcastle/sequential-reviewer/1", {"full_name": "someone/aiohttp-mcp"}, False, id="fork"),
-        pytest.param("sandcastle/sequential-reviewer/1", None, False, id="deleted-fork"),
+        pytest.param("sandcastle/sequential-reviewer/1", "kulapard/aiohttp-mcp", False, True, id="own"),
+        pytest.param("sandcastle/sequential-reviewer/1", "kulapard/aiohttp-mcp", True, False, id="draft"),
+        pytest.param("kulapard/sandcastle", "kulapard/aiohttp-mcp", False, False, id="another-branch"),
+        pytest.param("sandcastle/sequential-reviewer/1", "someone/aiohttp-mcp", False, False, id="fork"),
+        pytest.param("sandcastle/sequential-reviewer/1", None, False, False, id="deleted-fork"),
     ],
 )
-def test_is_own(ref: str, source: dict[str, str] | None, expected: bool) -> None:
-    pull = {"head": {"ref": ref, "repo": source}, "base": {"repo": {"full_name": "kulapard/aiohttp-mcp"}}}
+def test_is_candidate(ref: str, source: str | None, draft: bool, expected: bool) -> None:
+    pull = {
+        "head": {"ref": ref, "repo": source and {"full_name": source}},
+        "base": {"repo": {"full_name": "kulapard/aiohttp-mcp"}},
+        "draft": draft,
+    }
 
-    assert revision.is_own(pull) is expected
+    assert revision.is_candidate(pull) is expected

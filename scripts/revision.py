@@ -6,6 +6,7 @@ the oldest such pull request as JSON, or ``null``.
 The verdict is the last line of a review by ``korok-crew[bot]``, before the line that names the model. Only the latest
 verdict on the current head counts. A head Sandcastle has answered without a commit is not taken again: its comment
 makes the reviewer review the same head once more, under a new ID, so that the ID of the review would not end the loop.
+A draft waits for the maintainer and is skipped.
 
 Usage: ``uv run scripts/revision.py``
 """
@@ -56,11 +57,14 @@ def answered(comments: list[dict[str, Any]], host: str, head: str) -> bool:
     return any((comment["user"] or {}).get("login") == host and marker in comment["body"] for comment in comments)
 
 
-def is_own(pull: dict[str, Any]) -> bool:
-    """Whether the pull request is from a Sandcastle branch of this repository, not of a fork."""
+def is_candidate(pull: dict[str, Any]) -> bool:
+    """Whether the pull request is from a Sandcastle branch of this repository, not of a fork, and not a draft."""
     source = pull["head"]["repo"]  # null when the fork is deleted
     return bool(
-        pull["head"]["ref"].startswith(BRANCHES) and source and source["full_name"] == pull["base"]["repo"]["full_name"]
+        pull["head"]["ref"].startswith(BRANCHES)
+        and source
+        and source["full_name"] == pull["base"]["repo"]["full_name"]
+        and not pull["draft"]  # main.mts opens a draft when the maintainer has to decide
     )
 
 
@@ -83,7 +87,7 @@ def main() -> None:
     found = None
     for pull in api("pulls?state=open&sort=created&direction=asc&per_page=100"):
         number, branch = pull["number"], pull["head"]["ref"]
-        if not is_own(pull) or branch not in heads:
+        if not is_candidate(pull) or branch not in heads:
             continue
         head = heads[branch]
         review = requesting_review(api(f"pulls/{number}/reviews?per_page=100"), head)
