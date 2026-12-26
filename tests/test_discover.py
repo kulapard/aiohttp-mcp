@@ -6,7 +6,9 @@ from typing import Any
 
 import pytest
 from _pytest.monkeypatch import MonkeyPatch
+from aiohttp import web
 
+from aiohttp_mcp import AiohttpMCP, setup_mcp_subapp
 from aiohttp_mcp.utils import discover
 
 
@@ -128,6 +130,15 @@ def test_discover_modules_with_specific_package(test_project: Path, monkeypatch:
     assert "package1.module1" not in sys.modules
     assert "package1.module2" not in sys.modules
     assert "package1.subpackage.submodule" not in sys.modules
+
+
+def test_subapp_imports_the_given_packages(test_project: Path, monkeypatch: MonkeyPatch, mcp: AiohttpMCP) -> None:
+    monkeypatch.syspath_prepend(str(test_project))
+
+    setup_mcp_subapp(web.Application(), mcp, package_names=["package2"])
+
+    assert "package2.module" in sys.modules
+    assert "package1" not in sys.modules
 
 
 def test_import_package_modules_with_invalid_package(test_project: Path, monkeypatch: MonkeyPatch) -> None:

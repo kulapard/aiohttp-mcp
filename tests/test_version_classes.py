@@ -471,6 +471,23 @@ async def test_removed_fields_and_replaced_blocks_are_logged_by_path(caplog: pyt
     ]
 
 
+async def test_changes_inside_a_prompt_result_are_logged_by_path(caplog: pytest.LogCaptureFixture) -> None:
+    def notes() -> list[PromptMessage]:
+        text = TextContent(text="hi", annotations=ANNOTATIONS)
+        return [PromptMessage(role="user", content=text), PromptMessage(role="user", content=LINK)]
+
+    registry = Registry()
+    registry.register_prompt(notes)
+    caplog.set_level(logging.DEBUG, logger=LOGGER)
+
+    await request_result(MCPServer(registry=registry), "prompts/get", {"name": "notes"}, "2025-03-26")
+
+    assert caplog.messages == [
+        "Protocol 2025-03-26: removed messages[0].content.annotations.lastModified",
+        "Protocol 2025-03-26: replaced messages[1].content",
+    ]
+
+
 @pytest.mark.parametrize(
     ("version", "removed"),
     [("2025-03-26", True), ("2025-06-18", True), ("2025-11-25", True), ("2026-07-28", False)],

@@ -546,8 +546,13 @@ def test_discover_modules_raises_for_a_refused_form(tmp_path: Any, monkeypatch: 
     )
     monkeypatch.syspath_prepend(str(tmp_path))
 
-    with pytest.raises(InvalidSignature, match=r"^Tool 'numbers' parameter x is positional-only"):
-        discover_modules(["refused_forms_pkg"])
+    try:
+        with pytest.raises(InvalidSignature, match=r"^Tool 'numbers' parameter x is positional-only"):
+            discover_modules(["refused_forms_pkg"])
+    finally:
+        # mutmut forks its test runs from one process: a package left here outlives tmp_path, and the test then
+        # fails on every mutant
+        sys.modules.pop("refused_forms_pkg", None)
 
 
 def needs_x(x: str) -> str:

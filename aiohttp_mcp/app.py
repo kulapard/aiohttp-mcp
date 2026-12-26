@@ -117,7 +117,7 @@ def setup_mcp_subapp(
     """Set up the MCP server sub-application with the given prefix."""
     discover_modules(package_names)
 
-    app_builder = AppBuilder(mcp=mcp, path=prefix, json_response=json_response, allowed_origins=allowed_origins)
+    app_builder = AppBuilder(mcp=mcp, json_response=json_response, allowed_origins=allowed_origins)
     app.add_subapp(prefix, app_builder.build(is_subapp=True))
     # A sub-application cleans up after the application's own cleanup_ctx: cancel the requests before that
     app_builder.end_requests_on_shutdown(app)

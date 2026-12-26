@@ -154,17 +154,6 @@ pythonpath = ["scripts"]
 
 [tool.mutmut]
 source_paths = ["aiohttp_mcp"]
-# The modules under the mutation gate (make mutation); #260 adds the others one by one
-only_mutate = [
-    "aiohttp_mcp/admission.py",
-    "aiohttp_mcp/origin.py",
-    "aiohttp_mcp/protocol/contract.py",
-    "aiohttp_mcp/protocol/func_metadata.py",
-    "aiohttp_mcp/protocol/registry.py",
-    "aiohttp_mcp/protocol/server.py",
-    "aiohttp_mcp/streamable_http.py",
-    "aiohttp_mcp/streamable_http_endpoint.py",
-]
 # Logger calls: the whole call, on however many lines it is written
 do_not_mutate_patterns = ['\blogger\.(debug|info|warning|error|exception|critical)\(']
 # tests/test_crap.py and tests/test_mutation.py import from it
