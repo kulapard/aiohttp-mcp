@@ -838,3 +838,25 @@ async def test_output_schema_of_an_iterator_spelled_otherwise(annotation: Any, s
     [tool] = await registry.list_tools()
 
     assert tool.outputSchema == schema
+
+
+class UnhashableNote:
+    __hash__ = None
+
+
+Tree = typing_extensions.TypeAliasType("Tree", Annotated[dict[str, "Tree"], UnhashableNote()])
+
+
+async def test_recursive_alias_with_unhashable_metadata_keeps_its_output_schema() -> None:
+    """An alias that holds no iterator stays the alias: pydantic resolves its reference to itself only there."""
+
+    def tree() -> Tree:
+        return {}
+
+    registry = Registry()
+    registry.register_tool(tree, name="t")
+
+    [tool] = await registry.list_tools()
+
+    schema = {"type": "object", "additionalProperties": {"$ref": "#/$defs/Tree"}}
+    assert tool.outputSchema == {"$defs": {"Tree": schema}, "$ref": "#/$defs/Tree"}

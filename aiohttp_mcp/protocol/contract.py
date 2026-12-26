@@ -311,7 +311,9 @@ def _iterator_as_list(tp: Any, seen_aliases: set[int]) -> Any:
         return tp if listed is value else listed
     origin, args = get_origin(tp), get_args(tp)
     if origin is Annotated:
-        return Annotated[(_iterator_as_list(args[0], seen_aliases), *args[1:])]
+        listed = _iterator_as_list(args[0], seen_aliases)
+        # A copy would not be the type itself: typing caches Annotated only if its metadata is hashable
+        return tp if listed is args[0] else Annotated[(listed, *args[1:])]
     return GenericAlias(list, args[0]) if origin in _ITERATORS and args else tp
 
 
