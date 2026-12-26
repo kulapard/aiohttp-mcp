@@ -2,6 +2,7 @@
 
 import io
 import json
+import re
 import urllib.error
 import urllib.request
 from email.message import Message
@@ -265,7 +266,7 @@ def test_error_of_jev_changes_nothing(services: Services, error: Exception, mess
     services.issues = [listed(1)]
     services.answers = {1: error}
 
-    with pytest.raises((RuntimeError, OSError), match=message):
+    with pytest.raises((RuntimeError, OSError), match=f"{re.escape(message)}>?$"):
         readiness.next_issue()
     assert services.writes == []
 
@@ -306,6 +307,14 @@ def test_check_prints_the_decision_and_changes_nothing(
         ],
         "review": True,
     }
+    assert services.writes == []
+
+
+def test_hand_back_without_questions_changes_nothing(services: Services, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("sys.argv", ["readiness.py", "--hand-back", "1"])
+
+    with pytest.raises(SystemExit):
+        readiness.main()
     assert services.writes == []
 
 
