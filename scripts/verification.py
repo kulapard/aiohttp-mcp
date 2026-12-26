@@ -30,7 +30,7 @@ import json
 import subprocess
 import sys
 from collections.abc import Sequence
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
@@ -38,7 +38,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 MAX_VERIFICATIONS = 3
 # Lines added to the package from which a change is large (#297)
 LARGE = 50
-AXES = ("design", "spec", "standards")
+Axis = Literal["design", "spec", "standards"]
 # How the message of a failed turn begins when Codex is at a limit: the maintainer's list in #296
 LIMITS = (
     "You\u2019ve hit your usage limit",
@@ -53,7 +53,7 @@ class Finding(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     severity: Literal["blocker", "should-fix", "nit"]
-    axis: Literal["design", "spec", "standards"]
+    axis: Axis
     file: str
     line: int
     problem: str
@@ -77,7 +77,7 @@ def added_lines(worktree: str) -> int:
 def verifiers(added: int, optional: bool) -> list[str]:
     """Who verifies a change. ``optional`` is for a small mechanical one, which needs nobody unless it is large."""
     if added >= LARGE:
-        return list(AXES)
+        return list(get_args(Axis))
     return [] if optional else ["all"]
 
 
@@ -125,16 +125,18 @@ def to_fix(verification: dict[str, Any]) -> list[Finding]:
 
 
 def failures(verification: dict[str, Any]) -> list[str]:
-    """Why each attempt that gave no valid report failed."""
+    """Why each verifier that did not finish failed, with both reasons if Claude Code failed too."""
+    unfinished = {attempt["verifier"] for attempt in final(verification) if result(attempt)[1]}
     return [
-        f"{NAMES[attempt['by']]}{role(attempt)}: {failure}"
+        f"{NAMES[attempt['by']]}{among([attempt['verifier']])}: {result(attempt)[1]}"
         for attempt in verification["attempts"]
-        if (failure := result(attempt)[1])
+        if attempt["verifier"] in unfinished
     ]
 
 
-def role(attempt: dict[str, Any]) -> str:
-    return "" if attempt["verifier"] == "all" else f" ({attempt['verifier']})"
+def among(names: list[str]) -> str:
+    """Which verifiers of several, in brackets. Empty for the one that does it all."""
+    return "" if names == ["all"] else f" ({', '.join(names)})"
 
 
 def listed(finding: Finding) -> str:
@@ -159,10 +161,15 @@ def history(rounds: list[dict[str, Any]]) -> list[str]:
 def note(rounds: list[dict[str, Any]], draft: str | None) -> str:
     """What the pull request says about the verification. ``draft`` is why it is a draft, if it is one."""
     by_claude = [
-        f"{number}{role(attempt)}"
+        f"{number}{among(names)}"
         for number, verification in enumerate(rounds, 1)
-        for attempt in final(verification)
-        if attempt["by"] == "claude" and result(attempt)[1] is None
+        if (
+            names := [
+                attempt["verifier"]
+                for attempt in final(verification)
+                if attempt["by"] == "claude" and result(attempt)[1] is None
+            ]
+        )
     ]
     parts = [draft] if draft else []
     if by_claude:

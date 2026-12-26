@@ -24,7 +24,7 @@ Review `git diff origin/master...HEAD`.
 
 - Review along {{AXES}} of **Three axes** in `docs/agents/review-brief.md`, and look for a decision that settles a finding as its **Decisions already made** says. The rest of that file is for another kind of reviewer.
 - The third axis includes the style: hold it against `.sandcastle/CODING_STANDARDS.md`.
-- If you have only one axis, two other verifiers do the other two at the same time, in this same worktree. Leave those axes to them, with the earlier findings on them.
+- If you have only one axis, two other verifiers do the other two, in this same worktree. Leave those axes to them, with the earlier findings on them.
 - Check each earlier finding on your axes: is it fixed, with a test that fails without the fix, or does the evidence of its rejection hold? Report it again if not. Look for what the fixes broke.
 - Confirm a finding before you report it: read the code it is about, and run it where you can.
 

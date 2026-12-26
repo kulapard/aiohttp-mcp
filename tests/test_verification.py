@@ -55,8 +55,8 @@ def verified(*attempts: dict[str, Any], answer: str | None = None) -> dict[str, 
     return {"attempts": list(attempts), "answer": answer}
 
 
-AT_LIMIT = codex(error="exit code 1", events=LIMIT_EVENTS)
 LIMITED = {"error": "exit code 1", "events": LIMIT_EVENTS}
+AT_LIMIT = codex(**LIMITED)
 FIXED = verified(codex(report(finding())), answer="Fixed, with a test.")
 
 
@@ -280,9 +280,28 @@ def test_claude_is_not_tried_when_another_verifier_failed() -> None:
     assert f"```text\nCodex (spec): {LIMIT}\nCodex (standards): timed out\n```" in decision["note"]
 
 
+def test_a_draft_gives_no_reason_for_a_verifier_that_claude_finished() -> None:
+    limited = [codex(**LIMITED, verifier=axis) for axis in ("spec", "standards")]
+    done = [claude(report(), verifier="spec"), claude(error="Idle for 600 s", verifier="standards")]
+
+    assert verification.decide([verified(codex(report(), verifier="design"), *limited, *done)]) == {
+        "next": "draft",
+        "verifiers": [],
+        "findings": [],
+        "note": (
+            "## Verification\n\n"
+            "**Draft: verification 1 did not finish, so this branch is not verified.**\n\n"
+            f"```text\nCodex (standards): {LIMIT}\nClaude Code (standards): Idle for 600 s\n```\n\n"
+            "Codex was at its usage limit in verification 1 (spec) of 1: Claude Code did it instead, with the model of "
+            "the implementer."
+        ),
+    }
+
+
 def test_note_names_the_verifiers_claude_stood_in_for() -> None:
-    clean = [codex(report(), verifier="design"), codex(**LIMITED, verifier="spec"), STANDARDS]
-    rounds = [verified(*clean, claude(report(), verifier="spec"))]
+    limited = [codex(**LIMITED, verifier=axis) for axis in ("spec", "standards")]
+    done = [claude(report(), verifier=axis) for axis in ("spec", "standards")]
+    rounds = [verified(codex(report(), verifier="design"), *limited, *done)]
 
     assert verification.decide(rounds) == {
         "next": "open",
@@ -290,8 +309,8 @@ def test_note_names_the_verifiers_claude_stood_in_for() -> None:
         "findings": [],
         "note": (
             "## Verification\n\n"
-            "Codex was at its usage limit in verification 1 (spec) of 1: Claude Code did it instead, with the model of "
-            "the implementer."
+            "Codex was at its usage limit in verification 1 (spec, standards) of 1: Claude Code did it instead, with "
+            "the model of the implementer."
         ),
     }
 
