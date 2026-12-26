@@ -78,7 +78,8 @@ def main() -> None:
     # The heads from git: for a moment after a push the API can still give the old one, with the review just handled
     refs = output("git", "ls-remote", "origin", f"refs/heads/{BRANCHES}*")
     heads = {ref.removeprefix("refs/heads/"): sha for sha, ref in (line.split("\t") for line in refs.splitlines())}
-    host = output("gh", "api", "user", "--jq", ".login").strip()
+    # Not "gh api user", which refuses the token of a GitHub App
+    host = output("gh", "api", "graphql", "-f", "query={viewer{login}}", "--jq", ".data.viewer.login").strip()
     found = None
     for pull in api("pulls?state=open&sort=created&direction=asc&per_page=100"):
         number, branch = pull["number"], pull["head"]["ref"]
