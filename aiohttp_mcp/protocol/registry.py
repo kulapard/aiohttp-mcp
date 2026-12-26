@@ -19,6 +19,7 @@ from .contract import Contract, refuse_x_mcp_header
 from .func_metadata import InvalidSignature, call_awaiting, resolved_signature
 from .models import (
     Annotations,
+    BinaryContent,
     BlobResourceContents,
     CallToolResult,
     GetPromptResult,
@@ -212,7 +213,9 @@ class Registry:
         tool_description = description or fn.__doc__ or ""
 
         ctx_kwarg = find_context_kwarg(signature)
-        contract = Contract.of(fn, signature, label, skip_names=[p for p in signature.parameters if p == ctx_kwarg])
+        contract = Contract.of(
+            fn, signature, label, [p for p in signature.parameters if p == ctx_kwarg], ready=(BinaryContent,)
+        )
         refuse_x_mcp_header(contract.input_schema, get_fn_name(fn))
 
         if tool_name in self._tools and self._warn_on_duplicate_tools:

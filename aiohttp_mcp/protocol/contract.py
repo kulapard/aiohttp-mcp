@@ -30,7 +30,16 @@ from pydantic.errors import PydanticUndefinedAnnotation, PydanticUserError
 from typing_extensions import TypeAliasType  # not declared: see func_metadata
 
 from .func_metadata import TYPE_ALIASES, InvalidSignature
-from .models import AudioContent, Content, EmbeddedResource, GetPromptResult, ImageContent, ResourceLink, TextContent
+from .models import (
+    AudioContent,
+    BinaryContent,
+    Content,
+    EmbeddedResource,
+    GetPromptResult,
+    ImageContent,
+    ResourceLink,
+    TextContent,
+)
 from .typedefs import get_fn_name
 
 logger = logging.getLogger(__name__)
@@ -108,8 +117,8 @@ class Contract:
         """The contract of ``fn`` with ``signature``, resolved (``resolved_signature``).
 
         ``label`` names what is registered in a refusal, as ``Tool 'name'``. ``skip_names`` are parameters a client
-        does not pass, such as the ``Context``. ``ready`` are types that go out as they are, next to content blocks:
-        the messages of a prompt.
+        does not pass, such as the ``Context``. ``ready`` are types that are no data, next to content blocks: the
+        messages of a prompt, and the ``BinaryContent`` of a tool, which nothing else may return.
         """
         try:
             arg_model = _argument_model(fn, signature, label, skip_names)
@@ -166,7 +175,7 @@ class Contract:
         """
         checked = self.checked(value)
         if self.output_schema is None:
-            return Result(self._blocks(checked))
+            return Result(self._blocks(_encoded(checked)))
         data = self._data(checked)
         return Result([TextContent(text=_json(data))], data)
 
@@ -222,6 +231,15 @@ class Contract:
         return data
 
 
+def _encoded(value: Any) -> Any:
+    """What a tool returned, with each ``BinaryContent``, alone or in a list or tuple, as its content block."""
+    if isinstance(value, BinaryContent):
+        return value.block()
+    if isinstance(value, list | tuple) and any(isinstance(item, BinaryContent) for item in value):
+        return [item.block() if isinstance(item, BinaryContent) else item for item in value]
+    return value
+
+
 def _block(value: Any) -> Content:
     """The content block for a value no schema describes: a block or text as it is, anything else as its JSON."""
     if isinstance(value, _CONTENT_TYPES):
@@ -272,7 +290,8 @@ def _output(
     data to describe. An iterator of ``T`` is read as ``list[T]``, which is what ``call_awaiting`` makes of a generator.
 
     A name pydantic finds undefined in a type the annotation names, such as a field of a ``TypedDict``, raises
-    ``InvalidSignature`` (#217). Any other failure to build a schema leaves the function without one, with a warning.
+    ``InvalidSignature`` (#217), and so does ``BinaryContent`` outside ``ready``. Any other failure to build a schema
+    leaves the function without one, with a warning.
     """
     text = None, _ANY, False
     listed = _iterator_as_list(signature.return_annotation)
@@ -297,11 +316,20 @@ def _output(
         )
         return text
     returned = declared if listed is None else _unparametrized(declared)
+    _refuse_binary_content(returned, adapter.core_schema, label, ready)
     returns_blocks = _returns_ready(returned, adapter.core_schema, ready)
     # A text-like type the annotation does not show, such as a generic alias of str
     if returns_blocks or (not isinstance(declared, type) and _is_text_like_core_schema(adapter.core_schema)):
         return None, _ANY, returns_blocks
     return schema, adapter, returns_blocks
+
+
+def _refuse_binary_content(
+    return_type: Any, core_schema: Mapping[str, Any], label: str, ready: tuple[type, ...]
+) -> None:
+    """Refuse a return type that holds a ``BinaryContent``, unless it is one of ``ready``."""
+    if BinaryContent not in ready and _returns_ready(return_type, core_schema, (BinaryContent,)):
+        raise InvalidSignature(f"{label} returns PNG or WAV, which only a tool can return")
 
 
 def _iterator_as_list(tp: Any, scopes: tuple[tuple[Any, tuple[Any, ...]], ...] = ()) -> Any:
