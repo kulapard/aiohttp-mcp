@@ -6,7 +6,7 @@ This file holds what the code does not show. How a module works is in its docstr
 
 ## Commands
 
-- **Install**: `uv sync --all-extras`
+- **Install**: `make install`, in each worktree: it runs `uv sync --all-extras` and installs the pre-commit git hook
 - **Test**: `uv run pytest`, one file: `uv run pytest tests/test_<module>.py`
 - **Lint**: `make lint` (pre-commit with ruff, ty). Run it before every commit; do not commit code that fails it
 - **CRAP score**: `make crap` runs the tests, then checks that every function of `aiohttp_mcp/` scores below 8 (complexity 7 at most, and covered). CI checks it on every Python version

@@ -21,9 +21,15 @@ env-file:
 		echo "Created .env file from template. Please edit it with your PyPI token."; \
 	fi
 
-# Install the package
+# Install the development dependencies and the pre-commit git hook.
+# Worktrees share the hook, and pre-commit writes the path of the virtualenv it is installed from into it. Git runs the
+# hook at the root of the checkout of the commit, so a relative path makes each checkout use its own virtualenv (#291)
+install: HOOK = "$$(git rev-parse --git-common-dir)/hooks/pre-commit"
 install:
-	uv add .
+	uv sync --all-extras
+	uv run pre-commit install
+	perl -pi -e 's|^INSTALL_PYTHON=.*|INSTALL_PYTHON=.venv/bin/python|' $(HOOK)
+	@grep -qx 'INSTALL_PYTHON=.venv/bin/python' $(HOOK) || { echo "Error: INSTALL_PYTHON is not .venv/bin/python in" $(HOOK); exit 1; }
 
 # Build the package
 build:
@@ -114,7 +120,7 @@ help:
 	@echo "Available commands:"
 	@echo "  make venv       - Create virtual environment"
 	@echo "  make env        - Generate .env file from template (if not exists)"
-	@echo "  make install    - Install the package using uv add"
+	@echo "  make install    - Install the development dependencies and the pre-commit git hook"
 	@echo "  make build      - Build the package using uv build"
 	@echo "  make clean      - Clean build artifacts"
 	@echo "  make publish    - Publish to PyPI (requires UV_PUBLISH_TOKEN in .env)"
