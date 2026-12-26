@@ -1,6 +1,12 @@
-// Sequential Reviewer — implement-then-review loop
+// Sequential Reviewer — revise, or implement then review
 //
-// This template drives a two-phase workflow per issue:
+// Each iteration first looks for a pull request of Sandcastle whose automated
+// review asks for changes (scripts/revision.py). If there is one:
+//   Revise:              An agent fixes or rejects each finding of that review on
+//                        the branch of the pull request. The host pushes its
+//                        commit, without force, and posts its answer.
+//
+// Otherwise it takes a new issue, in two phases:
 //   Phase 1 (Implement): A sonnet agent picks an open issue, works on it
 //                        on a dedicated branch, commits the changes, and signals
 //                        completion.
@@ -10,12 +16,13 @@
 // Then the host pushes the branch and opens a pull request with "Closes #N", so
 // that merging it closes the issue. The agents push nothing and close nothing.
 //
-// Both phases share a single sandbox created via createSandbox(), so the
+// These two phases share a single sandbox created via createSandbox(), so the
 // implementer and reviewer work on the same explicit branch.
 //
-// The outer loop repeats up to MAX_ITERATIONS times, processing one issue per
-// iteration and stopping early once the backlog is exhausted (an implement
-// phase that produces no commits). This is a middle-complexity option between
+// The outer loop repeats up to MAX_ITERATIONS times, processing one pull request
+// or issue per iteration and stopping early once no pull request needs a
+// revision and the backlog is exhausted (no ready issue, or an implement phase
+// that produces no commits). This is a middle-complexity option between
 // the simple-loop (no review gate) and the parallel-planner (concurrent
 // execution with a planning phase).
 //
@@ -32,8 +39,8 @@ import { seatbelt } from "@ai-hero/sandcastle/sandboxes/seatbelt";
 // Configuration
 // ---------------------------------------------------------------------------
 
-// Maximum number of implement→review cycles to run before stopping.
-// Each cycle works on one issue. Raise this to process more issues per run.
+// Maximum number of cycles to run before stopping. Each cycle revises one pull
+// request or works on one issue. Raise this to process more per run.
 const MAX_ITERATIONS = 10;
 
 // Hooks run inside the sandbox before the agent starts each iteration.
@@ -82,12 +89,68 @@ function openPullRequest(branch: string, commit: string) {
   return host("gh", "pr", "create", "--base", "master", "--head", branch, "--title", title, "--body", body);
 }
 
+type Revision = { number: number; branch: string; head: string; review: number };
+
+// Lets an agent handle the review of a pull request, then pushes its commit and
+// posts its answer.
+async function revise({ number, branch, head, review }: Revision) {
+  // createSandbox() takes an existing local branch as it is, so bring it to the
+  // head of the pull request first. Without a "+", git creates or fast-forwards
+  // the branch, and fails on one with commits of its own.
+  const ref = `refs/heads/${branch}`;
+  host("git", "fetch", "origin", "master", `${ref}:${ref}`);
+  const local = host("git", "rev-parse", ref);
+  if (local !== head) {
+    throw new Error(`Branch ${branch} is at ${local}, not at ${head}, the reviewed head of #${number}`);
+  }
+
+  const sandbox = await sandcastle.createSandbox({
+    branch,
+    sandbox: seatbelt({ mounts }),
+    hooks,
+    copyToWorktree,
+  });
+  try {
+    const { commits, stdout } = await sandbox.run({
+      name: "reviser",
+      maxIterations: 1,
+      agent: sandcastle.claudeCode("opus"),
+      promptFile: "./.sandcastle/revise-prompt.md",
+      promptArgs: { NUMBER: number, REVIEW: review },
+    });
+
+    const reply = stdout.match(/.*<reply>(.*?)<\/reply>/s)?.[1].trim();
+    if (!reply) {
+      throw new Error(`The agent gave no answer to review ${review} of #${number}: nothing is pushed or posted`);
+    }
+    if (commits.length > 0) {
+      // The new head makes the reviewer review again once CI is green.
+      host("git", "push", "origin", `${ref}:${ref}`);
+    }
+    // scripts/revision.py looks for the marker: without a commit the head stays
+    // the same, and must not be taken again.
+    const note = `_Answer of the Sandcastle agent (AI) to review ${review}._`;
+    const body = `${note}\n\n${reply}\n\n<!-- sandcastle-answer: ${head} -->`;
+    console.log(`Commits: ${commits.length}`);
+    console.log(`Answer: ${host("gh", "pr", "comment", String(number), "--body", body)}`);
+  } finally {
+    await sandbox.close();
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Main loop
 // ---------------------------------------------------------------------------
 
 for (let iteration = 1; iteration <= MAX_ITERATIONS; iteration++) {
   console.log(`\n=== Iteration ${iteration}/${MAX_ITERATIONS} ===\n`);
+
+  const revision: Revision | null = JSON.parse(host("uv", "run", "scripts/revision.py"));
+  if (revision) {
+    console.log(`Revising #${revision.number} after review ${revision.review}`);
+    await revise(revision);
+    continue;
+  }
 
   if (countReadyIssues() === 0) {
     console.log("No open issue labelled Sandcastle without a pull request. Stopping.");
