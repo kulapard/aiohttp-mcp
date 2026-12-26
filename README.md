@@ -709,7 +709,7 @@ cd aiohttp-mcp
 make install
 ```
 
-It creates the project's `.venv` itself. The hook runs from the `.venv` of the checkout, so run `make install` in each new worktree too. Run commands with `uv run`, as the commands below and the Makefile do, without activating it.
+It creates the project's `.venv` itself. The hook runs from the `.venv` of the checkout, so run `make install` in each worktree. Run commands with `uv run`, as the commands below and the Makefile do, without activating it.
 
 ### Running Tests
 

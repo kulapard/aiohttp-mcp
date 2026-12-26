@@ -29,7 +29,7 @@ install:
 	uv sync --all-extras
 	uv run pre-commit install
 	perl -pi -e 's|^INSTALL_PYTHON=.*|INSTALL_PYTHON=.venv/bin/python|' $(HOOK)
-	@grep -qx 'INSTALL_PYTHON=.venv/bin/python' $(HOOK) || { echo "Error: no INSTALL_PYTHON line in the hook of pre-commit"; exit 1; }
+	@grep -qx 'INSTALL_PYTHON=.venv/bin/python' $(HOOK) || { echo "Error: INSTALL_PYTHON is not .venv/bin/python in" $(HOOK); exit 1; }
 
 # Build the package
 build:
