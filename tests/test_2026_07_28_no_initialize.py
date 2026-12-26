@@ -265,6 +265,28 @@ async def test_discover_is_not_found_before_2026(protocol_version: str | None) -
     )
 
 
+@pytest.mark.parametrize("json_response", [True, False])
+async def test_initialize_is_served_at_a_legacy_version_whatever_the_header_says(json_response: bool) -> None:
+    """2026-07-28, Versioning, Backward Compatibility with Initialization-Based Versions: "An `initialize` request
+    selects legacy semantics". It does not get the 404 of a method 2026-07-28 does not define (issue #209)."""
+    params = {
+        "protocolVersion": "2025-11-25",
+        "capabilities": {},
+        "clientInfo": {"name": "test-client", "version": "1.0.0"},
+        **request_meta(MODERN),
+    }
+    async with TestClient(TestServer(build_app(json_response=json_response))) as http:
+        response = await post(http, "initialize", params, MODERN)
+
+    # Neither resultType nor serverInfo in _meta, which every result served at 2026-07-28 carries
+    expected = {
+        "protocolVersion": "2025-11-25",
+        "capabilities": {"logging": {}, "prompts": {}, "resources": {}, "tools": {}},
+        "serverInfo": {"name": "test-server", "version": "1.0.0"},
+    }
+    assert response == (HTTPStatus.OK, {"jsonrpc": "2.0", "id": 7, "result": expected})
+
+
 async def test_discover_lists_the_versions_admission_serves() -> None:
     """2026-07-28, server/discover: supportedVersions are the versions the server supports, the same list a
     -32022 error gives in data.supported (Streamable HTTP, Protocol Version Header)."""
