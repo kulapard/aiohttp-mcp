@@ -296,7 +296,8 @@ def _output(
             exc_info=True,
         )
         return text
-    returns_blocks = _returns_ready(declared, adapter.core_schema, ready)
+    returned = declared if listed is None else _unparametrized(declared)
+    returns_blocks = _returns_ready(returned, adapter.core_schema, ready)
     # A text-like type the annotation does not show, such as a generic alias of str
     if returns_blocks or (not isinstance(declared, type) and _is_text_like_core_schema(adapter.core_schema)):
         return None, _ANY, returns_blocks
@@ -312,10 +313,7 @@ def _iterator_as_list(tp: Any, scopes: tuple[tuple[Any, tuple[Any, ...]], ...] =
     """
     origin, args = get_origin(tp), get_args(tp)
     if isinstance(tp, TypeVar):  # only an alias holds one: registration refuses it elsewhere
-        alias, arguments = scopes[-1]
-        # Not strict: an alias may be used without type arguments. The mutants of False that are false change nothing
-        given = dict(zip(alias.__type_params__, arguments, strict=False))  # pragma: no mutate
-        return _iterator_as_list(given.get(tp), scopes[:-1])
+        return _iterator_as_list(_given(*scopes[-1]).get(tp), scopes[:-1])
     if origin is Annotated:
         listed = _iterator_as_list(args[0], scopes)
         return None if listed is None else Annotated[(listed, *args[1:])]
@@ -339,6 +337,25 @@ def _parametrized(tp: Any, scopes: tuple[tuple[Any, tuple[Any, ...]], ...]) -> A
             generic: Any = TypeAliasType(name, tp, type_params=parameters)  # ty: ignore[invalid-type-alias-type]
             tp = generic[arguments]
     return tp
+
+
+def _unparametrized(tp: Any) -> Any:
+    """The ``list[T]`` inside the aliases of ``_parametrized``, with their type arguments in it.
+
+    Only to find content blocks: pydantic's core schema does not show each one, such as those of a tagged union. The
+    adapter needs the aliases, since only pydantic puts a type argument in a generic model.
+    """
+    while isinstance(alias := get_origin(tp), TYPE_ALIASES):
+        given, tp = _given(alias, get_args(tp)), alias.__value__
+        if tp.__parameters__:
+            tp = tp[tuple(map(given.get, tp.__parameters__))]
+    return tp
+
+
+def _given(alias: Any, arguments: tuple[Any, ...]) -> dict[Any, Any]:
+    """The type argument of each type parameter of ``alias`` that has one."""
+    # Not strict: an alias may be used without type arguments. The mutants of False that are false change nothing
+    return dict(zip(alias.__type_params__, arguments, strict=False))  # pragma: no mutate
 
 
 def _resolved_value(alias: Any) -> Any:

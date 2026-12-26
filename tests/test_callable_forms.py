@@ -19,12 +19,12 @@ from typing import Annotated, Any
 
 import pytest
 import typing_extensions
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from aiohttp_mcp import AiohttpMCP
 from aiohttp_mcp.protocol.context import Context
 from aiohttp_mcp.protocol.func_metadata import InvalidSignature
-from aiohttp_mcp.protocol.models import PromptMessage, TextContent
+from aiohttp_mcp.protocol.models import Content, ImageContent, PromptMessage, TextContent
 from aiohttp_mcp.protocol.registry import Registry
 from aiohttp_mcp.protocol.server import MCPServer
 from aiohttp_mcp.utils.discover import discover_modules
@@ -916,6 +916,61 @@ async def test_iterator_alias_has_the_output_of_a_list(
 
     assert outputs[0] == outputs[1]
     assert outputs[0][1]["content"] == [{"type": "text", "text": '[{"name":"a"}]'}]
+
+
+class CheckedImage(ImageContent):
+    @model_validator(mode="after")
+    def check(self) -> "CheckedImage":
+        return self
+
+
+K = typing.TypeVar("K")
+Rows = typing_extensions.TypeAliasType("Rows", AsyncIterator[T], type_params=(T,))
+Second = typing_extensions.TypeAliasType("Second", AsyncIterator[T], type_params=(K, T))
+Nested = typing_extensions.TypeAliasType("Nested", Second[int, K], type_params=(K,))
+OrNone = typing_extensions.TypeAliasType("OrNone", AsyncIterator[T | None], type_params=(T,))
+Images = typing_extensions.TypeAliasType("Images", AsyncIterator[CheckedImage], type_params=(T,))
+Block = Annotated[Content, Field(discriminator="type")]
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize(
+    ("annotation", "as_list"),
+    [
+        pytest.param(Rows[Block], list[Block], id="tagged union"),
+        pytest.param(Rows[CheckedImage], list[CheckedImage], id="subclass with a validator"),
+        pytest.param(Second[int, Block], list[Block], id="second type parameter"),
+        pytest.param(Nested[Block], list[Block], id="alias of a parametrized alias"),
+        pytest.param(OrNone[CheckedImage], list[CheckedImage | None], id="type parameter in a union"),
+        pytest.param(Images[int], list[CheckedImage], id="unused type parameter"),
+        pytest.param(Annotated[Rows[Block], "note"], list[Block], id="Annotated alias"),
+    ],
+)
+async def test_iterator_alias_of_content_blocks_sends_the_blocks(annotation: Any, as_list: Any, version: str) -> None:
+    """The core schema pydantic builds hides these blocks: only the type argument shows them (#149)."""
+    image = CheckedImage(data="aGk=", mimeType="image/png")
+
+    async def rows() -> Any:
+        yield image
+
+    def rows_list() -> Any:
+        return [image]
+
+    rows.__annotations__["return"] = annotation
+    rows_list.__annotations__["return"] = as_list
+    outputs = []
+    for fn in (rows, rows_list):
+        registry = Registry()
+        registry.register_tool(fn, name="t")
+        server = MCPServer(registry=registry)
+        listed = await request_result(server, "tools/list", {}, version)
+        outputs.append((listed, await request_result(server, "tools/call", {"name": "t"}, version)))
+
+    assert outputs[0] == outputs[1]
+    listed, result = outputs[0]
+    assert "outputSchema" not in listed["tools"][0]
+    assert "structuredContent" not in result
+    assert result["content"] == [{"type": "image", "data": "aGk=", "mimeType": "image/png"}]
 
 
 async def test_iterator_alias_of_a_module_that_is_not_imported_has_an_output_schema() -> None:
