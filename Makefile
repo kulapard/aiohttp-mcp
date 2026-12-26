@@ -97,7 +97,8 @@ pre-commit:
 pre-commit-update:
 	uv run pre-commit autoupdate
 
-# Let agents work on the open issues labelled Sandcastle, and open a pull request for each
+# Let agents revise the Sandcastle pull requests whose review asks for changes, then work on the open issues labelled
+# Sandcastle, and open a pull request for each
 sandcastle: .sandcastle/node_modules
 	.sandcastle/node_modules/.bin/tsx .sandcastle/main.mts
 
