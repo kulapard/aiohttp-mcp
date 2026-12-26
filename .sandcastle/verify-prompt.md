@@ -45,7 +45,7 @@ Your last message is JSON of this schema:
 {{SCHEMA}}
 ```
 
-- `severity`: `blocker` for a wrong result, a missed requirement of the issue, a hang, lost data or a security hole; `should-fix` for another defect that has to be fixed before the merge; `nit` for anything the change can be merged with. Only a nit is not fixed. A scenario you made up is not a `blocker` by itself, unless it hangs, loses data or breaks security.
+- `severity`: `blocker` for a wrong result, a missed requirement of the issue, a hang, lost data or a security hole; `should-fix` for another defect that has to be fixed before the merge; `nit` for anything the change can be merged with. Only a nit is not fixed. A scenario that no requirement, rule or realistic use supports is a `nit`, unless it hangs, loses data or breaks security.
 - `file` and `line`: where the defect is, the path relative to the root of the repository.
 - `problem`: what is wrong.
 - `scenario`: the input or state, and the wrong result.

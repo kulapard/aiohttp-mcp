@@ -44,7 +44,8 @@
 //
 // TYPESAFE_API_KEY has to be in the environment of the host, or in the .env that
 // the Makefile loads. The agents do not get it: seatbelt() passes them only the
-// keys of .sandcastle/.env.
+// keys of .sandcastle/.env, and Codex gets the variables of CODEX_ENV. A root .env
+// is still a file Codex can read, part of the accepted risk above.
 //
 // Usage:
 //   make sandcastle
@@ -71,6 +72,10 @@ const CODEX_EFFORT = "xhigh";
 
 // A verification that hangs must not hang the run.
 const CODEX_TIMEOUT_MINUTES = 30;
+
+// All that Codex gets of the environment. make exports every key of the root .env,
+// TYPESAFE_API_KEY and the token of PyPI among them.
+const CODEX_ENV = ["PATH", "HOME", "USER", "SHELL", "LANG", "TMPDIR", "CODEX_HOME"];
 
 // Hooks run inside the sandbox before the agent starts each iteration.
 // Installing dependencies here keeps the sandbox's dependencies fresh.
@@ -103,6 +108,10 @@ const mounts = ["pyproject.toml", ".git"]
 // Runs a command on the host, with the host's own git and gh logins.
 const host = (command: string, ...args: string[]) =>
   execFileSync(command, args, { encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] }).trim();
+
+// What the agent wrote between <tag> and </tag>, the last time if it did so twice.
+const tagged = (stdout: string, tag: string) =>
+  stdout.match(new RegExp(`.*<${tag}>(.*?)</${tag}>`, "s"))?.[1].trim();
 
 // What scripts/readiness.py prints: the issue to start on, the text Jev judged,
 // and whether the change needs the verify phase.
@@ -146,7 +155,12 @@ function runCodex(worktree: string, prompt: string, schema: string, log: string)
       ...["-c", 'project_doc_fallback_filenames=["CLAUDE.md"]'],
       ...["--cd", worktree, "--output-schema", schemaFile, "--output-last-message", reportFile, "-"],
     ],
-    { input: prompt, stdio: ["pipe", events, "inherit"], timeout: CODEX_TIMEOUT_MINUTES * 60_000 },
+    {
+      input: prompt,
+      stdio: ["pipe", events, "inherit"],
+      timeout: CODEX_TIMEOUT_MINUTES * 60_000,
+      env: Object.fromEntries(CODEX_ENV.map((name) => [name, process.env[name]])),
+    },
   );
   closeSync(events);
   let failure: string | null = null;
@@ -173,7 +187,7 @@ async function runClaude(sandbox: sandcastle.Sandbox, prompt: string): Promise<A
       // Claude Code writes other text around the JSON.
       prompt: `${prompt}\nPut the JSON between <report> and </report>, then output <promise>COMPLETE</promise>.\n`,
     });
-    return { by: "claude", report: stdout.match(/.*<report>(.*?)<\/report>/s)?.[1] ?? "", error: null };
+    return { by: "claude", report: tagged(stdout, "report") ?? "", error: null };
   } catch (error) {
     return { by: "claude", report: "", error: error instanceof Error ? error.message : String(error) };
   }
@@ -183,10 +197,7 @@ async function runClaude(sandbox: sandcastle.Sandbox, prompt: string): Promise<A
 // decides to open the pull request, as a draft or not. Pushes and posts nothing.
 async function verify(sandbox: sandcastle.Sandbox, implement: sandcastle.SandboxRunResult, issue: Issue) {
   const schema = host("uv", "run", "scripts/verification.py", "--schema");
-  const state = () =>
-    ["rev-parse HEAD", "status --porcelain"].map((command) =>
-      host("git", "-C", sandbox.worktreePath, ...command.split(" ")),
-    ).join("\n");
+  const git = (...args: string[]) => host("git", "-C", sandbox.worktreePath, ...args);
   const verifications: Verification[] = [];
   const earlier: object[] = [];
   let implementer = implement;
@@ -195,6 +206,11 @@ async function verify(sandbox: sandcastle.Sandbox, implement: sandcastle.Sandbox
     const verification: Verification = { attempts: [], answer: null };
     verifications.push(verification);
     const number = verifications.length;
+    // Only commits are pushed, but the verifier runs the tests on the files.
+    const uncommitted = git("status", "--porcelain");
+    if (uncommitted) {
+      throw new Error(`The implementer left changes uncommitted: nothing is pushed.\n${uncommitted}`);
+    }
     const prompt = fill("./.sandcastle/verify-prompt.md", {
       NUMBER: String(issue.number),
       ISSUE: JSON.stringify(issue.text, null, 2),
@@ -203,12 +219,12 @@ async function verify(sandbox: sandcastle.Sandbox, implement: sandcastle.Sandbox
     });
 
     const attempt = async (run: () => Attempt | Promise<Attempt>): Promise<Decision> => {
-      const before = state();
+      const head = git("rev-parse", "HEAD");
       const done = await run();
-      const after = state();
-      if (after !== before) {
+      const changes = git("status", "--porcelain");
+      if (git("rev-parse", "HEAD") !== head || changes) {
         throw new Error(
-          `Verification ${number} by ${done.by} changed the branch: nothing is pushed.\nBefore: ${before}\nAfter: ${after}`,
+          `Verification ${number} by ${done.by} changed the branch, at ${head} before: nothing is pushed.\n${changes}`,
         );
       }
       verification.attempts.push(done);
@@ -239,8 +255,7 @@ async function verify(sandbox: sandcastle.Sandbox, implement: sandcastle.Sandbox
     implementer = await implementer.resume(
       fill("./.sandcastle/fix-prompt.md", { FINDINGS: JSON.stringify(decision.findings, null, 2) }),
     );
-    verification.answer =
-      implementer.stdout.match(/.*<reply>(.*?)<\/reply>/s)?.[1].trim() ?? "The implementer gave no answer.";
+    verification.answer = tagged(implementer.stdout, "reply") ?? "The implementer gave no answer.";
     earlier.push({ findings: decision.findings, answer: verification.answer });
     console.log(`Fix ${number}: ${implementer.commits.length} commits\n${verification.answer}`);
   }
@@ -291,7 +306,7 @@ async function revise({ number, branch, head, review }: Revision) {
       promptArgs: { NUMBER: number, REVIEW: review },
     });
 
-    const reply = stdout.match(/.*<reply>(.*?)<\/reply>/s)?.[1].trim();
+    const reply = tagged(stdout, "reply");
     if (!reply) {
       throw new Error(`The agent gave no answer to review ${review} of #${number}: nothing is pushed or posted`);
     }
@@ -366,7 +381,7 @@ for (let iteration = 1; iteration <= MAX_ITERATIONS; iteration++) {
     });
 
     // Questions win over commits: what is built on an open decision is not pushed.
-    const questions = implement.stdout.match(/.*<questions>(.*?)<\/questions>/s)?.[1].trim();
+    const questions = tagged(implement.stdout, "questions");
     if (questions) {
       host("uv", "run", "scripts/readiness.py", "--hand-back", String(issue.number), `--questions=${questions}`);
       console.log(`The implementer found open decisions. #${issue.number} is back in triage.`);

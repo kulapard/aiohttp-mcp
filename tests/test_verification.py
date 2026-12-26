@@ -166,15 +166,17 @@ def test_note_of_a_draft_with_findings() -> None:
 def test_note_of_a_draft_whose_verification_did_not_finish() -> None:
     rounds = [FIXED, verified(AT_LIMIT, claude(error="Idle for 600 s"))]
 
-    note = verification.decide(rounds)["note"]
-
-    assert note.startswith(
+    assert verification.decide(rounds)["note"] == (
         "## Verification\n\n"
         "**Draft: verification 2 did not finish, so this branch is not verified.**\n\n"
         f"```text\nCodex: {LIMIT}\nClaude Code: Idle for 600 s\n```\n\n"
         "### Findings of verification 1\n\n"
+        "- **blocker** (spec) `aiohttp_mcp/core.py:7`: A blocker.\n"
+        "  - Scenario: An empty name gives a 500.\n"
+        "  - Violates: The issue: refuse an empty name\n\n"
+        "Answer of the implementer:\n\n"
+        "Fixed, with a test."
     )
-    assert note.endswith("Answer of the implementer:\n\nFixed, with a test.")
 
 
 @pytest.mark.parametrize(
