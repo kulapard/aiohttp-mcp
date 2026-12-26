@@ -15,7 +15,7 @@ What to hold a change against in review. `CLAUDE.md` has the rules of the projec
 - Use the terms of `GLOSSARY.md` in names, docstrings, errors and tests, and none it lists under _Avoid_.
 - A comment or docstring says what the code cannot: the reason, the constraint, the section of the MCP specification or the RFC, the issue (`#184`). Remove one that restates the code.
 - Private names start with `_`. A constant that does not change is a `frozenset` or a tuple.
-- `Any` is for data that has no type yet, such as JSON from a client or the callable of an application. `# type: ignore` and `# noqa` name their code, and give the reason where it is not obvious.
+- `Any` is for data that has no type yet, such as JSON from a client or the callable of an application. `# ty: ignore` and `# noqa` name their code, and give the reason where it is not obvious.
 - An error message says what is wrong and names the function, parameter or header.
 
 ## Testing
