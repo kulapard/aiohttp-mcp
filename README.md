@@ -377,6 +377,22 @@ def book(day: date) -> str:
     return f"Booked for {day}"
 ```
 
+When a resource function finds that the requested resource does not exist, such as no record with the id in the URI, raise `ResourceNotFoundError` in it, without arguments. The client gets the same error as for a URI that no resource or template matches:
+
+```python
+from aiohttp_mcp import ResourceNotFoundError
+
+REPORTS = {1: "Sales went up"}
+
+
+@mcp.resource("report://{id}")
+def report(id: int) -> str:
+    """A report by its number."""
+    if id not in REPORTS:
+        raise ResourceNotFoundError()
+    return REPORTS[id]
+```
+
 The text of any other exception can hold details of the server, such as a connection string or a path, so the client gets a fixed message and the server log gets the exception with its traceback:
 
 | What fails | The client gets |
@@ -386,10 +402,12 @@ The text of any other exception can hold details of the server, such as a connec
 | A tool raises any other exception | a tool error, `Error executing tool '<name>'` |
 | The result of a tool does not match its output schema | a tool error, `Tool output does not match its output schema` |
 | The result of a tool without an output schema cannot be serialized | a tool error, `Failed to serialize tool output` |
-| A resource or prompt raises an exception, `ToolError` included, or its result does not match its annotation | `-32603`, `Internal error` |
+| No resource or template matches the URI, or the resource raises `ResourceNotFoundError()` | `-32602` at 2026-07-28, `-32002` at legacy versions: `Unknown resource: <uri>`, with the URI in `data` |
+| A resource raises any other exception, `ToolError` included, or does not catch the `ResourceNotFoundError` of another resource it reads | `-32603`, `Internal error` |
+| A prompt raises any exception, or the result of a resource or prompt does not match its annotation | `-32603`, `Internal error` |
 | Anything else fails in the server, such as writing a response that is not valid Unicode | `-32603`, `Internal error` |
 
-`mcp.call_tool()` raises `ToolError` with the same text, and the original exception as its `__cause__`.
+`mcp.call_tool()` raises `ToolError` with the same text, and the original exception as its `__cause__`. `mcp.read_resource()` and `ctx.read_resource()` raise `ResourceNotFoundError` for a resource that does not exist, with the URI that was read as its `uri`.
 
 ### Response Modes
 

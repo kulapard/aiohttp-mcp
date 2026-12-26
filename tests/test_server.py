@@ -25,7 +25,7 @@ from aiohttp_mcp.protocol.models import (
     ReadResourceContents,
     TextResourceContents,
 )
-from aiohttp_mcp.protocol.registry import Registry, ToolError
+from aiohttp_mcp.protocol.registry import Registry, ResourceNotFoundError, ToolError
 from aiohttp_mcp.protocol.server import MCPServer
 
 
@@ -395,6 +395,7 @@ class TestResources:
         [
             ("broken://resource", "ValueError: Something went wrong"),
             ("nested://resource", "ResourceNotFoundError: Unknown resource: missing://inner"),
+            ("nested://record", "ResourceNotFoundError: Unknown resource: record://inner"),
         ],
     )
     async def test_resources_read_failure_inside_resource_is_internal_error(
@@ -409,7 +410,16 @@ class TestResources:
             contents = await ctx.read_resource("missing://inner")
             return str(contents)
 
+        def record() -> str:
+            raise ResourceNotFoundError()
+
+        async def nested_record(ctx: Context) -> str:
+            contents = await ctx.read_resource("record://inner")
+            return str(contents)
+
         reg.register_resource(broken, uri="broken://resource", name="broken")
+        reg.register_resource(record, uri="record://inner", name="record")
+        reg.register_resource(nested_record, uri="nested://record", name="nested_record")
         reg.register_resource(nested, uri="nested://resource", name="nested")
         server = MCPServer(name="test-server", version="1.0.0", registry=reg)
 
