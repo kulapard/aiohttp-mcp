@@ -814,6 +814,8 @@ Counts = typing_extensions.TypeAliasType("Counts", AsyncIterator[int])
 DescribedCounts = typing_extensions.TypeAliasType(
     "DescribedCounts", Annotated[AsyncIterator[int], Field(description="Counts")]
 )
+T = typing.TypeVar("T")
+Noted = typing_extensions.TypeAliasType("Noted", Annotated[T, "note"], type_params=(T,))
 ARRAY_OF_INT = {"type": "array", "items": {"type": "integer"}}
 
 
@@ -825,6 +827,7 @@ ARRAY_OF_INT = {"type": "array", "items": {"type": "integer"}}
         pytest.param(Annotated[Counts, Field(max_length=3)], ARRAY_OF_INT | {"maxItems": 3}, id="Annotated alias"),
         # Says nothing of what it yields
         pytest.param(typing.AsyncIterator, None, id="without a type argument"),
+        pytest.param(Noted, None, id="alias without its type argument"),
     ],
 )
 async def test_output_schema_of_an_iterator_spelled_otherwise(annotation: Any, schema: dict[str, Any] | None) -> None:
@@ -838,6 +841,111 @@ async def test_output_schema_of_an_iterator_spelled_otherwise(annotation: Any, s
     [tool] = await registry.list_tools()
 
     assert tool.outputSchema == schema
+
+
+ALIAS_MODULE = """
+from collections.abc import AsyncIterator
+from typing import Annotated, TypeVar
+
+from pydantic import BaseModel
+from typing_extensions import TypeAliasType
+
+
+class TextContent(BaseModel):  # named as a class of the library
+    name: str
+
+
+class Private(TextContent):
+    secret: str = "hidden"
+
+
+K = TypeVar("K")
+T = TypeVar("T")
+Quoted = TypeAliasType("Quoted", AsyncIterator["TextContent"])
+QuotedWhole = TypeAliasType("QuotedWhole", "AsyncIterator[TextContent]")
+Rows = TypeAliasType("Rows", AsyncIterator[T], type_params=(T,))
+QuotedRows = TypeAliasType("QuotedRows", AsyncIterator["Row"], type_params=(TypeVar("Row"),))
+Second = TypeAliasType("Second", AsyncIterator[T], type_params=(K, T))
+Nested = TypeAliasType("Nested", Second[int, K], type_params=(K,))
+Noted = TypeAliasType("Noted", Annotated[T, "note"], type_params=(T,))
+NotedRows = TypeAliasType("NotedRows", Noted[AsyncIterator[K]], type_params=(K,))
+Deep = TypeAliasType("Deep", NotedRows[T], type_params=(T,))
+"""
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        pytest.param("Quoted", id="quoted item"),
+        pytest.param("QuotedWhole", id="quoted value"),
+        pytest.param("Rows[TextContent]", id="parametrized"),
+        pytest.param("QuotedRows[TextContent]", id="quoted type parameter"),
+        pytest.param("Second[int, TextContent]", id="second type parameter"),
+        pytest.param("Nested[TextContent]", id="alias of a parametrized alias"),
+        pytest.param("Noted[AsyncIterator[TextContent]]", id="iterator as the type argument"),
+        pytest.param("NotedRows[TextContent]", id="iterator as the type argument inside an alias"),
+        pytest.param("Deep[TextContent]", id="iterator as the type argument two aliases deep"),
+        pytest.param("Noted[Noted[AsyncIterator[TextContent]]]", id="alias as its own type argument"),
+    ],
+)
+async def test_iterator_alias_has_the_output_of_a_list(
+    annotation: str, version: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The item type is the one the alias names in its own module, and a field it does not declare stays out."""
+    module = types.ModuleType("aliases_of_an_application")
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    aliases = vars(module)
+    exec(ALIAS_MODULE, aliases)
+
+    async def rows() -> Any:
+        yield aliases["Private"](name="a")
+
+    def rows_list() -> Any:
+        return [aliases["Private"](name="a")]
+
+    rows.__annotations__["return"] = eval(annotation, aliases)
+    rows_list.__annotations__["return"] = types.GenericAlias(list, aliases["TextContent"])
+    outputs = []
+    for fn in (rows, rows_list):
+        registry = Registry()
+        registry.register_tool(fn, name="t")
+        server = MCPServer(registry=registry)
+        listed = await request_result(server, "tools/list", {}, version)
+        outputs.append((listed, await request_result(server, "tools/call", {"name": "t"}, version)))
+
+    assert outputs[0] == outputs[1]
+    assert outputs[0][1]["content"] == [{"type": "text", "text": '[{"name":"a"}]'}]
+
+
+async def test_iterator_alias_of_a_module_that_is_not_imported_has_an_output_schema() -> None:
+    namespace: dict[str, Any] = {"__name__": "not_in_sys_modules"}
+    exec(ALIAS_MODULE, namespace)
+
+    async def rows() -> Any:
+        yield 1
+
+    rows.__annotations__["return"] = namespace["Rows"][int]
+    registry = Registry()
+    registry.register_tool(rows, name="t")
+
+    [tool] = await registry.list_tools()
+
+    assert tool.outputSchema == ARRAY_OF_INT
+
+
+def test_iterator_alias_of_a_missing_type_is_refused() -> None:
+    namespace: dict[str, Any] = {}
+    exec(ALIAS_MODULE + "Lost = TypeAliasType('Lost', AsyncIterator['Missing'])", namespace)
+
+    async def rows() -> Any:
+        yield 1
+
+    rows.__annotations__["return"] = namespace["Lost"]
+
+    message = "Tool 't' return annotation names a type whose annotation does not resolve: name 'Missing' is not defined"
+    with pytest.raises(InvalidSignature, match=f"^{re.escape(message)}$"):
+        Registry().register_tool(rows, name="t")
 
 
 class UnhashableNote:

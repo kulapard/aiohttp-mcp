@@ -8,6 +8,7 @@ import contextlib
 import inspect
 import json
 import logging
+import sys
 import types
 import warnings
 from collections.abc import (
@@ -22,10 +23,11 @@ from collections.abc import (
 )
 from dataclasses import dataclass
 from types import GenericAlias
-from typing import Annotated, Any, Union, get_args, get_origin
+from typing import Annotated, Any, TypeVar, Union, get_args, get_origin, get_type_hints
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, WithJsonSchema, create_model
 from pydantic.errors import PydanticUndefinedAnnotation, PydanticUserError
+from typing_extensions import TypeAliasType  # not declared: see func_metadata
 
 from .func_metadata import TYPE_ALIASES, InvalidSignature
 from .models import AudioContent, Content, EmbeddedResource, GetPromptResult, ImageContent, ResourceLink, TextContent
@@ -273,7 +275,8 @@ def _output(
     ``InvalidSignature`` (#217). Any other failure to build a schema leaves the function without one, with a warning.
     """
     text = None, _ANY, False
-    annotation = _iterator_as_list(signature.return_annotation, set())
+    listed = _iterator_as_list(signature.return_annotation)
+    annotation = signature.return_annotation if listed is None else listed
     declared = get_args(annotation)[0] if get_origin(annotation) is Annotated else annotation
     if annotation is inspect.Parameter.empty or _read_through(declared, set()) in _TEXT_LIKE_TYPES:
         return text
@@ -300,21 +303,55 @@ def _output(
     return schema, adapter, returns_blocks
 
 
-def _iterator_as_list(tp: Any, seen_aliases: set[int]) -> Any:
-    """``list[T]`` for a type of ``_ITERATORS`` that yields ``T``, and any other type as it is.
+def _iterator_as_list(tp: Any, scopes: tuple[tuple[Any, tuple[Any, ...]], ...] = ()) -> Any:
+    """``list[T]`` for a type of ``_ITERATORS`` that yields ``T``, and None for any other type.
 
-    Reads through ``Annotated``, whose metadata then applies to the list, and type aliases. One without a type argument
-    says nothing of what it yields, and stays.
+    Reads through ``Annotated``, whose metadata then applies to the list, and type aliases. ``scopes`` are the aliases
+    ``tp`` is inside, the innermost last, each with its type arguments. An iterator without a type argument says
+    nothing of what it yields, and gives None.
     """
-    if (value := _alias_value(tp, seen_aliases)) is not tp:
-        listed = _iterator_as_list(value, seen_aliases)
-        return tp if listed is value else listed
     origin, args = get_origin(tp), get_args(tp)
+    if isinstance(tp, TypeVar):  # only an alias holds one: registration refuses it elsewhere
+        alias, arguments = scopes[-1]
+        # Not strict: an alias may be used without type arguments. The mutants of False that are false change nothing
+        given = dict(zip(alias.__type_params__, arguments, strict=False))  # pragma: no mutate
+        return _iterator_as_list(given.get(tp), scopes[:-1])
     if origin is Annotated:
-        listed = _iterator_as_list(args[0], seen_aliases)
-        # A copy would not be the type itself: typing caches Annotated only if its metadata is hashable
-        return tp if listed is args[0] else Annotated[(listed, *args[1:])]
-    return GenericAlias(list, args[0]) if origin in _ITERATORS and args else tp
+        listed = _iterator_as_list(args[0], scopes)
+        return None if listed is None else Annotated[(listed, *args[1:])]
+    if origin in _ITERATORS and args:
+        return _parametrized(GenericAlias(list, args[0]), scopes)
+    alias = origin or tp
+    if not isinstance(alias, TYPE_ALIASES):
+        return None
+    # An alias inside itself never ends. Without this the recursion limit ends it in _resolved_value, also with None
+    if alias in dict(scopes):  # pragma: no mutate
+        return None
+    return _iterator_as_list(_resolved_value(alias), (*scopes, (alias, args)))
+
+
+def _parametrized(tp: Any, scopes: tuple[tuple[Any, tuple[Any, ...]], ...]) -> Any:
+    """``tp`` as the value of each alias of ``scopes`` that has type arguments, for pydantic to put them in."""
+    for alias, arguments in reversed(scopes):
+        if arguments:
+            name, parameters = alias.__name__, alias.__type_params__
+            # ty: made at runtime, no type checker reads it
+            generic: Any = TypeAliasType(name, tp, type_params=parameters)  # ty: ignore[invalid-type-alias-type]
+            tp = generic[arguments]
+    return tp
+
+
+def _resolved_value(alias: Any) -> Any:
+    """The value of a type alias with the strings inside it evaluated in the module of the alias.
+
+    None if one does not resolve: pydantic then gets the alias itself, and reports it.
+    """
+    namespace = getattr(sys.modules.get(alias.__module__), "__dict__", None)
+    type_params = {p.__name__: p for p in alias.__type_params__}
+    with contextlib.suppress(Exception):  # any exception a string raises
+        holder = types.SimpleNamespace(__annotations__={"value": alias.__value__})
+        return get_type_hints(holder, namespace, type_params, include_extras=True)["value"]
+    return None
 
 
 def _returns_ready(return_type: Any, core_schema: Mapping[str, Any], ready: tuple[type, ...]) -> bool:
