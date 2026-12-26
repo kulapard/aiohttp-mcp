@@ -45,8 +45,17 @@ const MAX_ITERATIONS = 10;
 
 // Hooks run inside the sandbox before the agent starts each iteration.
 // Installing dependencies here keeps the sandbox's dependencies fresh.
+//
+// zsh, the shell of the agent's commands, writes heredocs and here-strings to
+// $TMPPREFIX, /tmp/zsh by default, which seatbelt() denies. Only the sandbox
+// knows its temp dir, so set it in the .zshenv of the sandbox's private home.
 const hooks = {
-  sandbox: { onSandboxReady: [{ command: "uv sync --all-extras" }] },
+  sandbox: {
+    onSandboxReady: [
+      { command: "uv sync --all-extras" },
+      { command: "echo 'export TMPPREFIX=$TMPDIR/zsh' > ~/.zshenv" },
+    ],
+  },
 };
 
 // Nothing to copy from the host: a virtualenv is not relocatable, and the hook
