@@ -1,4 +1,4 @@
-// Sequential Reviewer — revise, or pick an issue, implement and review it
+// Sequential Reviewer — revise, or pick an issue, implement and verify it
 //
 // Each iteration first looks for a pull request of Sandcastle whose automated
 // review asks for changes (scripts/revision.py). If there is one:
@@ -15,33 +15,45 @@
 //                        commits the changes. If it finds an open decision, it
 //                        ends with its questions instead, and the host returns
 //                        the issue to triage with them.
-//   Phase 2 (Review):    A second agent reviews the branch diff and either
-//                        approves it or makes corrections directly on the branch.
-//                        Skipped for a small mechanical change, by Jev as well.
+//   Phase 2 (Verify):    Codex reviews the branch and reports findings. It changes
+//                        nothing: the host stops the run if HEAD or git status
+//                        differ afterwards. The implementer fixes or rejects each
+//                        blocker and should-fix in its own session, and a new
+//                        verifier checks the result, three verifications at most.
+//                        If Codex is at its usage limit, Claude Code does that
+//                        verification. scripts/verification.py decides what comes
+//                        next. Skipped for a small mechanical change, by Jev as
+//                        well.
 //
 // Then the host pushes the branch and opens a pull request with "Closes #N", so
-// that merging it closes the issue. The agents push nothing and close nothing.
+// that merging it closes the issue. It is a draft, for the maintainer to decide on,
+// if findings remain or a verification did not finish. The agents push nothing and
+// close nothing.
 //
-// These two phases share a single sandbox created via createSandbox(), so the
-// implementer and reviewer work on the same explicit branch.
+// The implementer and Claude Code as the verifier share a single sandbox created
+// via createSandbox(). Codex runs on the host, in the worktree of that sandbox and
+// in its own workspace-write sandbox, with the login of the host ("codex login").
+// It has a network, since without one the sandbox forbids to listen on localhost
+// and the HTTP tests fail. Accepted risk (#296): it can read files outside the
+// repository, its own login included.
 //
 // The outer loop repeats up to MAX_ITERATIONS times, processing one pull request
 // or issue per iteration and stopping early once no pull request needs a
 // revision and no issue is ready, or an implement phase produces neither commits
-// nor questions. An error of GitHub or TypeSafe stops the run too. This is a
-// middle-complexity option between the simple-loop (no review gate) and the
-// parallel-planner (concurrent execution with a planning phase).
+// nor questions. An error of GitHub or TypeSafe stops the run too.
 //
 // TYPESAFE_API_KEY has to be in the environment of the host, or in the .env that
 // the Makefile loads. The agents do not get it: seatbelt() passes them only the
-// keys of .sandcastle/.env.
+// keys of .sandcastle/.env, and Codex gets the variables of CODEX_ENV. A root .env
+// is still a file Codex can read, part of the accepted risk above.
 //
 // Usage:
 //   make sandcastle
 
-import { execFileSync } from "node:child_process";
-import { statSync } from "node:fs";
-import { resolve } from "node:path";
+import { execFileSync, spawnSync } from "node:child_process";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import * as sandcastle from "@ai-hero/sandcastle";
 import { seatbelt } from "@ai-hero/sandcastle/sandboxes/seatbelt";
 
@@ -52,6 +64,18 @@ import { seatbelt } from "@ai-hero/sandcastle/sandboxes/seatbelt";
 // Maximum number of cycles to run before stopping. Each cycle revises one pull
 // request or works on one issue. Raise this to process more per run.
 const MAX_ITERATIONS = 10;
+
+// The verifier: another model than the implementer, which misses its own bugs.
+// The effort is explicit, since the config of the host is not loaded.
+const CODEX_MODEL = "gpt-6.2-sol";
+const CODEX_EFFORT = "xhigh";
+
+// A verification that hangs must not hang the run.
+const CODEX_TIMEOUT_MINUTES = 30;
+
+// All that Codex gets of the environment. make exports every key of the root .env,
+// TYPESAFE_API_KEY and the token of PyPI among them.
+const CODEX_ENV = ["PATH", "HOME", "USER", "SHELL", "LANG", "TMPDIR", "CODEX_HOME"];
 
 // Hooks run inside the sandbox before the agent starts each iteration.
 // Installing dependencies here keeps the sandbox's dependencies fresh.
@@ -85,20 +109,171 @@ const mounts = ["pyproject.toml", ".git"]
 const host = (command: string, ...args: string[]) =>
   execFileSync(command, args, { encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] }).trim();
 
+// What the agent wrote between <tag> and </tag>, the last time if it did so twice.
+const tagged = (stdout: string, tag: string) =>
+  stdout.match(new RegExp(`.*<${tag}>(.*?)</${tag}>`, "s"))?.[1].trim();
+
 // What scripts/readiness.py prints: the issue to start on, the text Jev judged,
-// and whether the change needs the review phase.
+// and whether the change needs the verify phase.
 type Issue = { number: number; text: object; review: boolean };
 
+// One try to verify the branch. error is why it failed, events the output of
+// codex exec --json.
+type Attempt = { by: "codex" | "claude"; report: string; error: string | null; events?: string };
+type Verification = { attempts: Attempt[]; answer: string | null };
+
+// What scripts/verification.py prints: what comes next, the findings to fix, and
+// what the pull request says about the verification.
+type Decision = { next: "claude" | "fix" | "open" | "draft"; findings: object[]; note: string };
+
+// Fills the {{KEY}} placeholders. Sandcastle does it for a promptFile only, and
+// neither Codex nor resume() takes one. In one pass: a value may hold a "{{" too.
+const fill = (file: string, values: Record<string, string>) =>
+  readFileSync(file, "utf8").replace(/{{(\w+)}}/g, (_, key: string) => {
+    if (!(key in values)) throw new Error(`${file}: no value for ${key}`);
+    return values[key];
+  });
+
+function runCodex(worktree: string, prompt: string, schema: string, log: string): Attempt {
+  // A new directory each time: a failed run must not leave an earlier report to read.
+  const directory = mkdtempSync(join(tmpdir(), "sandcastle-verify-"));
+  const schemaFile = join(directory, "schema.json");
+  const reportFile = join(directory, "report.json");
+  writeFileSync(schemaFile, schema);
+  mkdirSync(resolve(log, ".."), { recursive: true });
+  const events = openSync(log, "w");
+  console.log(`[verifier] Codex started\n  tail -f ${log}`);
+  // Without the config of the host, its MCP servers and plugins, which run
+  // outside the sandbox, are not there. Its login still is. CLAUDE.md is the
+  // only instruction file of the repository, and not one Codex looks for.
+  const { status, signal, error } = spawnSync(
+    "codex",
+    [
+      ...["exec", "--ephemeral", "--ignore-user-config", "--json"],
+      ...["--model", CODEX_MODEL, "--effort", CODEX_EFFORT, "--sandbox", "workspace-write"],
+      ...["-c", "sandbox_workspace_write.network_access=true"],
+      ...["-c", 'project_doc_fallback_filenames=["CLAUDE.md"]'],
+      ...["--cd", worktree, "--output-schema", schemaFile, "--output-last-message", reportFile, "-"],
+    ],
+    {
+      input: prompt,
+      stdio: ["pipe", events, "inherit"],
+      timeout: CODEX_TIMEOUT_MINUTES * 60_000,
+      env: Object.fromEntries(CODEX_ENV.map((name) => [name, process.env[name]])),
+    },
+  );
+  closeSync(events);
+  let failure: string | null = null;
+  if (error) {
+    const timedOut = (error as NodeJS.ErrnoException).code === "ETIMEDOUT";
+    failure = timedOut ? `codex exec did not end in ${CODEX_TIMEOUT_MINUTES} minutes` : error.message;
+  } else if (status !== 0) {
+    failure = `codex exec ended with ${signal ?? `exit code ${status}`}`;
+  }
+  return {
+    by: "codex",
+    report: existsSync(reportFile) ? readFileSync(reportFile, "utf8") : "",
+    error: failure,
+    events: readFileSync(log, "utf8"),
+  };
+}
+
+async function runClaude(sandbox: sandcastle.Sandbox, prompt: string): Promise<Attempt> {
+  try {
+    const { stdout } = await sandbox.run({
+      name: "verifier",
+      maxIterations: 1,
+      agent: sandcastle.claudeCode("opus"),
+      // Claude Code writes other text around the JSON.
+      prompt: `${prompt}\nPut the JSON between <report> and </report>, then output <promise>COMPLETE</promise>.\n`,
+    });
+    return { by: "claude", report: tagged(stdout, "report") ?? "", error: null };
+  } catch (error) {
+    return { by: "claude", report: "", error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+// Verifies the branch and lets the implementer fix it, until scripts/verification.py
+// decides to open the pull request, as a draft or not. Pushes and posts nothing.
+async function verify(sandbox: sandcastle.Sandbox, implement: sandcastle.SandboxRunResult, issue: Issue) {
+  const schema = host("uv", "run", "scripts/verification.py", "--schema");
+  const git = (...args: string[]) => host("git", "-C", sandbox.worktreePath, ...args);
+  const verifications: Verification[] = [];
+  const earlier: object[] = [];
+  let implementer = implement;
+
+  for (;;) {
+    const verification: Verification = { attempts: [], answer: null };
+    verifications.push(verification);
+    const number = verifications.length;
+    // Only commits are pushed, but the verifier runs the tests on the files.
+    const uncommitted = git("status", "--porcelain");
+    if (uncommitted) {
+      throw new Error(`The implementer left changes uncommitted: nothing is pushed.\n${uncommitted}`);
+    }
+    const prompt = fill("./.sandcastle/verify-prompt.md", {
+      NUMBER: String(issue.number),
+      ISSUE: JSON.stringify(issue.text, null, 2),
+      EARLIER: JSON.stringify(earlier, null, 2),
+      SCHEMA: schema,
+    });
+
+    const attempt = async (run: () => Attempt | Promise<Attempt>): Promise<Decision> => {
+      const head = git("rev-parse", "HEAD");
+      const done = await run();
+      const changes = git("status", "--porcelain");
+      if (git("rev-parse", "HEAD") !== head || changes) {
+        throw new Error(
+          `Verification ${number} by ${done.by} changed the branch, at ${head} before: nothing is pushed.\n${changes}`,
+        );
+      }
+      verification.attempts.push(done);
+      console.log(`Verification ${number} by ${done.by}: ${done.error ?? done.report}`);
+      const decision: Decision = JSON.parse(
+        execFileSync("uv", ["run", "scripts/verification.py"], {
+          encoding: "utf8",
+          input: JSON.stringify(verifications),
+          stdio: ["pipe", "pipe", "inherit"],
+        }),
+      );
+      console.log(`Next: ${decision.next}`);
+      return decision;
+    };
+
+    const log = `.sandcastle/logs/${sandbox.branch.replaceAll("/", "-")}-verifier-${number}.jsonl`;
+    let decision = await attempt(() => runCodex(sandbox.worktreePath, prompt, schema, log));
+    if (decision.next === "claude") {
+      decision = await attempt(() => runClaude(sandbox, prompt));
+    }
+    if (decision.next !== "fix") {
+      return { draft: decision.next === "draft", note: decision.note };
+    }
+
+    if (!implementer.resume) {
+      throw new Error("The session of the implementer was not captured, so it cannot fix the findings");
+    }
+    implementer = await implementer.resume(
+      fill("./.sandcastle/fix-prompt.md", { FINDINGS: JSON.stringify(decision.findings, null, 2) }),
+    );
+    verification.answer = tagged(implementer.stdout, "reply") ?? "The implementer gave no answer.";
+    earlier.push({ findings: decision.findings, answer: verification.answer });
+    console.log(`Fix ${number}: ${implementer.commits.length} commits\n${verification.answer}`);
+  }
+}
+
 // Pushes the branch and opens its pull request. The title and body are the
-// implementer's commit message, which has to name the issue as "Closes #N".
-function openPullRequest(branch: string, commit: string, issue: number) {
+// implementer's commit message, which has to name the issue as "Closes #N", and
+// the note on the verification.
+function openPullRequest(branch: string, commit: string, issue: number, { draft, note }: { draft: boolean; note: string }) {
   const title = host("git", "log", "-1", "--format=%s", commit).replace(/^RALPH:\s*/, "");
   const body = host("git", "log", "-1", "--format=%b", commit);
   if (!body.split("\n").includes(`Closes #${issue}`)) {
     throw new Error(`No "Closes #${issue}" line in commit ${commit}: branch ${branch} is not pushed`);
   }
   host("git", "push", "origin", `refs/heads/${branch}:refs/heads/${branch}`);
-  return host("gh", "pr", "create", "--base", "master", "--head", branch, "--title", title, "--body", body);
+  const text = note ? `${body}\n\n${note}` : body;
+  const flags = draft ? ["--draft"] : [];
+  return host("gh", "pr", "create", "--base", "master", "--head", branch, "--title", title, "--body", text, ...flags);
 }
 
 type Revision = { number: number; branch: string; head: string; review: number };
@@ -131,7 +306,7 @@ async function revise({ number, branch, head, review }: Revision) {
       promptArgs: { NUMBER: number, REVIEW: review },
     });
 
-    const reply = stdout.match(/.*<reply>(.*?)<\/reply>/s)?.[1].trim();
+    const reply = tagged(stdout, "reply");
     if (!reply) {
       throw new Error(`The agent gave no answer to review ${review} of #${number}: nothing is pushed or posted`);
     }
@@ -178,8 +353,8 @@ for (let iteration = 1; iteration <= MAX_ITERATIONS; iteration++) {
   // commits would end up in the pull request.
   host("git", "fetch", "origin", "master");
 
-  // Create a single sandbox that both the implementer and reviewer share.
-  // This gives both agents a real, named branch that persists across phases.
+  // Create a single sandbox for both phases. This gives the agents a real, named
+  // branch that persists across them.
   const sandbox = await sandcastle.createSandbox({
     branch,
     baseBranch: "origin/master",
@@ -206,7 +381,7 @@ for (let iteration = 1; iteration <= MAX_ITERATIONS; iteration++) {
     });
 
     // Questions win over commits: what is built on an open decision is not pushed.
-    const questions = implement.stdout.match(/.*<questions>(.*?)<\/questions>/s)?.[1].trim();
+    const questions = tagged(implement.stdout, "questions");
     if (questions) {
       host("uv", "run", "scripts/readiness.py", "--hand-back", String(issue.number), `--questions=${questions}`);
       console.log(`The implementer found open decisions. #${issue.number} is back in triage.`);
@@ -223,29 +398,15 @@ for (let iteration = 1; iteration <= MAX_ITERATIONS; iteration++) {
     console.log(`Commits: ${implement.commits.length}`);
 
     // -----------------------------------------------------------------------
-    // Phase 2: Review
+    // Phase 2: Verify
     //
-    // A second agent reviews the diff of the branch produced by
-    // Phase 1. It uses the {{BRANCH}} prompt argument to inspect the right
-    // branch, and either approves or makes corrections directly on the branch.
+    // Verifiers report findings on the branch, and the implementer of Phase 1
+    // fixes them. A small mechanical change goes without.
     // -----------------------------------------------------------------------
-    if (issue.review) {
-      await sandbox.run({
-        name: "reviewer",
-        maxIterations: 1,
-        agent: sandcastle.claudeCode("opus"),
-        promptFile: "./.sandcastle/review-prompt.md",
-        promptArgs: {
-          BRANCH: branch,
-        },
-      });
+    if (!issue.review) console.log("\nA small mechanical change: no verification.");
+    const outcome = issue.review ? await verify(sandbox, implement, issue) : { draft: false, note: "" };
 
-      console.log("\nReview complete.");
-    } else {
-      console.log("\nA small mechanical change: no review.");
-    }
-
-    console.log(`Pull request: ${openPullRequest(branch, implement.commits[0].sha, issue.number)}`);
+    console.log(`Pull request: ${openPullRequest(branch, implement.commits[0].sha, issue.number, outcome)}`);
   } finally {
     await sandbox.close();
   }

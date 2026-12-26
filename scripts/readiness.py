@@ -189,7 +189,7 @@ def undecided(answers: dict[str, float]) -> list[str]:
 
 
 def needs_review(answers: dict[str, float]) -> bool:
-    """Whether a second agent reviews the change. A small mechanical one goes without."""
+    """Whether the change is verified before its pull request. A small mechanical one goes without."""
     return answers["simple"] < 0.7
 
 
