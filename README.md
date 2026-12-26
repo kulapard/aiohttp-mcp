@@ -703,13 +703,13 @@ git clone https://github.com/kulapard/aiohttp-mcp.git
 cd aiohttp-mcp
 ```
 
-2. Install development dependencies:
+2. Install the development dependencies and the git hook that runs the pre-commit hooks on every commit:
 
 ```bash
-uv sync --all-extras
+make install
 ```
 
-`uv sync` creates the project's `.venv` itself. Run commands with `uv run`, as the commands below and the Makefile do, without activating it.
+It creates the project's `.venv` itself. The hook runs from the `.venv` of the checkout, so run `make install` in each worktree. Run commands with `uv run`, as the commands below and the Makefile do, without activating it.
 
 ### Running Tests
 
