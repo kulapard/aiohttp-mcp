@@ -30,6 +30,13 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 
 # At most two fixes (#296)
 MAX_VERIFICATIONS = 3
+# How the message of a failed turn begins when Codex is at a limit: the maintainer's list in #296
+LIMITS = (
+    "You\u2019ve hit your usage limit",
+    "Your workspace is out of credits",
+    "You hit your spend cap",
+    "Quota exceeded",
+)
 NAMES = {"codex": "Codex", "claude": "Claude Code"}
 
 
@@ -69,7 +76,7 @@ def turn_error(events: str) -> str | None:
 
 def at_limit(attempt: dict[str, Any]) -> bool:
     """Whether Codex is at its usage limit. The events have no error code, only the message."""
-    return "hit your usage limit" in (turn_error(attempt.get("events", "")) or "")
+    return (turn_error(attempt.get("events", "")) or "").startswith(LIMITS)
 
 
 def result(attempt: dict[str, Any]) -> tuple[list[Finding], str | None]:
@@ -77,7 +84,8 @@ def result(attempt: dict[str, Any]) -> tuple[list[Finding], str | None]:
     if attempt["error"] is not None:
         return [], turn_error(attempt.get("events", "")) or str(attempt["error"])
     try:
-        report = Report.model_validate_json(attempt["report"])
+        # Strict: the text of Claude Code meets the schema only here, and true or "7" is no line number
+        report = Report.model_validate_json(attempt["report"], strict=True)
     except ValidationError as error:
         return [], f"The report does not match the schema: {error}"
     return [finding for finding in report.findings if finding.severity != "nit"], None

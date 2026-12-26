@@ -73,6 +73,8 @@ FIXED = verified(codex(report(finding())), answer="Fixed, with a test.")
         pytest.param([verified(codex(report(finding("major"))))], "draft", id="unknown-severity"),
         pytest.param([verified(codex('{"findings": [{"severity": "nit"}]}'))], "draft", id="missing-fields"),
         pytest.param([verified(codex(report(finding(extra=1))))], "draft", id="extra-field"),
+        pytest.param([verified(codex(report(finding("nit", line=True))))], "draft", id="line-is-a-boolean"),
+        pytest.param([verified(AT_LIMIT, claude(report(finding("nit", line="7"))))], "draft", id="line-is-a-string"),
         pytest.param([verified(codex())], "draft", id="no-report"),
         pytest.param([verified(AT_LIMIT)], "claude", id="codex-at-its-limit"),
         pytest.param([FIXED, FIXED, verified(AT_LIMIT)], "claude", id="codex-at-its-limit-in-round-3"),
@@ -88,6 +90,22 @@ FIXED = verified(codex(report(finding())), answer="Fixed, with a test.")
 )
 def test_next(rounds: list[dict[str, Any]], expected: str) -> None:
     assert verification.decide(rounds)["next"] == expected
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        pytest.param("You\u2019ve hit your usage limit. Try again later.", "claude", id="usage-limit"),
+        pytest.param("Your workspace is out of credits. Add credits to continue.", "claude", id="out-of-credits"),
+        pytest.param("You hit your spend cap. Raise it to continue.", "claude", id="spend-cap"),
+        pytest.param("Quota exceeded. Check your plan and billing details.", "claude", id="quota"),
+        pytest.param("Unexpected error: You\u2019ve hit your usage limit.", "draft", id="not-at-the-start"),
+    ],
+)
+def test_messages_that_count_as_a_usage_limit(message: str, expected: str) -> None:
+    events = json.dumps({"type": "turn.failed", "error": {"message": message}}, ensure_ascii=False)
+
+    assert verification.decide([verified(codex(error="exit code 1", events=events))])["next"] == expected
 
 
 def test_usage_limit_in_the_work_of_codex_is_no_limit() -> None:
