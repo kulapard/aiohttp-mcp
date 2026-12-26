@@ -4,13 +4,14 @@ Defines all JSON-RPC and MCP entity types needed for the protocol,
 replacing imports from the `mcp` package.
 """
 
+import base64
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import date, datetime
 from enum import StrEnum
 from http import HTTPStatus
-from typing import Annotated, Any, Literal, cast, get_args
+from typing import Annotated, Any, ClassVar, Literal, cast, get_args
 
 from pydantic import AnyUrl, BaseModel, ConfigDict, Field, RootModel, field_validator
 
@@ -416,6 +417,41 @@ class ResourceLink(BaseModel):
 
 # Union of all content block types
 Content = TextContent | ImageContent | AudioContent | ResourceLink | EmbeddedResource
+
+
+class BinaryContent(BaseModel):
+    """Raw bytes a tool returns, which go out as the content block of their format: the base of ``PNG`` and ``WAV``.
+
+    Not a content block itself, so that resources and prompts do not take it for one (#274).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    block_type: ClassVar[type[ImageContent] | type[AudioContent]]
+    mime_type: ClassVar[str]
+
+    # Strict: pydantic would encode a str as UTF-8, which is never an image or audio
+    data: bytes = Field(strict=True)
+
+    def __init__(self, data: bytes) -> None:
+        super().__init__(data=data)
+
+    def block(self) -> ImageContent | AudioContent:
+        return self.block_type(data=base64.b64encode(self.data).decode(), mimeType=self.mime_type)
+
+
+class PNG(BinaryContent):
+    """A PNG image from its raw bytes, for a tool to return: the client gets an ``ImageContent``."""
+
+    block_type = ImageContent
+    mime_type = "image/png"
+
+
+class WAV(BinaryContent):
+    """WAV audio from its raw bytes, for a tool to return: the client gets an ``AudioContent``."""
+
+    block_type = AudioContent
+    mime_type = "audio/wav"
 
 
 class CallToolResult(BaseModel):

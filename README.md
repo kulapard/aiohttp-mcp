@@ -176,6 +176,7 @@ The annotations of a resource or prompt decide what its function receives and wh
 | `bytes` | a base64 `blob`, `application/octet-stream` | one user message with the text they hold |
 | any other data | its JSON, `application/json` | one user message with its JSON |
 | a content block, or a list of them | its JSON, `application/json` | one user message for each block |
+| `PNG` or `WAV`, declared so | refused at registration: only a tool can return them | refused at registration |
 | `GetPromptResult`, a `PromptMessage` or a list of them (`aiohttp_mcp.protocol.models`), declared so, also in a union, or without an annotation | its JSON, `application/json` | those messages |
 
 A resource registered with a `mime_type` sends that one instead.
@@ -344,6 +345,21 @@ A float that is NaN or infinite is a tool error too, since JSON cannot carry it,
 The value is checked against the return type when it is converted, and an instance of a model or dataclass is sent as it is: pydantic does not validate it again. A model changed after construction, such as `x.n = -1` for `n: int = Field(gt=0)`, goes out with the value that breaks the constraint, and so does a stdlib dataclass built with such a value, which nothing validates. `model_config = ConfigDict(validate_assignment=True)` makes such an assignment raise inside the tool, and the call becomes a tool error. It covers assignment to that model's own fields only: not `model_construct()`, `model_copy(update=...)`, a change inside a list or dict field, or a nested model without the setting.
 
 `mcp.list_tools()` returns each tool with its full `outputSchema`, and `mcp.call_tool(name, arguments)` a `CallToolResult` with `content` and, for a tool with an output schema, `structuredContent` (`None` for any other tool): what the function gives, before the server converts it for a client.
+
+#### Images and Audio
+
+To return an image or audio, wrap its raw bytes in `PNG` or `WAV`. The client gets an `ImageContent` with `image/png` or an `AudioContent` with `audio/wav`, at every version:
+
+```python
+from aiohttp_mcp import PNG
+
+
+@mcp.tool()
+async def chart(query: str) -> PNG:
+    return PNG(data=await render_chart(query))
+```
+
+They count as content blocks: no `outputSchema`, also in a list or union, next to other blocks. As with other blocks, a declared `tuple[...]` or a field of a model is data, which cannot hold raw bytes: use a list. `data` must be `bytes`, and the library does not check that they are a PNG or WAV file. For another format, build `ImageContent` or `AudioContent` from `aiohttp_mcp.protocol.models` with base64 `data`. Only tools can return `PNG` and `WAV`: a resource or prompt declared to return one is refused with `InvalidSignature`. A resource returns the `bytes` themselves, with a `mime_type`.
 
 #### Fields by Protocol Version
 
