@@ -7,7 +7,7 @@ the text of each. The first one whose design is decided is printed as JSON, ``{"
 
 ``text`` is what Jev judged, and all the implementer gets: the title, the body and the comments of the repository owner.
 The repository is public, and a comment by anyone else is not a decision. ``review`` is false for a small mechanical
-change.
+change: it is verified only if it turns out large (``scripts/verification.py``).
 
 An error of TypeSafe ends the script before it changes the issue. ``TYPESAFE_API_KEY`` is read from the environment.
 Keep it out of ``.sandcastle/.env``, which the agents can read.
@@ -189,7 +189,7 @@ def undecided(answers: dict[str, float]) -> list[str]:
 
 
 def needs_review(answers: dict[str, float]) -> bool:
-    """Whether the change is verified before its pull request. A small mechanical one goes without."""
+    """Whether the change is verified even if it is not large. A small mechanical one goes without."""
     return answers["simple"] < 0.7
 
 

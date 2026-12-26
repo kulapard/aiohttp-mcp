@@ -2,6 +2,8 @@
 
 import io
 import json
+import subprocess
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -40,12 +42,12 @@ def report(*findings: dict[str, Any]) -> str:
     return json.dumps({"findings": findings})
 
 
-def codex(text: str = "", error: str | None = None, events: str = "") -> dict[str, Any]:
-    return {"by": "codex", "report": text, "error": error, "events": events}
+def codex(text: str = "", error: str | None = None, events: str = "", verifier: str = "all") -> dict[str, Any]:
+    return {"verifier": verifier, "by": "codex", "report": text, "error": error, "events": events}
 
 
-def claude(text: str = "", error: str | None = None) -> dict[str, Any]:
-    return {"by": "claude", "report": text, "error": error}
+def claude(text: str = "", error: str | None = None, verifier: str = "all") -> dict[str, Any]:
+    return {"verifier": verifier, "by": "claude", "report": text, "error": error}
 
 
 def verified(*attempts: dict[str, Any], answer: str | None = None) -> dict[str, Any]:
@@ -54,6 +56,7 @@ def verified(*attempts: dict[str, Any], answer: str | None = None) -> dict[str, 
 
 
 AT_LIMIT = codex(error="exit code 1", events=LIMIT_EVENTS)
+LIMITED = {"error": "exit code 1", "events": LIMIT_EVENTS}
 FIXED = verified(codex(report(finding())), answer="Fixed, with a test.")
 
 
@@ -211,6 +214,141 @@ def test_note_gives_the_reason_of_a_failure(attempt: dict[str, Any], expected: s
     assert f"```text\nCodex: {expected}" in verification.decide([verified(attempt)])["note"]
 
 
+DESIGN = codex(report(finding(axis="design")), verifier="design")
+SPEC = codex(report(finding("nit"), finding("should-fix")), verifier="spec")
+STANDARDS = codex(report(), verifier="standards")
+
+
+def test_the_implementer_gets_the_findings_of_all_verifiers_in_one_list() -> None:
+    assert verification.decide([verified(DESIGN, SPEC, STANDARDS)]) == {
+        "next": "fix",
+        "verifiers": [],
+        "findings": [finding(axis="design"), finding("should-fix")],
+        "note": "",
+    }
+
+
+@pytest.mark.parametrize(
+    ("rounds", "expected"),
+    [
+        pytest.param([FIXED, FIXED, verified(DESIGN, SPEC, STANDARDS)], "draft", id="findings-in-round-3"),
+        pytest.param(
+            [FIXED, verified(*(codex(report(), verifier=axis) for axis in ("design", "spec", "standards")))],
+            "open",
+            id="no-findings",
+        ),
+    ],
+)
+def test_next_after_several_verifiers(rounds: list[dict[str, Any]], expected: str) -> None:
+    assert verification.decide(rounds)["next"] == expected
+
+
+def test_one_verifier_that_does_not_finish_makes_a_draft() -> None:
+    """The findings of the others are in it: the maintainer decides on them."""
+    rounds = [verified(codex(report(), verifier="design"), SPEC, codex(error="timed out", verifier="standards"))]
+
+    assert verification.decide(rounds) == {
+        "next": "draft",
+        "verifiers": [],
+        "findings": [],
+        "note": (
+            "## Verification\n\n"
+            "**Draft: verification 1 did not finish, so this branch is not verified.**\n\n"
+            "```text\nCodex (standards): timed out\n```\n\n"
+            "### Findings of verification 1\n\n"
+            "- **should-fix** (spec) `aiohttp_mcp/core.py:7`: A should-fix.\n"
+            "  - Scenario: An empty name gives a 500.\n"
+            "  - Violates: The issue: refuse an empty name"
+        ),
+    }
+
+
+def test_claude_does_only_the_work_of_the_verifiers_at_the_limit() -> None:
+    at_limit = verified(DESIGN, codex(**LIMITED, verifier="spec"), codex(**LIMITED, verifier="standards"))
+
+    decision = verification.decide([at_limit])
+
+    assert (decision["next"], decision["verifiers"]) == ("claude", ["spec", "standards"])
+
+
+def test_claude_is_not_tried_when_another_verifier_failed() -> None:
+    rounds = [verified(DESIGN, codex(**LIMITED, verifier="spec"), codex(error="timed out", verifier="standards"))]
+
+    decision = verification.decide(rounds)
+
+    assert decision["next"] == "draft"
+    assert f"```text\nCodex (spec): {LIMIT}\nCodex (standards): timed out\n```" in decision["note"]
+
+
+def test_note_names_the_verifiers_claude_stood_in_for() -> None:
+    clean = [codex(report(), verifier="design"), codex(**LIMITED, verifier="spec"), STANDARDS]
+    rounds = [verified(*clean, claude(report(), verifier="spec"))]
+
+    assert verification.decide(rounds) == {
+        "next": "open",
+        "verifiers": [],
+        "findings": [],
+        "note": (
+            "## Verification\n\n"
+            "Codex was at its usage limit in verification 1 (spec) of 1: Claude Code did it instead, with the model of "
+            "the implementer."
+        ),
+    }
+
+
+@pytest.mark.parametrize(
+    ("added", "optional", "expected"),
+    [
+        pytest.param(49, False, ["all"], id="49-lines"),
+        pytest.param(50, False, ["design", "spec", "standards"], id="50-lines"),
+        pytest.param(49, True, [], id="49-lines-mechanical"),
+        pytest.param(50, True, ["design", "spec", "standards"], id="50-lines-mechanical"),
+    ],
+)
+def test_verifiers_by_the_size_of_the_change(added: int, optional: bool, expected: list[str]) -> None:
+    assert verification.verifiers(added, optional) == expected
+
+
+@pytest.fixture
+def branch(tmp_path: Path) -> Path:
+    """A repository whose branch adds 50 lines to the package and removes 10, and adds more elsewhere."""
+
+    def git(*args: str) -> None:
+        config = ["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"]
+        subprocess.run(["git", "-C", str(tmp_path), *config, *args], check=True, capture_output=True)
+
+    def write(path: str, content: bytes) -> None:
+        (tmp_path / path).parent.mkdir(exist_ok=True)
+        (tmp_path / path).write_bytes(content)
+
+    git("init")
+    write("aiohttp_mcp/core.py", b"old\n" * 10)
+    git("add", ".")
+    git("commit", "-m", "Base")
+    git("update-ref", "refs/remotes/origin/master", "HEAD")
+    write("aiohttp_mcp/core.py", b"new\n" * 20)
+    write("aiohttp_mcp/new.py", b"new\n" * 30)
+    write("aiohttp_mcp/logo.png", b"\0\n\n")
+    for path in ("tests/test_core.py", "docs/core.md", "scripts/core.py", "aiohttp_mcp_extra/core.py"):
+        write(path, b"new\n" * 100)
+    git("add", ".")
+    git("commit", "-m", "Change")
+    return tmp_path
+
+
+def test_only_lines_added_to_the_package_count(branch: Path) -> None:
+    assert verification.added_lines(str(branch)) == 50
+
+
+def test_main_prints_the_verifiers(
+    branch: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr("sys.argv", ["verification.py", "--verifiers", str(branch), "--optional"])
+    verification.main()
+
+    assert json.loads(capsys.readouterr().out) == ["design", "spec", "standards"]
+
+
 def test_schema_is_strict() -> None:
     """The structured output of OpenAI takes only objects with every property required and no others."""
     schema = json.loads(verification.schema())
@@ -225,7 +363,12 @@ def test_main(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str
     monkeypatch.setattr("sys.argv", ["verification.py"])
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps([verified(codex(report()))])))
     verification.main()
-    assert json.loads(capsys.readouterr().out) == {"next": "open", "findings": [], "note": ""}
+    assert json.loads(capsys.readouterr().out) == {
+        "next": "open",
+        "verifiers": [],
+        "findings": [],
+        "note": "",
+    }
 
     monkeypatch.setattr("sys.argv", ["verification.py", "--schema"])
     verification.main()

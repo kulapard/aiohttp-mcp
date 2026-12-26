@@ -26,6 +26,12 @@
 //                        verification. scripts/verification.py decides what comes
 //                        next. Skipped for a small mechanical change, by Jev as
 //                        well.
+//                        A large change, 50 or more lines added to aiohttp_mcp/,
+//                        gets three verifiers at the same time, also if it is
+//                        mechanical: one each for the design, the issue and the
+//                        correctness. The implementer gets the findings of all
+//                        three in one list. The lines are counted before each
+//                        verification, so a fix can make a change large.
 //
 // Then the host pushes the branch and opens a pull request with "Closes #N", so
 // that merging it closes the issue. It is a draft, for the maintainer to decide on,
@@ -52,7 +58,7 @@
 // Usage:
 //   make sandcastle
 
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -126,17 +132,34 @@ const missingSections = (description: string) => {
 };
 
 // What scripts/readiness.py prints: the issue to start on, the text Jev judged,
-// and whether the change needs the verify phase.
+// and whether the change needs the verify phase even if it is not large.
 type Issue = { number: number; text: object; review: boolean };
 
-// One try to verify the branch. error is why it failed, events the output of
-// codex exec --json.
-type Attempt = { by: "codex" | "claude"; report: string; error: string | null; events?: string };
+// Who verifies: "all" is one verifier for the three axes of docs/agents/review-brief.md,
+// the others do one axis each. scripts/verification.py chooses.
+type Verifier = "all" | "design" | "spec" | "standards";
+
+// What each verifier is told to review.
+const AXES: Record<Verifier, string> = {
+  all: "all three axes",
+  design: "only axis 1, **Design**",
+  spec: "only axis 2, **Spec**",
+  standards: "only axis 3, **Standards**",
+};
+
+// One try of a verifier. error is why it failed, events the output of codex exec --json.
+type Attempt = { verifier: Verifier; by: "codex" | "claude"; report: string; error: string | null; events?: string };
 type Verification = { attempts: Attempt[]; answer: string | null };
 
-// What scripts/verification.py prints: what comes next, the findings to fix, and
-// what the pull request says about the verification.
-type Decision = { next: "claude" | "fix" | "open" | "draft"; findings: object[]; note: string };
+// What scripts/verification.py prints: what comes next, the verifiers Claude Code
+// stands in for, the findings to fix, and what the pull request says about the
+// verification.
+type Decision = {
+  next: "claude" | "fix" | "open" | "draft";
+  verifiers: Verifier[];
+  findings: object[];
+  note: string;
+};
 
 // What the pull request is opened with.
 type Outcome = { draft: boolean; note: string; description: string };
@@ -149,7 +172,14 @@ const fill = (file: string, values: Record<string, string>) =>
     return values[key];
   });
 
-function runCodex(worktree: string, prompt: string, schema: string, log: string): Attempt {
+// Does not reject once Codex runs, so that waiting for several waits for each of them.
+async function runCodex(
+  verifier: Verifier,
+  worktree: string,
+  prompt: string,
+  schema: string,
+  log: string,
+): Promise<Attempt> {
   // A new directory each time: a failed run must not leave an earlier report to read.
   const directory = mkdtempSync(join(tmpdir(), "sandcastle-verify-"));
   const schemaFile = join(directory, "schema.json");
@@ -157,11 +187,11 @@ function runCodex(worktree: string, prompt: string, schema: string, log: string)
   writeFileSync(schemaFile, schema);
   mkdirSync(resolve(log, ".."), { recursive: true });
   const events = openSync(log, "w");
-  console.log(`[verifier] Codex started\n  tail -f ${log}`);
+  console.log(`[verifier: ${verifier}] Codex started\n  tail -f ${log}`);
   // Without the config of the host, its MCP servers and plugins, which run
   // outside the sandbox, are not there. Its login still is. CLAUDE.md is the
   // only instruction file of the repository, and not one Codex looks for.
-  const { status, signal, error } = spawnSync(
+  const codex = spawn(
     "codex",
     [
       ...["exec", "--ephemeral", "--ignore-user-config", "--json"],
@@ -171,21 +201,31 @@ function runCodex(worktree: string, prompt: string, schema: string, log: string)
       ...["--cd", worktree, "--output-schema", schemaFile, "--output-last-message", reportFile, "-"],
     ],
     {
-      input: prompt,
       stdio: ["pipe", events, "inherit"],
-      timeout: CODEX_TIMEOUT_MINUTES * 60_000,
       env: Object.fromEntries(CODEX_ENV.map((name) => [name, process.env[name]])),
     },
   );
   closeSync(events);
-  let failure: string | null = null;
-  if (error) {
-    const timedOut = (error as NodeJS.ErrnoException).code === "ETIMEDOUT";
-    failure = timedOut ? `codex exec did not end in ${CODEX_TIMEOUT_MINUTES} minutes` : error.message;
-  } else if (status !== 0) {
-    failure = `codex exec ended with ${signal ?? `exit code ${status}`}`;
-  }
+  const failure = await new Promise<string | null>((done) => {
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      codex.kill();
+    }, CODEX_TIMEOUT_MINUTES * 60_000);
+    const end = (reason: string | null) => {
+      clearTimeout(timer);
+      done(timedOut ? `codex exec did not end in ${CODEX_TIMEOUT_MINUTES} minutes` : reason);
+    };
+    codex.on("error", (error) => end(error.message));
+    codex.on("close", (status, signal) =>
+      end(status === 0 ? null : `codex exec ended with ${signal ?? `exit code ${status}`}`),
+    );
+    // Codex can end before it has read the prompt. Its exit code says why.
+    codex.stdin?.on("error", () => {});
+    codex.stdin?.end(prompt);
+  });
   return {
+    verifier,
     by: "codex",
     report: existsSync(reportFile) ? readFileSync(reportFile, "utf8") : "",
     error: failure,
@@ -193,18 +233,18 @@ function runCodex(worktree: string, prompt: string, schema: string, log: string)
   };
 }
 
-async function runClaude(sandbox: sandcastle.Sandbox, prompt: string): Promise<Attempt> {
+async function runClaude(verifier: Verifier, sandbox: sandcastle.Sandbox, prompt: string): Promise<Attempt> {
   try {
     const { stdout } = await sandbox.run({
-      name: "verifier",
+      name: `verifier-${verifier}`,
       maxIterations: 1,
       agent: sandcastle.claudeCode("opus"),
       // Claude Code writes other text around the JSON.
       prompt: `${prompt}\nPut the JSON between <report> and </report>, then output <promise>COMPLETE</promise>.\n`,
     });
-    return { by: "claude", report: tagged(stdout, "report") ?? "", error: null };
+    return { verifier, by: "claude", report: tagged(stdout, "report") ?? "", error: null };
   } catch (error) {
-    return { by: "claude", report: "", error: error instanceof Error ? error.message : String(error) };
+    return { verifier, by: "claude", report: "", error: error instanceof Error ? error.message : String(error) };
   }
 }
 
@@ -237,6 +277,15 @@ async function verify(
   let { implementer, description } = described;
 
   for (;;) {
+    // A fix is verified whatever its size.
+    const optional = !issue.review && verifications.length === 0;
+    const verifiers: Verifier[] = JSON.parse(
+      host("uv", "run", "scripts/verification.py", "--verifiers", sandbox.worktreePath, ...(optional ? ["--optional"] : [])),
+    );
+    if (verifiers.length === 0) {
+      console.log("\nA small mechanical change: no verification.");
+      return { draft: false, note: "", description };
+    }
     const verification: Verification = { attempts: [], answer: null };
     verifications.push(verification);
     const number = verifications.length;
@@ -245,24 +294,30 @@ async function verify(
     if (uncommitted) {
       throw new Error(`The implementer left changes uncommitted: nothing is pushed.\n${uncommitted}`);
     }
-    const prompt = fill("./.sandcastle/verify-prompt.md", {
-      NUMBER: String(issue.number),
-      ISSUE: JSON.stringify(issue.text, null, 2),
-      EARLIER: JSON.stringify(earlier, null, 2),
-      SCHEMA: schema,
-    });
+    const prompt = (verifier: Verifier) =>
+      fill("./.sandcastle/verify-prompt.md", {
+        NUMBER: String(issue.number),
+        ISSUE: JSON.stringify(issue.text, null, 2),
+        EARLIER: JSON.stringify(earlier, null, 2),
+        AXES: AXES[verifier],
+        SCHEMA: schema,
+      });
 
-    const attempt = async (run: () => Attempt | Promise<Attempt>): Promise<Decision> => {
+    // Runs the verifiers, then asks for the decision. They share the worktree, so
+    // that a change cannot be told to be of one of them.
+    const attempt = async (run: () => Promise<Attempt[]>): Promise<Decision> => {
       const head = git("rev-parse", "HEAD");
       const done = await run();
       const changes = git("status", "--porcelain");
       if (git("rev-parse", "HEAD") !== head || changes) {
         throw new Error(
-          `Verification ${number} by ${done.by} changed the branch, at ${head} before: nothing is pushed.\n${changes}`,
+          `Verification ${number} by ${done[0].by} changed the branch, at ${head} before: nothing is pushed.\n${changes}`,
         );
       }
-      verification.attempts.push(done);
-      console.log(`Verification ${number} by ${done.by}: ${done.error ?? done.report}`);
+      verification.attempts.push(...done);
+      for (const { verifier, by, error, report } of done) {
+        console.log(`Verification ${number} (${verifier}) by ${by}: ${error ?? report}`);
+      }
       const decision: Decision = JSON.parse(
         execFileSync("uv", ["run", "scripts/verification.py"], {
           encoding: "utf8",
@@ -274,10 +329,23 @@ async function verify(
       return decision;
     };
 
-    const log = `.sandcastle/logs/${sandbox.branch.replaceAll("/", "-")}-verifier-${number}.jsonl`;
-    let decision = await attempt(() => runCodex(sandbox.worktreePath, prompt, schema, log));
+    const log = `.sandcastle/logs/${sandbox.branch.replaceAll("/", "-")}-verifier-${number}`;
+    let decision = await attempt(() =>
+      Promise.all(
+        verifiers.map((verifier) =>
+          runCodex(verifier, sandbox.worktreePath, prompt(verifier), schema, `${log}-${verifier}.jsonl`),
+        ),
+      ),
+    );
     if (decision.next === "claude") {
-      decision = await attempt(() => runClaude(sandbox, prompt));
+      const { verifiers: limited } = decision;
+      decision = await attempt(async () => {
+        // One after another: each run of Sandcastle first writes the git config of the
+        // sandbox, and fails if another one holds its lock.
+        const attempts: Attempt[] = [];
+        for (const verifier of limited) attempts.push(await runClaude(verifier, sandbox, prompt(verifier)));
+        return attempts;
+      });
     }
     if (decision.next !== "fix") {
       return { draft: decision.next === "draft", note: decision.note, description };
@@ -437,12 +505,9 @@ for (let iteration = 1; iteration <= MAX_ITERATIONS; iteration++) {
     // Phase 2: Verify
     //
     // Verifiers report findings on the branch, and the implementer of Phase 1
-    // fixes them. A small mechanical change goes without.
+    // fixes them. A small mechanical change goes without: verify() starts none.
     // -----------------------------------------------------------------------
-    if (!issue.review) console.log("\nA small mechanical change: no verification.");
-    const outcome = issue.review
-      ? await verify(sandbox, described, issue)
-      : { draft: false, note: "", description: described.description };
+    const outcome = await verify(sandbox, described, issue);
 
     console.log(`Pull request: ${openPullRequest(branch, implement.commits[0].sha, issue.number, outcome)}`);
   } finally {

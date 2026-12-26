@@ -1,13 +1,16 @@
 """Decide what follows a verification of a Sandcastle branch: a fix, a pull request, or a draft.
 
-``.sandcastle/main.mts`` runs it after each attempt to verify a branch. It reads the verifications so far as JSON from
-the standard input, oldest first: ``[{"attempts": [...], "answer"}]``. ``answer`` is what the implementer said to the
-findings. An attempt is ``{"by", "report", "error", "events"}``: ``codex`` or ``claude``, its last message, why it
-failed or ``null``, and for Codex the output of ``codex exec --json``.
+``.sandcastle/main.mts`` first asks it which verifiers a verification needs: one for each axis of
+``docs/agents/review-brief.md`` if the change is large, one for ``all`` of them if not.
 
-It prints ``{"next", "findings", "note"}``. ``next`` is one of:
+It runs it again when all of them have ended. It reads the verifications so far as JSON from the standard input, oldest
+first: ``[{"attempts": [...], "answer"}]``. ``answer`` is what the implementer said to the findings. An attempt is
+``{"verifier", "by", "report", "error", "events"}``: the verifier as above, ``codex`` or ``claude``, its last message,
+why it failed or ``null``, and for Codex the output of ``codex exec --json``.
 
-- ``claude``: Codex is at its usage limit, so Claude Code does this verification. No other error leads there
+It prints ``{"next", "verifiers", "findings", "note"}``. ``next`` is one of:
+
+- ``claude``: Codex is at its usage limit, so Claude Code does the work of ``verifiers``. No other error leads there
 - ``fix``: the implementer handles ``findings``, and a new verification follows
 - ``open``: open the pull request
 - ``draft``: open it as a draft, since findings remain after the last verification, or this one did not finish
@@ -19,17 +22,23 @@ Usage::
 
     uv run scripts/verification.py < verifications.json
     uv run scripts/verification.py --schema  # print the JSON schema of a report
+    uv run scripts/verification.py --verifiers <worktree> [--optional]  # print the verifiers its branch needs, as JSON
 """
 
 import argparse
 import json
+import subprocess
 import sys
+from collections.abc import Sequence
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 # At most two fixes (#296)
 MAX_VERIFICATIONS = 3
+# Lines added to the package from which a change is large (#297)
+LARGE = 50
+AXES = ("design", "spec", "standards")
 # How the message of a failed turn begins when Codex is at a limit: the maintainer's list in #296
 LIMITS = (
     "You\u2019ve hit your usage limit",
@@ -56,6 +65,20 @@ class Report(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     findings: list[Finding]
+
+
+def added_lines(worktree: str) -> int:
+    """The lines the branch in ``worktree`` adds to the package. Tests, documentation and scripts do not count."""
+    diff = ["git", "-C", worktree, "diff", "--numstat", "origin/master...HEAD", "--", "aiohttp_mcp/"]
+    added = [line.split("\t")[0] for line in subprocess.check_output(diff, encoding="utf-8").splitlines()]
+    return sum(int(count) for count in added if count != "-")  # "-": a binary file
+
+
+def verifiers(added: int, optional: bool) -> list[str]:
+    """Who verifies a change. ``optional`` is for a small mechanical one, which needs nobody unless it is large."""
+    if added >= LARGE:
+        return list(AXES)
+    return [] if optional else ["all"]
 
 
 def schema() -> str:
@@ -91,6 +114,29 @@ def result(attempt: dict[str, Any]) -> tuple[list[Finding], str | None]:
     return [finding for finding in report.findings if finding.severity != "nit"], None
 
 
+def final(verification: dict[str, Any]) -> list[dict[str, Any]]:
+    """The last attempt of each verifier: that of Claude Code, if Codex was at its limit."""
+    return list({attempt["verifier"]: attempt for attempt in verification["attempts"]}.values())
+
+
+def to_fix(verification: dict[str, Any]) -> list[Finding]:
+    """The findings of all verifiers that need a fix."""
+    return [finding for attempt in final(verification) for finding in result(attempt)[0]]
+
+
+def failures(verification: dict[str, Any]) -> list[str]:
+    """Why each attempt that gave no valid report failed."""
+    return [
+        f"{NAMES[attempt['by']]}{role(attempt)}: {failure}"
+        for attempt in verification["attempts"]
+        if (failure := result(attempt)[1])
+    ]
+
+
+def role(attempt: dict[str, Any]) -> str:
+    return "" if attempt["verifier"] == "all" else f" ({attempt['verifier']})"
+
+
 def listed(finding: Finding) -> str:
     return (
         f"- **{finding.severity}** ({finding.axis}) `{finding.file}:{finding.line}`: {finding.problem}\n"
@@ -103,8 +149,7 @@ def history(rounds: list[dict[str, Any]]) -> list[str]:
     """The findings of each verification, with the answers to them."""
     parts: list[str] = []
     for number, verification in enumerate(rounds, 1):
-        findings, _ = result(verification["attempts"][-1])
-        if findings:
+        if findings := to_fix(verification):
             parts += [f"### Findings of verification {number}", "\n".join(map(listed, findings))]
         if verification["answer"]:
             parts += ["Answer of the implementer:", verification["answer"]]
@@ -113,9 +158,11 @@ def history(rounds: list[dict[str, Any]]) -> list[str]:
 
 def note(rounds: list[dict[str, Any]], draft: str | None) -> str:
     """What the pull request says about the verification. ``draft`` is why it is a draft, if it is one."""
-    last = [done["attempts"][-1] for done in rounds]
     by_claude = [
-        str(number) for number, done in enumerate(last, 1) if done["by"] == "claude" and result(done)[1] is None
+        f"{number}{role(attempt)}"
+        for number, verification in enumerate(rounds, 1)
+        for attempt in final(verification)
+        if attempt["by"] == "claude" and result(attempt)[1] is None
     ]
     parts = [draft] if draft else []
     if by_claude:
@@ -128,31 +175,51 @@ def note(rounds: list[dict[str, Any]], draft: str | None) -> str:
     return "\n\n".join(["## Verification", *parts]) if parts else ""
 
 
+def decision(
+    following: str, note: str = "", *, findings: Sequence[Finding] = (), verifiers: Sequence[str] = ()
+) -> dict[str, Any]:
+    return {
+        "next": following,
+        "verifiers": list(verifiers),
+        "findings": [finding.model_dump() for finding in findings],
+        "note": note,
+    }
+
+
 def decide(rounds: list[dict[str, Any]]) -> dict[str, Any]:
-    attempts = rounds[-1]["attempts"]
-    if at_limit(attempts[-1]):
-        return {"next": "claude", "findings": [], "note": ""}
-    findings, failure = result(attempts[-1])
-    if failure:
-        reasons = "\n".join(f"{NAMES[attempt['by']]}: {result(attempt)[1]}" for attempt in attempts)
+    failed = [attempt for attempt in final(rounds[-1]) if result(attempt)[1]]
+    # Claude Code cannot save a verification in which another verifier failed for good
+    if failed and all(at_limit(attempt) for attempt in failed):
+        return decision("claude", verifiers=[attempt["verifier"] for attempt in failed])
+    if failed:
+        reasons = "\n".join(failures(rounds[-1]))
         draft = (
             f"**Draft: verification {len(rounds)} did not finish, so this branch is not verified.**"
             f"\n\n```text\n{reasons}\n```"
         )
-        return {"next": "draft", "findings": [], "note": note(rounds, draft)}
+        return decision("draft", note(rounds, draft))
+    findings = to_fix(rounds[-1])
     if not findings:
-        return {"next": "open", "findings": [], "note": note(rounds, None)}
+        return decision("open", note(rounds, None))
     if len(rounds) < MAX_VERIFICATIONS:
-        return {"next": "fix", "findings": [finding.model_dump() for finding in findings], "note": ""}
+        return decision("fix", findings=findings)
     draft = f"**Draft: findings remain after {len(rounds)} verifications.** The maintainer decides."
-    return {"next": "draft", "findings": [], "note": note(rounds, draft)}
+    return decision("draft", note(rounds, draft))
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Decide what follows a verification of a Sandcastle branch")
     parser.add_argument("--schema", action="store_true", help="print the JSON schema of a report")
+    parser.add_argument("--verifiers", metavar="WORKTREE", help="print the verifiers the branch in this worktree needs")
+    parser.add_argument("--optional", action="store_true", help="with --verifiers: none unless the change is large")
     args = parser.parse_args()
-    sys.stdout.write((schema() if args.schema else json.dumps(decide(json.load(sys.stdin)))) + "\n")
+    if args.schema:
+        output = schema()
+    elif args.verifiers:
+        output = json.dumps(verifiers(added_lines(args.verifiers), args.optional))
+    else:
+        output = json.dumps(decide(json.load(sys.stdin)))
+    sys.stdout.write(output + "\n")
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@ Read-only: your deliverable is the report you send with `worker_done`; leave the
 
 1. **Design**, first: which requirement forces the most complex part of this change, what is that requirement's source, and what gets simpler without it? If the source is missing or is a `probe` (an example an agent made up), or a simpler design removes a whole class of cases, report that before any finding inside the mechanism.
 2. **Spec:** does the change do everything the issue asks, and nothing outside it? Does each protocol behaviour match the MCP specification text (https://modelcontextprotocol.io/specification/2026-07-28 and https://modelcontextprotocol.io/specification/2025-11-25)? That text is the source of truth, over issues, PRs and the `mcp` SDK.
-3. **Standards:** correctness bugs, missed edge cases, tests that do not test what they claim, uncovered changed lines, and the repo's `CLAUDE.md`.
+3. **Standards:** correctness bugs, missed edge cases, security holes, tests that do not test what they claim, uncovered changed lines, and the repo's `CLAUDE.md`.
 
 ## Decisions already made
 
