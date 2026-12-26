@@ -5,6 +5,7 @@ import json
 import re
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from email.message import Message
 from typing import Any
 
@@ -254,17 +255,18 @@ def test_own_verdict_is_no_part_of_the_next_check(services: Services) -> None:
     ("error", "message"),
     [
         pytest.param(
-            urllib.error.HTTPError("url", 529, "Overloaded", Message(), io.BytesIO(b"try later")),
+            lambda: urllib.error.HTTPError("url", 529, "Overloaded", Message(), io.BytesIO(b"try later")),
             "TypeSafe answered 529: try later",
             id="error-status",
         ),
-        pytest.param(urllib.error.URLError("no route"), "no route", id="unreachable"),
-        pytest.param(TimeoutError("timed out"), "timed out", id="timeout"),
+        pytest.param(lambda: urllib.error.URLError("no route"), "no route", id="unreachable"),
+        pytest.param(lambda: TimeoutError("timed out"), "timed out", id="timeout"),
     ],
 )
-def test_error_of_jev_changes_nothing(services: Services, error: Exception, message: str) -> None:
+def test_error_of_jev_changes_nothing(services: Services, error: Callable[[], Exception], message: str) -> None:
+    # Made here, not in the parameters: mutmut runs the tests twice in one process, and the body can be read only once
     services.issues = [listed(1)]
-    services.answers = {1: error}
+    services.answers = {1: error()}
 
     with pytest.raises((RuntimeError, OSError), match=f"{re.escape(message)}>?$"):
         readiness.next_issue()
