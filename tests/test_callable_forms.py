@@ -13,15 +13,18 @@ import re
 import sys
 import textwrap
 import types
+import typing
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Generator, Iterable, Iterator
-from typing import Any
+from typing import Annotated, Any
 
 import pytest
+import typing_extensions
+from pydantic import Field, model_validator
 
 from aiohttp_mcp import AiohttpMCP
 from aiohttp_mcp.protocol.context import Context
 from aiohttp_mcp.protocol.func_metadata import InvalidSignature
-from aiohttp_mcp.protocol.models import PromptMessage, TextContent
+from aiohttp_mcp.protocol.models import Content, ImageContent, PromptMessage, TextContent
 from aiohttp_mcp.protocol.registry import Registry
 from aiohttp_mcp.protocol.server import MCPServer
 from aiohttp_mcp.utils.discover import discover_modules
@@ -741,33 +744,287 @@ async def async_generator_generator(x: int) -> AsyncGenerator[int, None]:
         yield i
 
 
-GENERATOR_ANNOTATIONS: dict[str, tuple[Callable[..., Any], bool]] = {
-    "-> Iterable[int]": (iterable_generator, True),
-    "-> Generator[int, None, None]": (generator_generator, True),
-    "-> Iterator[int]": (iterator_generator, False),
-    "-> AsyncIterator[int]": (async_iterator_generator, False),
-    "-> AsyncIterable[int]": (async_iterable_generator, False),
-    "-> AsyncGenerator[int, None]": (async_generator_generator, False),
+GENERATOR_ANNOTATIONS: dict[str, Callable[..., Any]] = {
+    "-> Iterable[int]": iterable_generator,
+    "-> Generator[int, None, None]": generator_generator,
+    "-> Iterator[int]": iterator_generator,
+    "-> AsyncIterator[int]": async_iterator_generator,
+    "-> AsyncIterable[int]": async_iterable_generator,
+    "-> AsyncGenerator[int, None]": async_generator_generator,
 }
 
 
-@pytest.mark.parametrize(("fn", "has_schema"), GENERATOR_ANNOTATIONS.values(), ids=GENERATOR_ANNOTATIONS.keys())
-async def test_generator_annotation_decides_output_schema(fn: Callable[..., Any], has_schema: bool) -> None:
-    """At 2026-07-28 a generator annotated ``Iterable[T]`` or ``Generator[T, ...]`` gets an output schema.
-
-    Other iterator annotations get none, and the items go out as the JSON text of a list.
-    """
+@pytest.mark.parametrize("fn", GENERATOR_ANNOTATIONS.values(), ids=GENERATOR_ANNOTATIONS.keys())
+async def test_annotated_generator_has_the_output_of_a_list(
+    fn: Callable[..., Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    """Annotated as type checkers require, a generator has the output of a tool that returns ``list[int]`` (#238)."""
     registry = Registry()
     registry.register_tool(fn, name="t")
+    assert caplog.records == []
+    server = MCPServer(registry=registry)
+    call = {"name": "t", "arguments": {"x": 1}}
+
+    legacy = await request_result(server, "tools/call", call, "2025-11-25")
+    legacy_listed = await request_result(server, "tools/list", {}, "2025-11-25")
+    modern = await request_result(server, "tools/call", call, "2026-07-28")
+    modern_listed = await request_result(server, "tools/list", {}, "2026-07-28")
+
+    content = [{"type": "text", "text": "[0,1]"}]
+    assert (legacy["content"], "structuredContent" in legacy) == (content, False)
+    assert "outputSchema" not in legacy_listed["tools"][0]
+    assert modern_listed["tools"][0]["outputSchema"] == {"type": "array", "items": {"type": "integer"}}
+    assert (modern["content"], modern["structuredContent"]) == (content, [0, 1])
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize(
+    "annotation", [Iterator[int], AsyncIterator[int], AsyncIterable[int], AsyncGenerator[int, None]]
+)
+async def test_generator_that_yields_another_type_is_a_tool_error(annotation: Any, version: str) -> None:
+    async def words() -> Any:
+        yield "many"
+
+    words.__annotations__["return"] = annotation
+    registry = Registry()
+    registry.register_tool(words, name="t")
     server = MCPServer(registry=registry)
 
-    listed = await request_result(server, "tools/list", {}, "2026-07-28")
-    result = await request_result(server, "tools/call", {"name": "t", "arguments": {"x": 1}}, "2026-07-28")
+    result = await request_result(server, "tools/call", {"name": "t"}, version)
 
-    if has_schema:
-        assert listed["tools"][0]["outputSchema"] == {"type": "array", "items": {"type": "integer"}}
-        assert (result["content"], result["structuredContent"]) == ([{"type": "text", "text": "[0,1]"}], [0, 1])
-    else:
-        assert "outputSchema" not in listed["tools"][0]
-        assert "structuredContent" not in result
-        assert result["content"] == [{"type": "text", "text": "[0,1]"}]
+    text = "Tool output does not match its output schema"
+    assert (result["content"], result["isError"]) == ([{"type": "text", "text": text}], True)
+
+
+async def async_blocks(x: str) -> AsyncIterator[TextContent]:
+    yield TextContent(text=x)
+    yield TextContent(text=x + "!")
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+async def test_iterator_of_content_blocks_tool(version: str) -> None:
+    registry = Registry()
+    registry.register_tool(async_blocks, name="t")
+    server = MCPServer(registry=registry)
+
+    result = await request_result(server, "tools/call", {"name": "t", "arguments": {"x": "a"}}, version)
+    listed = await request_result(server, "tools/list", {}, version)
+
+    assert result["content"] == [{"type": "text", "text": "a"}, {"type": "text", "text": "a!"}]
+    assert "structuredContent" not in result
+    assert "outputSchema" not in listed["tools"][0]
+
+
+Counts = typing_extensions.TypeAliasType("Counts", AsyncIterator[int])
+DescribedCounts = typing_extensions.TypeAliasType(
+    "DescribedCounts", Annotated[AsyncIterator[int], Field(description="Counts")]
+)
+T = typing.TypeVar("T")
+Noted = typing_extensions.TypeAliasType("Noted", Annotated[T, "note"], type_params=(T,))
+ARRAY_OF_INT = {"type": "array", "items": {"type": "integer"}}
+
+
+@pytest.mark.parametrize(
+    ("annotation", "schema"),
+    [
+        pytest.param(Counts, ARRAY_OF_INT, id="alias"),
+        pytest.param(DescribedCounts, ARRAY_OF_INT | {"description": "Counts"}, id="alias of Annotated"),
+        pytest.param(Annotated[Counts, Field(max_length=3)], ARRAY_OF_INT | {"maxItems": 3}, id="Annotated alias"),
+        # Says nothing of what it yields
+        pytest.param(typing.AsyncIterator, None, id="without a type argument"),
+        pytest.param(Noted, None, id="alias without its type argument"),
+    ],
+)
+async def test_output_schema_of_an_iterator_spelled_otherwise(annotation: Any, schema: dict[str, Any] | None) -> None:
+    async def counts() -> Any:
+        yield 1
+
+    counts.__annotations__["return"] = annotation
+    registry = Registry()
+    registry.register_tool(counts, name="t")
+
+    [tool] = await registry.list_tools()
+
+    assert tool.outputSchema == schema
+
+
+ALIAS_MODULE = """
+from collections.abc import AsyncIterator
+from typing import Annotated, TypeVar
+
+from pydantic import BaseModel
+from typing_extensions import TypeAliasType
+
+
+class TextContent(BaseModel):  # named as a class of the library
+    name: str
+
+
+class Private(TextContent):
+    secret: str = "hidden"
+
+
+K = TypeVar("K")
+T = TypeVar("T")
+Quoted = TypeAliasType("Quoted", AsyncIterator["TextContent"])
+QuotedWhole = TypeAliasType("QuotedWhole", "AsyncIterator[TextContent]")
+Rows = TypeAliasType("Rows", AsyncIterator[T], type_params=(T,))
+QuotedRows = TypeAliasType("QuotedRows", AsyncIterator["Row"], type_params=(TypeVar("Row"),))
+Second = TypeAliasType("Second", AsyncIterator[T], type_params=(K, T))
+Nested = TypeAliasType("Nested", Second[int, K], type_params=(K,))
+Noted = TypeAliasType("Noted", Annotated[T, "note"], type_params=(T,))
+NotedRows = TypeAliasType("NotedRows", Noted[AsyncIterator[K]], type_params=(K,))
+Deep = TypeAliasType("Deep", NotedRows[T], type_params=(T,))
+"""
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        pytest.param("Quoted", id="quoted item"),
+        pytest.param("QuotedWhole", id="quoted value"),
+        pytest.param("Rows[TextContent]", id="parametrized"),
+        pytest.param("QuotedRows[TextContent]", id="quoted type parameter"),
+        pytest.param("Second[int, TextContent]", id="second type parameter"),
+        pytest.param("Nested[TextContent]", id="alias of a parametrized alias"),
+        pytest.param("Noted[AsyncIterator[TextContent]]", id="iterator as the type argument"),
+        pytest.param("NotedRows[TextContent]", id="iterator as the type argument inside an alias"),
+        pytest.param("Deep[TextContent]", id="iterator as the type argument two aliases deep"),
+        pytest.param("Noted[Noted[AsyncIterator[TextContent]]]", id="alias as its own type argument"),
+    ],
+)
+async def test_iterator_alias_has_the_output_of_a_list(
+    annotation: str, version: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The item type is the one the alias names in its own module, and a field it does not declare stays out."""
+    module = types.ModuleType("aliases_of_an_application")
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    aliases = vars(module)
+    exec(ALIAS_MODULE, aliases)
+
+    async def rows() -> Any:
+        yield aliases["Private"](name="a")
+
+    def rows_list() -> Any:
+        return [aliases["Private"](name="a")]
+
+    rows.__annotations__["return"] = eval(annotation, aliases)
+    rows_list.__annotations__["return"] = types.GenericAlias(list, aliases["TextContent"])
+    outputs = []
+    for fn in (rows, rows_list):
+        registry = Registry()
+        registry.register_tool(fn, name="t")
+        server = MCPServer(registry=registry)
+        listed = await request_result(server, "tools/list", {}, version)
+        outputs.append((listed, await request_result(server, "tools/call", {"name": "t"}, version)))
+
+    assert outputs[0] == outputs[1]
+    assert outputs[0][1]["content"] == [{"type": "text", "text": '[{"name":"a"}]'}]
+
+
+class CheckedImage(ImageContent):
+    @model_validator(mode="after")
+    def check(self) -> "CheckedImage":
+        return self
+
+
+K = typing.TypeVar("K")
+Rows = typing_extensions.TypeAliasType("Rows", AsyncIterator[T], type_params=(T,))
+Second = typing_extensions.TypeAliasType("Second", AsyncIterator[T], type_params=(K, T))
+Nested = typing_extensions.TypeAliasType("Nested", Second[int, K], type_params=(K,))
+OrNone = typing_extensions.TypeAliasType("OrNone", AsyncIterator[T | None], type_params=(T,))
+Images = typing_extensions.TypeAliasType("Images", AsyncIterator[CheckedImage], type_params=(T,))
+Block = Annotated[Content, Field(discriminator="type")]
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize(
+    ("annotation", "as_list"),
+    [
+        pytest.param(Rows[Block], list[Block], id="tagged union"),
+        pytest.param(Rows[CheckedImage], list[CheckedImage], id="subclass with a validator"),
+        pytest.param(Second[int, Block], list[Block], id="second type parameter"),
+        pytest.param(Nested[Block], list[Block], id="alias of a parametrized alias"),
+        pytest.param(OrNone[CheckedImage], list[CheckedImage | None], id="type parameter in a union"),
+        pytest.param(Images[int], list[CheckedImage], id="unused type parameter"),
+        pytest.param(Annotated[Rows[Block], "note"], list[Block], id="Annotated alias"),
+    ],
+)
+async def test_iterator_alias_of_content_blocks_sends_the_blocks(annotation: Any, as_list: Any, version: str) -> None:
+    """The core schema pydantic builds hides these blocks: only the type argument shows them (#149)."""
+    image = CheckedImage(data="aGk=", mimeType="image/png")
+
+    async def rows() -> Any:
+        yield image
+
+    def rows_list() -> Any:
+        return [image]
+
+    rows.__annotations__["return"] = annotation
+    rows_list.__annotations__["return"] = as_list
+    outputs = []
+    for fn in (rows, rows_list):
+        registry = Registry()
+        registry.register_tool(fn, name="t")
+        server = MCPServer(registry=registry)
+        listed = await request_result(server, "tools/list", {}, version)
+        outputs.append((listed, await request_result(server, "tools/call", {"name": "t"}, version)))
+
+    assert outputs[0] == outputs[1]
+    listed, result = outputs[0]
+    assert "outputSchema" not in listed["tools"][0]
+    assert "structuredContent" not in result
+    assert result["content"] == [{"type": "image", "data": "aGk=", "mimeType": "image/png"}]
+
+
+async def test_iterator_alias_of_a_module_that_is_not_imported_has_an_output_schema() -> None:
+    namespace: dict[str, Any] = {"__name__": "not_in_sys_modules"}
+    exec(ALIAS_MODULE, namespace)
+
+    async def rows() -> Any:
+        yield 1
+
+    rows.__annotations__["return"] = namespace["Rows"][int]
+    registry = Registry()
+    registry.register_tool(rows, name="t")
+
+    [tool] = await registry.list_tools()
+
+    assert tool.outputSchema == ARRAY_OF_INT
+
+
+def test_iterator_alias_of_a_missing_type_is_refused() -> None:
+    namespace: dict[str, Any] = {}
+    exec(ALIAS_MODULE + "Lost = TypeAliasType('Lost', AsyncIterator['Missing'])", namespace)
+
+    async def rows() -> Any:
+        yield 1
+
+    rows.__annotations__["return"] = namespace["Lost"]
+
+    message = "Tool 't' return annotation names a type whose annotation does not resolve: name 'Missing' is not defined"
+    with pytest.raises(InvalidSignature, match=f"^{re.escape(message)}$"):
+        Registry().register_tool(rows, name="t")
+
+
+class UnhashableNote:
+    __hash__ = None
+
+
+Tree = typing_extensions.TypeAliasType("Tree", Annotated[dict[str, "Tree"], UnhashableNote()])
+
+
+async def test_recursive_alias_with_unhashable_metadata_keeps_its_output_schema() -> None:
+    """An alias that holds no iterator stays the alias: pydantic resolves its reference to itself only there."""
+
+    def tree() -> Tree:
+        return {}
+
+    registry = Registry()
+    registry.register_tool(tree, name="t")
+
+    [tool] = await registry.list_tools()
+
+    schema = {"type": "object", "additionalProperties": {"$ref": "#/$defs/Tree"}}
+    assert tool.outputSchema == {"$defs": {"Tree": schema}, "$ref": "#/$defs/Tree"}
