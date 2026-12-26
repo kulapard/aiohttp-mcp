@@ -11,7 +11,7 @@ This file holds what the code does not show. How a module works is in its docstr
 - **Lint**: `make lint` (pre-commit with ruff, ty). Run it before every commit; do not commit code that fails it
 - **CRAP score**: `make crap` runs the tests, then checks that every function of `aiohttp_mcp/` scores below 8 (complexity 7 at most, and covered). CI checks it on every Python version
 - **Mutation gate**: `make mutation` runs the tests on the mutants of the functions of `aiohttp_mcp/` changed since `origin/master`, and fails on each one they do not notice. CI runs it on PRs, and `make mutation-all`, every mutant, on master. Do not run either locally: push and let CI decide. If CI names surviving mutants, run only those, all in one command: `uv run mutmut run <mutant>...`, then `uv run mutmut show <mutant>` prints the change of one. An edit of a function renumbers its mutants: run them all then, `uv run mutmut run '<function>__mutmut_*'`, with the function as in the name of the mutant. One exception: the implementing and revising agents of Sandcastle, which do not see CI, run `make mutation` once before their commit. A mutant that survives on master is handled in the next PR, and no release is made until master is green. Handle a surviving mutant in this order: simplify the code if the changed part has no effect; add a test if a client or an application can see the change; otherwise `# pragma: no mutate` with the reason, last because it covers its whole line
-- **Sandcastle**: `make sandcastle` runs agents (`.sandcastle/`) on the open issues labelled `Sandcastle` that have no pull request, and opens one for each. Before a new issue it revises its own pull requests whose latest review by `korok-crew[bot]` asks for changes. It needs macOS, Node.js, and the tokens of `.sandcastle/.env.example` in `.sandcastle/.env`
+- **Sandcastle**: `make sandcastle` runs agents (`.sandcastle/`) on the open issues labelled `Sandcastle` and `ready-for-agent` that have no pull request and no open blocker, and opens a pull request for each. It returns an issue with an open design decision to `needs-triage` (`docs/agents/decided-design.md`). Before a new issue it revises its own pull requests whose latest review by `korok-crew[bot]` asks for changes. It needs macOS, Node.js, the tokens of `.sandcastle/.env.example` in `.sandcastle/.env`, and `TYPESAFE_API_KEY` in the environment or the root `.env`, never in `.sandcastle/.env`, which the agents can read
 
 Run Python tools and scripts with `uv run`.
 
@@ -70,7 +70,7 @@ Docs ship in the same PR as the change. Each fact has one home:
 ## Agent docs
 
 - Issues and specs are GitHub Issues of `kulapard/aiohttp-mcp`, via `gh`: `docs/agents/issue-tracker.md`
-- Triage labels: `docs/agents/triage-labels.md`
+- Triage labels: `docs/agents/triage-labels.md`; what `ready-for-agent` needs: `docs/agents/decided-design.md`
 - Glossary and ADRs, how to use them: `docs/agents/domain.md`
 - Before dispatching a worker, start its spec from `docs/agents/worker-brief.md` (implement an issue) or `docs/agents/review-brief.md` (review a PR)
 - The OpenHands reviewer of pull requests takes its focus from `.agents/skills/custom-codereview-guide.md`

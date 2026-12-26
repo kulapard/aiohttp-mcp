@@ -80,7 +80,7 @@ dev = [
 only-packages = true
 
 [tool.ty.environment]
-# tests/test_<name>.py imports scripts/<name>.py as <name>: crap, mutation, revision
+# tests/test_<name>.py imports scripts/<name>.py as <name>: crap, mutation, readiness, revision
 extra-paths = ["scripts"]
 
 [tool.ty.rules]
@@ -149,7 +149,7 @@ addopts = """
 asyncio_mode = "auto"
 # Not mutants/tests, the copy mutmut makes
 testpaths = ["tests"]
-# tests/test_<name>.py imports scripts/<name>.py as <name>: crap, mutation, revision
+# tests/test_<name>.py imports scripts/<name>.py as <name>: crap, mutation, readiness, revision
 pythonpath = ["scripts"]
 
 [tool.mutmut]

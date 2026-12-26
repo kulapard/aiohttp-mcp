@@ -98,7 +98,7 @@ pre-commit-update:
 	uv run pre-commit autoupdate
 
 # Let agents revise the Sandcastle pull requests whose review asks for changes, then work on the open issues labelled
-# Sandcastle, and open a pull request for each
+# Sandcastle and ready-for-agent, and open a pull request for each. Needs TYPESAFE_API_KEY
 sandcastle: .sandcastle/node_modules
 	.sandcastle/node_modules/.bin/tsx .sandcastle/main.mts
 

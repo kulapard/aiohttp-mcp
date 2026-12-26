@@ -1,4 +1,4 @@
-// Sequential Reviewer — revise, or implement then review
+// Sequential Reviewer — revise, or pick an issue, implement and review it
 //
 // Each iteration first looks for a pull request of Sandcastle whose automated
 // review asks for changes (scripts/revision.py). If there is one:
@@ -6,12 +6,18 @@
 //                        the branch of the pull request. The host pushes its
 //                        commit, without force, and posts its answer.
 //
-// Otherwise it takes a new issue, in two phases:
-//   Phase 1 (Implement): A sonnet agent picks an open issue, works on it
-//                        on a dedicated branch, commits the changes, and signals
-//                        completion.
-//   Phase 2 (Review):    A second sonnet agent reviews the branch diff and either
+// Otherwise the host picks a new issue (scripts/readiness.py): labelled Sandcastle
+// and ready-for-agent, without a pull request or an open blocker, and with a
+// design that is decided, as Jev, a model of TypeSafe, judges its text. An issue
+// with an open decision goes back to triage, with a comment that names it. The
+// issue then goes through two phases:
+//   Phase 1 (Implement): An agent works on the issue on a dedicated branch and
+//                        commits the changes. If it finds an open decision, it
+//                        ends with its questions instead, and the host returns
+//                        the issue to triage with them.
+//   Phase 2 (Review):    A second agent reviews the branch diff and either
 //                        approves it or makes corrections directly on the branch.
+//                        Skipped for a small mechanical change, by Jev as well.
 //
 // Then the host pushes the branch and opens a pull request with "Closes #N", so
 // that merging it closes the issue. The agents push nothing and close nothing.
@@ -21,10 +27,14 @@
 //
 // The outer loop repeats up to MAX_ITERATIONS times, processing one pull request
 // or issue per iteration and stopping early once no pull request needs a
-// revision and the backlog is exhausted (no ready issue, or an implement phase
-// that produces no commits). This is a middle-complexity option between
-// the simple-loop (no review gate) and the parallel-planner (concurrent
-// execution with a planning phase).
+// revision and no issue is ready, or an implement phase produces neither commits
+// nor questions. An error of GitHub or TypeSafe stops the run too. This is a
+// middle-complexity option between the simple-loop (no review gate) and the
+// parallel-planner (concurrent execution with a planning phase).
+//
+// TYPESAFE_API_KEY has to be in the environment of the host, or in the .env that
+// the Makefile loads. The agents do not get it: seatbelt() passes them only the
+// keys of .sandcastle/.env.
 //
 // Usage:
 //   make sandcastle
@@ -75,24 +85,17 @@ const mounts = ["pyproject.toml", ".git"]
 const host = (command: string, ...args: string[]) =>
   execFileSync(command, args, { encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] }).trim();
 
-// The number of issues the implementer would find, by the filter of
-// implement-prompt.md, so that an empty backlog does not start an agent.
-const countReadyIssues = () =>
-  Number(
-    host(
-      "gh", "issue", "list", "--state", "open", "--label", "Sandcastle", "--limit", "100",
-      "--json", "closedByPullRequestsReferences",
-      "--jq", "map(select(.closedByPullRequestsReferences == [])) | length",
-    ),
-  );
+// What scripts/readiness.py prints: the issue to start on, the text Jev judged,
+// and whether the change needs the review phase.
+type Issue = { number: number; text: object; review: boolean };
 
 // Pushes the branch and opens its pull request. The title and body are the
 // implementer's commit message, which has to name the issue as "Closes #N".
-function openPullRequest(branch: string, commit: string) {
+function openPullRequest(branch: string, commit: string, issue: number) {
   const title = host("git", "log", "-1", "--format=%s", commit).replace(/^RALPH:\s*/, "");
   const body = host("git", "log", "-1", "--format=%b", commit);
-  if (!/^Closes #\d+$/m.test(body)) {
-    throw new Error(`No "Closes #N" line in commit ${commit}: branch ${branch} is not pushed`);
+  if (!body.split("\n").includes(`Closes #${issue}`)) {
+    throw new Error(`No "Closes #${issue}" line in commit ${commit}: branch ${branch} is not pushed`);
   }
   host("git", "push", "origin", `refs/heads/${branch}:refs/heads/${branch}`);
   return host("gh", "pr", "create", "--base", "master", "--head", branch, "--title", title, "--body", body);
@@ -161,10 +164,12 @@ for (let iteration = 1; iteration <= MAX_ITERATIONS; iteration++) {
     continue;
   }
 
-  if (countReadyIssues() === 0) {
-    console.log("No open issue labelled Sandcastle without a pull request. Stopping.");
+  const issue: Issue | null = JSON.parse(host("uv", "run", "scripts/readiness.py"));
+  if (!issue) {
+    console.log("No issue is ready for Sandcastle. Stopping.");
     break;
   }
+  console.log(`Implementing #${issue.number}`);
 
   // Generate a unique branch name for this iteration.
   const branch = `sandcastle/sequential-reviewer/${Date.now()}`;
@@ -187,27 +192,30 @@ for (let iteration = 1; iteration <= MAX_ITERATIONS; iteration++) {
     // -----------------------------------------------------------------------
     // Phase 1: Implement
     //
-    // A sonnet agent picks the next open issue, writes the
-    // implementation (using RGR: Red → Green → Repeat → Refactor), and
-    // commits the result.
+    // An agent writes the implementation of the issue (using RGR: Red →
+    // Green → Repeat → Refactor), and commits the result.
     //
     // The agent signals completion via <promise>COMPLETE</promise> when done.
     // -----------------------------------------------------------------------
-    // One iteration so each outer pass implements a single issue on its own
-    // branch, then hands it to the reviewer. A higher value lets the agent
-    // drain the whole backlog onto this one branch in a single pass, which
-    // defeats the per-issue review.
     const implement = await sandbox.run({
       name: "implementer",
       maxIterations: 1,
       agent: sandcastle.claudeCode("opus"),
       promptFile: "./.sandcastle/implement-prompt.md",
+      promptArgs: { NUMBER: issue.number, ISSUE: JSON.stringify(issue.text, null, 2) },
     });
 
+    // Questions win over commits: what is built on an open decision is not pushed.
+    const questions = implement.stdout.match(/.*<questions>(.*?)<\/questions>/s)?.[1].trim();
+    if (questions) {
+      host("uv", "run", "scripts/readiness.py", "--hand-back", String(issue.number), `--questions=${questions}`);
+      console.log(`The implementer found open decisions. #${issue.number} is back in triage.`);
+      continue;
+    }
+
     if (implement.commits.length === 0) {
-      // No commits means the backlog is empty or every remaining issue is
-      // blocked or has an open pull request — there is nothing left to implement or review, so stop.
-      console.log("Implementation agent made no commits. Stopping.");
+      // The issue stays ready, so going on would start on it again.
+      console.log("The implementer gave neither commits nor questions. Stopping.");
       break;
     }
 
@@ -217,23 +225,27 @@ for (let iteration = 1; iteration <= MAX_ITERATIONS; iteration++) {
     // -----------------------------------------------------------------------
     // Phase 2: Review
     //
-    // A second sonnet agent reviews the diff of the branch produced by
+    // A second agent reviews the diff of the branch produced by
     // Phase 1. It uses the {{BRANCH}} prompt argument to inspect the right
     // branch, and either approves or makes corrections directly on the branch.
     // -----------------------------------------------------------------------
-    await sandbox.run({
-      name: "reviewer",
-      maxIterations: 1,
-      agent: sandcastle.claudeCode("opus"),
-      promptFile: "./.sandcastle/review-prompt.md",
-      promptArgs: {
-        BRANCH: branch,
-      },
-    });
+    if (issue.review) {
+      await sandbox.run({
+        name: "reviewer",
+        maxIterations: 1,
+        agent: sandcastle.claudeCode("opus"),
+        promptFile: "./.sandcastle/review-prompt.md",
+        promptArgs: {
+          BRANCH: branch,
+        },
+      });
 
-    console.log("\nReview complete.");
+      console.log("\nReview complete.");
+    } else {
+      console.log("\nA small mechanical change: no review.");
+    }
 
-    console.log(`Pull request: ${openPullRequest(branch, implement.commits[0].sha)}`);
+    console.log(`Pull request: ${openPullRequest(branch, implement.commits[0].sha, issue.number)}`);
   } finally {
     await sandbox.close();
   }
