@@ -60,9 +60,7 @@ def is_own(pull: dict[str, Any]) -> bool:
     """Whether the pull request is from a Sandcastle branch of this repository, not of a fork."""
     source = pull["head"]["repo"]  # null when the fork is deleted
     return bool(
-        pull["head"]["ref"].startswith(BRANCHES)
-        and source
-        and source["full_name"] == pull["base"]["repo"]["full_name"]
+        pull["head"]["ref"].startswith(BRANCHES) and source and source["full_name"] == pull["base"]["repo"]["full_name"]
     )
 
 
