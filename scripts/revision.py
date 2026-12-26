@@ -49,11 +49,11 @@ def requesting_review(reviews: list[dict[str, Any]], head: str) -> int | None:
     return review_id if latest == CHANGES_REQUESTED else None
 
 
-def answered(comments: list[dict[str, Any]], author: str, head: str) -> bool:
-    """Whether Sandcastle, which comments as the author of its pull requests, has answered a review of ``head``."""
-    # main.mts writes the marker
+def answered(comments: list[dict[str, Any]], host: str, head: str) -> bool:
+    """Whether Sandcastle, which comments with the login of the ``host``, has answered a review of ``head``."""
+    # main.mts writes the marker. One by anyone else must not keep a pull request from its revision
     marker = f"<!-- sandcastle-answer: {head} -->"
-    return any((comment["user"] or {}).get("login") == author and marker in comment["body"] for comment in comments)
+    return any((comment["user"] or {}).get("login") == host and marker in comment["body"] for comment in comments)
 
 
 def is_own(pull: dict[str, Any]) -> bool:
@@ -78,6 +78,7 @@ def main() -> None:
     # The heads from git: for a moment after a push the API can still give the old one, with the review just handled
     refs = output("git", "ls-remote", "origin", f"refs/heads/{BRANCHES}*")
     heads = {ref.removeprefix("refs/heads/"): sha for sha, ref in (line.split("\t") for line in refs.splitlines())}
+    host = output("gh", "api", "user", "--jq", ".login").strip()
     found = None
     for pull in api("pulls?state=open&sort=created&direction=asc&per_page=100"):
         number, branch = pull["number"], pull["head"]["ref"]
@@ -87,7 +88,7 @@ def main() -> None:
         review = requesting_review(api(f"pulls/{number}/reviews?per_page=100"), head)
         if review is None:
             continue
-        if not answered(api(f"issues/{number}/comments?per_page=100"), pull["user"]["login"], head):
+        if not answered(api(f"issues/{number}/comments?per_page=100"), host, head):
             found = {"number": number, "branch": branch, "head": head, "review": review}
             break
     sys.stdout.write(json.dumps(found) + "\n")
