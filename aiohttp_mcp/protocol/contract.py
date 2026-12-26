@@ -10,7 +10,16 @@ import json
 import logging
 import types
 import warnings
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterable,
+    AsyncIterator,
+    Callable,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from dataclasses import dataclass
 from types import GenericAlias
 from typing import Annotated, Any, Union, get_args, get_origin
@@ -247,6 +256,8 @@ def _json(data: Any) -> str:
 
 # Return types whose structuredContent would only repeat the text
 _TEXT_LIKE_TYPES = (str, bytes, None, type(None), Any)
+# What a generator may be annotated with and pydantic has no schema for: it has one for Iterable and Generator
+_ITERATORS = (Iterator, AsyncIterator, AsyncIterable, AsyncGenerator)
 
 
 def _output(
@@ -256,13 +267,13 @@ def _output(
 
     ``str``, ``bytes``, ``None`` and ``Any`` get no schema, since ``structuredContent`` would only repeat the text, and
     neither does a type of ``ready``, such as a content block, alone or in a list, sequence or union: it is content, not
-    data to describe.
+    data to describe. An iterator of ``T`` is read as ``list[T]``, which is what ``call_awaiting`` makes of a generator.
 
     A name pydantic finds undefined in a type the annotation names, such as a field of a ``TypedDict``, raises
     ``InvalidSignature`` (#217). Any other failure to build a schema leaves the function without one, with a warning.
     """
     text = None, _ANY, False
-    annotation = signature.return_annotation
+    annotation = _iterator_as_list(signature.return_annotation, set())
     declared = get_args(annotation)[0] if get_origin(annotation) is Annotated else annotation
     if annotation is inspect.Parameter.empty or _read_through(declared, set()) in _TEXT_LIKE_TYPES:
         return text
@@ -276,7 +287,10 @@ def _output(
         ) from e
     except Exception:
         logger.warning(
-            "Could not generate an output schema for %s with return annotation %r", label, annotation, exc_info=True
+            "Could not generate an output schema for %s with return annotation %r",
+            label,
+            signature.return_annotation,
+            exc_info=True,
         )
         return text
     returns_blocks = _returns_ready(declared, adapter.core_schema, ready)
@@ -284,6 +298,21 @@ def _output(
     if returns_blocks or (not isinstance(declared, type) and _is_text_like_core_schema(adapter.core_schema)):
         return None, _ANY, returns_blocks
     return schema, adapter, returns_blocks
+
+
+def _iterator_as_list(tp: Any, seen_aliases: set[int]) -> Any:
+    """``list[T]`` for a type of ``_ITERATORS`` that yields ``T``, and any other type as it is.
+
+    Reads through ``Annotated``, whose metadata then applies to the list, and type aliases. One without a type argument
+    says nothing of what it yields, and stays.
+    """
+    if (value := _alias_value(tp, seen_aliases)) is not tp:
+        listed = _iterator_as_list(value, seen_aliases)
+        return tp if listed is value else listed
+    origin, args = get_origin(tp), get_args(tp)
+    if origin is Annotated:
+        return Annotated[(_iterator_as_list(args[0], seen_aliases), *args[1:])]
+    return GenericAlias(list, args[0]) if origin in _ITERATORS and args else tp
 
 
 def _returns_ready(return_type: Any, core_schema: Mapping[str, Any], ready: tuple[type, ...]) -> bool:

@@ -13,10 +13,13 @@ import re
 import sys
 import textwrap
 import types
+import typing
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Generator, Iterable, Iterator
-from typing import Any
+from typing import Annotated, Any
 
 import pytest
+import typing_extensions
+from pydantic import Field
 
 from aiohttp_mcp import AiohttpMCP
 from aiohttp_mcp.protocol.context import Context
@@ -736,33 +739,102 @@ async def async_generator_generator(x: int) -> AsyncGenerator[int, None]:
         yield i
 
 
-GENERATOR_ANNOTATIONS: dict[str, tuple[Callable[..., Any], bool]] = {
-    "-> Iterable[int]": (iterable_generator, True),
-    "-> Generator[int, None, None]": (generator_generator, True),
-    "-> Iterator[int]": (iterator_generator, False),
-    "-> AsyncIterator[int]": (async_iterator_generator, False),
-    "-> AsyncIterable[int]": (async_iterable_generator, False),
-    "-> AsyncGenerator[int, None]": (async_generator_generator, False),
+GENERATOR_ANNOTATIONS: dict[str, Callable[..., Any]] = {
+    "-> Iterable[int]": iterable_generator,
+    "-> Generator[int, None, None]": generator_generator,
+    "-> Iterator[int]": iterator_generator,
+    "-> AsyncIterator[int]": async_iterator_generator,
+    "-> AsyncIterable[int]": async_iterable_generator,
+    "-> AsyncGenerator[int, None]": async_generator_generator,
 }
 
 
-@pytest.mark.parametrize(("fn", "has_schema"), GENERATOR_ANNOTATIONS.values(), ids=GENERATOR_ANNOTATIONS.keys())
-async def test_generator_annotation_decides_output_schema(fn: Callable[..., Any], has_schema: bool) -> None:
-    """At 2026-07-28 a generator annotated ``Iterable[T]`` or ``Generator[T, ...]`` gets an output schema.
-
-    Other iterator annotations get none, and the items go out as the JSON text of a list.
-    """
+@pytest.mark.parametrize("fn", GENERATOR_ANNOTATIONS.values(), ids=GENERATOR_ANNOTATIONS.keys())
+async def test_annotated_generator_has_the_output_of_a_list(
+    fn: Callable[..., Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    """Annotated as type checkers require, a generator has the output of a tool that returns ``list[int]`` (#238)."""
     registry = Registry()
     registry.register_tool(fn, name="t")
+    assert caplog.records == []
+    server = MCPServer(registry=registry)
+    call = {"name": "t", "arguments": {"x": 1}}
+
+    legacy = await request_result(server, "tools/call", call, "2025-11-25")
+    legacy_listed = await request_result(server, "tools/list", {}, "2025-11-25")
+    modern = await request_result(server, "tools/call", call, "2026-07-28")
+    modern_listed = await request_result(server, "tools/list", {}, "2026-07-28")
+
+    content = [{"type": "text", "text": "[0,1]"}]
+    assert (legacy["content"], "structuredContent" in legacy) == (content, False)
+    assert "outputSchema" not in legacy_listed["tools"][0]
+    assert modern_listed["tools"][0]["outputSchema"] == {"type": "array", "items": {"type": "integer"}}
+    assert (modern["content"], modern["structuredContent"]) == (content, [0, 1])
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize(
+    "annotation", [Iterator[int], AsyncIterator[int], AsyncIterable[int], AsyncGenerator[int, None]]
+)
+async def test_generator_that_yields_another_type_is_a_tool_error(annotation: Any, version: str) -> None:
+    async def words() -> Any:
+        yield "many"
+
+    words.__annotations__["return"] = annotation
+    registry = Registry()
+    registry.register_tool(words, name="t")
     server = MCPServer(registry=registry)
 
-    listed = await request_result(server, "tools/list", {}, "2026-07-28")
-    result = await request_result(server, "tools/call", {"name": "t", "arguments": {"x": 1}}, "2026-07-28")
+    result = await request_result(server, "tools/call", {"name": "t"}, version)
 
-    if has_schema:
-        assert listed["tools"][0]["outputSchema"] == {"type": "array", "items": {"type": "integer"}}
-        assert (result["content"], result["structuredContent"]) == ([{"type": "text", "text": "[0,1]"}], [0, 1])
-    else:
-        assert "outputSchema" not in listed["tools"][0]
-        assert "structuredContent" not in result
-        assert result["content"] == [{"type": "text", "text": "[0,1]"}]
+    text = "Tool output does not match its output schema"
+    assert (result["content"], result["isError"]) == ([{"type": "text", "text": text}], True)
+
+
+async def async_blocks(x: str) -> AsyncIterator[TextContent]:
+    yield TextContent(text=x)
+    yield TextContent(text=x + "!")
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+async def test_iterator_of_content_blocks_tool(version: str) -> None:
+    registry = Registry()
+    registry.register_tool(async_blocks, name="t")
+    server = MCPServer(registry=registry)
+
+    result = await request_result(server, "tools/call", {"name": "t", "arguments": {"x": "a"}}, version)
+    listed = await request_result(server, "tools/list", {}, version)
+
+    assert result["content"] == [{"type": "text", "text": "a"}, {"type": "text", "text": "a!"}]
+    assert "structuredContent" not in result
+    assert "outputSchema" not in listed["tools"][0]
+
+
+Counts = typing_extensions.TypeAliasType("Counts", AsyncIterator[int])
+DescribedCounts = typing_extensions.TypeAliasType(
+    "DescribedCounts", Annotated[AsyncIterator[int], Field(description="Counts")]
+)
+ARRAY_OF_INT = {"type": "array", "items": {"type": "integer"}}
+
+
+@pytest.mark.parametrize(
+    ("annotation", "schema"),
+    [
+        pytest.param(Counts, ARRAY_OF_INT, id="alias"),
+        pytest.param(DescribedCounts, ARRAY_OF_INT | {"description": "Counts"}, id="alias of Annotated"),
+        pytest.param(Annotated[Counts, Field(max_length=3)], ARRAY_OF_INT | {"maxItems": 3}, id="Annotated alias"),
+        # Says nothing of what it yields
+        pytest.param(typing.AsyncIterator, None, id="without a type argument"),
+    ],
+)
+async def test_output_schema_of_an_iterator_spelled_otherwise(annotation: Any, schema: dict[str, Any] | None) -> None:
+    async def counts() -> Any:
+        yield 1
+
+    counts.__annotations__["return"] = annotation
+    registry = Registry()
+    registry.register_tool(counts, name="t")
+
+    [tool] = await registry.list_tools()
+
+    assert tool.outputSchema == schema
