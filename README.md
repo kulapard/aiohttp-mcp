@@ -709,7 +709,7 @@ Runs the tests, then fails if a function of `aiohttp_mcp/` has a CRAP score of 8
 
 ### Checking the Tests with Mutants
 
-CI runs `make mutation` on pull requests; you do not need to run it before you push. It changes one thing at a time in the functions that differ from `origin/master`, in the modules listed under `only_mutate` in `pyproject.toml`, and fails if the tests do not notice a change. On master CI runs `make mutation-all`, which covers every function of these modules.
+CI runs `make mutation` on pull requests; you do not need to run it before you push. It changes one thing at a time in the functions of `aiohttp_mcp/` that differ from `origin/master`, and fails if the tests do not notice a change. On master CI runs `make mutation-all`, which covers every function of the package.
 
 If the check names mutants, run those and look at the change of each:
 

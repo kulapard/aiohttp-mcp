@@ -1,6 +1,5 @@
 """Type aliases and type definitions for the MCP protocol layer."""
 
-import types
 from collections.abc import Awaitable, Callable, Iterable
 from typing import Any
 
@@ -20,7 +19,5 @@ ResourceReader = Callable[[str], Awaitable[Iterable[Any]]]
 
 
 def get_fn_name(fn: Callable[..., Any]) -> str:
-    """Get the __name__ of a callable, with type narrowing for ty."""
-    if isinstance(fn, types.FunctionType):
-        return fn.__name__
+    """The ``__name__`` of a callable, or its class's for one without, such as a callable instance."""
     return getattr(fn, "__name__", type(fn).__name__)  # ty: ignore[unsound-return]

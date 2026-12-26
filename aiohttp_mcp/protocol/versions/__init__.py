@@ -88,9 +88,7 @@ def dump_for_version(obj: BaseModel, version: str, path: str = "") -> dict[str, 
         raise TypeError(f"{type(obj).__name__} has no class at protocol version {version}")
     adapter = _ADAPTERS[version][target]
     full = obj.model_dump(mode="json", by_alias=True, exclude_none=True)
-    dumped: dict[str, Any] = adapter.dump_python(
-        adapter.validate_python(full), mode="json", by_alias=True, exclude_none=True
-    )
+    dumped: dict[str, Any] = adapter.dump_python(adapter.validate_python(full), by_alias=True, exclude_none=True)
     if logger.isEnabledFor(logging.DEBUG):
         for change, where in _changes(full, dumped, path):
             log_change(version, change, where)
@@ -106,8 +104,8 @@ def _changes(full: Any, dumped: Any, path: str) -> Iterator[tuple[str, str]]:
     """Each field of ``full`` that ``dumped`` does not have, as ``("removed", path)``, and each block another one
     stands for, as ``("replaced", path)``."""
     if isinstance(full, list):
-        for index, (item, dumped_item) in enumerate(zip(full, dumped, strict=True)):
-            yield from _changes(item, dumped_item, f"{path}[{index}]")
+        for index, item in enumerate(full):
+            yield from _changes(item, dumped[index], f"{path}[{index}]")
     elif isinstance(full, dict):
         # The one replacement there is: a link as text, where the version has no links
         if full.get("type") == "resource_link" and dumped.get("type") == "text":
