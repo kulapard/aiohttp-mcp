@@ -58,6 +58,7 @@ def test_is_candidate(issue: dict[str, Any], expected: bool, monkeypatch: pytest
         pytest.param("Blocked by: #1, #2", [1, 2], id="documented-form"),
         pytest.param("Text.\n\nPart of #175. Blocked by #178. Replaces #97.", [178], id="inside-a-line"),
         pytest.param("**Blocked by:** #1 and #2", [1, 2], id="bold"),
+        pytest.param("Blocked by #1, #2, and #3.", [1, 2, 3], id="comma-and"),
         pytest.param("Blocked by #1\nBlocked by #2", [1, 2], id="two-lines"),
         pytest.param("Blocked by:\n#1", [], id="next-line-is-another-line"),
         pytest.param('Order through "blocked by" links: #177', [], id="about-blockers"),
@@ -149,7 +150,7 @@ def comment(body: str, association: str = "OWNER") -> dict[str, Any]:
 
 
 class Services:
-    """GitHub and TypeSafe, as the script calls them. Keeps the writes to GitHub, and what Jev was asked."""
+    """GitHub, with one item per page, and TypeSafe. Keeps the writes to GitHub, and what Jev was asked."""
 
     def __init__(self) -> None:
         self.issues: list[dict[str, Any]] = []
@@ -163,10 +164,10 @@ class Services:
             self.writes.append(command)
             return ""
         if command[2] == "graphql":
-            return json.dumps([{"data": {"repository": {"issues": {"nodes": self.issues}}}}])
+            return json.dumps([{"data": {"repository": {"issues": {"nodes": [issue]}}}} for issue in self.issues])
         path = command[-1].removeprefix("repos/{owner}/{repo}/issues/")
         if path.endswith("/comments?per_page=100"):
-            return json.dumps([self.comments.get(int(path.split("/")[0]), [])])
+            return json.dumps([[entry] for entry in self.comments.get(int(path.split("/")[0]), [])])
         return json.dumps({"title": f"Issue {path}", "body": None, "state": "closed"})
 
     def urlopen(self, request: urllib.request.Request, timeout: float) -> io.BytesIO:
@@ -212,10 +213,15 @@ def test_undecided_issue_goes_back_to_triage_and_the_next_one_is_taken(services:
     )
 
 
-def test_no_candidate_asks_nothing(services: Services) -> None:
+def test_no_candidate_prints_null_and_asks_nothing(
+    services: Services, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     services.issues = [listed(1, "needs-triage")]
+    monkeypatch.setattr("sys.argv", ["readiness.py"])
 
-    assert readiness.next_issue() is None
+    readiness.main()
+
+    assert capsys.readouterr().out == "null\n"
     assert (services.asked, services.writes) == ([], [])
 
 

@@ -124,7 +124,7 @@ help:
 	@echo "  make mutation-all - The same for every mutant of the package"
 	@echo "  make lint       - Run linting"
 	@echo "  make format     - Format code"
-	@echo "  make sandcastle - Run agents on the open issues labelled Sandcastle"
+	@echo "  make sandcastle - Run agents on the open issues labelled Sandcastle and ready-for-agent"
 	@echo "  make release    - Create a new release (clean, build, publish)"
 	@echo ""
 	@echo "Example runners:"

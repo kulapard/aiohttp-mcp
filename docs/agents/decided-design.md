@@ -21,3 +21,5 @@ The text of an issue is its title, its body and the comments of the repository o
 `scripts/readiness.py` has the questions and the thresholds. `uv run scripts/readiness.py --check <number>` prints the answers and the decision on one issue and changes nothing. It needs `TYPESAFE_API_KEY`.
 
 It can be wrong. If it stops an issue that is decided, add a comment that settles the named point, then replace `needs-triage` with `ready-for-agent`.
+
+An implementer that finds an open decision returns the issue in the same way, with its questions. Answer them in a comment: they stay in the text, and an answer in the body can be missed. If you answer in the body, delete the comment with the questions.

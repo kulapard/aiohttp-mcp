@@ -9,8 +9,8 @@ the text of each. The first one whose design is decided is printed as JSON, ``{"
 The repository is public, and a comment by anyone else is not a decision. ``review`` is false for a small mechanical
 change.
 
-An error of GitHub or TypeSafe ends the script before it changes the issue. ``TYPESAFE_API_KEY`` is read from the
-environment. Keep it out of ``.sandcastle/.env``, which the agents can read.
+An error of TypeSafe ends the script before it changes the issue. ``TYPESAFE_API_KEY`` is read from the environment.
+Keep it out of ``.sandcastle/.env``, which the agents can read.
 
 Usage::
 
@@ -33,7 +33,7 @@ NEEDED = frozenset({"Sandcastle", "ready-for-agent"})
 UNTRIAGED = frozenset({"needs-triage", "needs-info"})
 PRIORITIES = ("priority:high", "priority:medium", "priority:low")
 # "Blocked by: #1, #2", the form of docs/agents/issue-tracker.md, also inside a line and without the colon
-BLOCKED_BY = re.compile(r"\bblocked by[:* \t]*((?:#\d+(?:[ \t]*,[ \t]*|[ \t]+and[ \t]+)?)+)", re.IGNORECASE)
+BLOCKED_BY = re.compile(r"\bblocked by[:* \t]*((?:#\d+(?:[ \t]*,)?(?:[ \t]+and\b)?[ \t]*)+)", re.IGNORECASE)
 
 ISSUES = """
 query($owner: String!, $repo: String!, $endCursor: String) {
@@ -118,13 +118,23 @@ QUESTIONS = {
     },
 }
 
-NOT_READY = """\
-_Sandcastle (AI) returns this issue to triage: {reason}_
+LINK = "[What a decided design has](https://github.com/kulapard/aiohttp-mcp/blob/master/docs/agents/decided-design.md)."
+UNDECIDED = f"""\
+_Sandcastle (AI) returns this issue to triage: its design does not look decided._
 
-{points}
+{{points}}
 
-[What a decided design has](https://github.com/kulapard/aiohttp-mcp/blob/master/docs/agents/decided-design.md). Settle \
-each point in the body or in a comment of the repository owner, then replace `needs-triage` with `ready-for-agent`."""
+{LINK} Settle each point in the body or in a comment of the repository owner, then replace `needs-triage` with \
+`ready-for-agent`."""
+# Stays in the text of the next check, which stops the issue until the questions are answered, and gives a short answer
+# its context. Jev may miss an answer in the body, which comes before the questions
+QUESTIONS_LEFT = f"""\
+_Sandcastle (AI) returns this issue to triage: the implementer found decisions that are open._
+
+{{points}}
+
+{LINK} Answer in a comment of the repository owner. If you answer in the body, delete this comment. Then replace \
+`needs-triage` with `ready-for-agent`."""
 # Ends the comment about the answers of Jev. The host may post it as the owner, but it decides nothing, and Jev takes it
 # for an open decision, also after the maintainer has settled the points in the body
 VERDICT = "\n\n<!-- sandcastle-not-ready -->"
@@ -257,7 +267,7 @@ def next_issue() -> dict[str, Any] | None:
         if not points:
             return {"number": number, "text": text, "review": needs_review(answers)}
         found = "\n".join(f"- {point}" for point in points)
-        hand_back(number, NOT_READY.format(reason="its design does not look decided.", points=found) + VERDICT)
+        hand_back(number, UNDECIDED.format(points=found) + VERDICT)
     return None
 
 
@@ -283,8 +293,7 @@ def main() -> None:
     if args.hand_back is not None:
         if not args.questions:
             parser.error("--hand-back needs --questions")
-        reason = "the implementer found decisions that are open."
-        hand_back(args.hand_back, NOT_READY.format(reason=reason, points=args.questions))
+        hand_back(args.hand_back, QUESTIONS_LEFT.format(points=args.questions))
         return
     result = next_issue() if args.check is None else check(args.check)
     sys.stdout.write(json.dumps(result) + "\n")
