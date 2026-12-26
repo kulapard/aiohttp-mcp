@@ -148,7 +148,7 @@ jobs:
       - name: Run test
         run: pytest --ignore=tests/test_mcp_client_interop.py
 
-  # A PR checks the functions it changes, master every module on the list in pyproject.toml: a PR can weaken a test
+  # A PR checks the functions it changes, master every function of the package: a PR can weaken a test
   # without touching the code, and that shows only there (#260)
   mutation:
     runs-on: ubuntu-latest
