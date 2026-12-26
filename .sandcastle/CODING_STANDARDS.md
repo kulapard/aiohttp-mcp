@@ -24,6 +24,9 @@ What to hold a change against in review. `CLAUDE.md` has the rules of the projec
 - Test what a client or an application sees, not private methods, unless the function is a unit with rules of its own.
 - The name of a test says the behaviour: `test_refused_registration_does_not_warn_of_overwriting`. Cases that differ in data only are `pytest.param(..., id="...")` rows of one test.
 - Compare the whole result, or the exact message, rather than a part of it: a surviving mutant is often an assertion that is too loose.
+- An expected value comes from a source other than the code: the specification, a worked example, a known literal. One computed the way the code does it can never fail.
+- A mock returns, raises and sends only what the real dependency does.
+- Write one test, then the code that passes it, then the next test. Tests written all at once check imagined behaviour.
 - Wait for an event, not for a fixed time. Poll only for a state that has no event.
 
 ## Architecture
