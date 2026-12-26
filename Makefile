@@ -1,4 +1,4 @@
-.PHONY: install build clean publish test crap crap-check mutation mutation-all lint env sandcastle
+.PHONY: install build clean publish test test-floors crap crap-check mutation mutation-all lint env sandcastle
 
 # Load environment variables from .env file if it exists
 -include .env
@@ -66,6 +66,24 @@ publish:
 test:
 	uv run pytest
 
+# Run the suite on Python 3.11 with the lowest direct runtime dependencies pyproject.toml allows, in a temporary
+# environment. The dev dependency mcp needs a newer pydantic, so it and its interop tests stay out.
+# --python keeps uv off .venv, also when it is active. -c pins every runtime dependency, so no test tool can lift one.
+# The test tools are pytest and the two plugins [tool.pytest.ini_options] needs (pytest-asyncio for asyncio_mode,
+# pytest-cov for --cov): add a plugin the suite needs here too
+test-floors:
+	@set -eu; \
+	dir=$$(mktemp -d); \
+	trap 'rm -rf "$$dir"' EXIT; \
+	trap 'exit 1' HUP INT TERM; \
+	python="$$dir/venv/bin/python"; \
+	set -x; \
+	uv venv --python 3.11 "$$dir/venv"; \
+	uv pip compile pyproject.toml --python "$$python" --resolution lowest-direct -o "$$dir/floors.txt"; \
+	"$$python" scripts/floors.py "$$dir/floors.txt"; \
+	uv pip install --python "$$python" -e . -c "$$dir/floors.txt" pytest pytest-asyncio pytest-cov; \
+	"$$python" -m pytest --ignore=tests/test_mcp_client_interop.py
+
 # Run tests, then check the CRAP score of every function
 crap:
 	uv run pytest
@@ -125,6 +143,7 @@ help:
 	@echo "  make clean      - Clean build artifacts"
 	@echo "  make publish    - Publish to PyPI (requires UV_PUBLISH_TOKEN in .env)"
 	@echo "  make test       - Run tests"
+	@echo "  make test-floors - Run tests on Python 3.11 with the lowest dependencies allowed"
 	@echo "  make crap       - Run tests, then check the CRAP score of every function"
 	@echo "  make mutation   - Check that the tests notice the mutants of the functions changed since master"
 	@echo "  make mutation-all - The same for every mutant of the package"
