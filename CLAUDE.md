@@ -55,7 +55,7 @@ Around them:
 - Build the headers of raw requests with `rpc_headers(version, message)` from `tests/utils.py`.
 - `tests/test_mcp_client_interop.py` drives the server with the official client over real HTTP.
 - Test disconnects as `tests/test_disconnect.py` does, on `web.AppRunner` defaults and with `handler_cancellation=True`: `TestServer` alone covers only the second.
-- The CI job `test-floors` runs the suite on Python 3.11 with the lowest dependencies allowed, without `mcp`. To reproduce it, follow the job in `.github/workflows/ci.yml` in a separate venv with `uv pip`, compiling into a new file (`-o` keeps the pins of an existing one). `uv sync` and `uv run` lift pydantic above the floor.
+- `make test-floors` runs the suite on Python 3.11 with the lowest dependencies allowed, without `mcp`, in a temporary environment. The CI job `test-floors` calls it. `uv sync` and `uv run` do not fit: they install the dev dependency `mcp`, which lifts pydantic above the floor.
 
 ## Documentation Policy
 
