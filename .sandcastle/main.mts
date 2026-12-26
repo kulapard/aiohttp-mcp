@@ -149,10 +149,17 @@ function runCodex(worktree: string, prompt: string, schema: string, log: string)
     { input: prompt, stdio: ["pipe", events, "inherit"], timeout: CODEX_TIMEOUT_MINUTES * 60_000 },
   );
   closeSync(events);
+  let failure: string | null = null;
+  if (error) {
+    const timedOut = (error as NodeJS.ErrnoException).code === "ETIMEDOUT";
+    failure = timedOut ? `codex exec did not end in ${CODEX_TIMEOUT_MINUTES} minutes` : error.message;
+  } else if (status !== 0) {
+    failure = `codex exec ended with ${signal ?? `exit code ${status}`}`;
+  }
   return {
     by: "codex",
     report: existsSync(reportFile) ? readFileSync(reportFile, "utf8") : "",
-    error: error?.message ?? (status === 0 ? null : `codex exec ended with ${signal ?? `exit code ${status}`}`),
+    error: failure,
     events: readFileSync(log, "utf8"),
   };
 }
