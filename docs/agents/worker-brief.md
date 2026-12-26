@@ -53,7 +53,7 @@ Name the requirement that forces it and the simplest design without that require
 4. Update the docs in the same branch, per the Documentation Policy in `CLAUDE.md`.
 5. Commit in the style of `git log --oneline -15`.
 6. Run the `code-review` skill over all commits since `master`; fix what it finds.
-7. Push your branch and open a PR that is ready for review, its body written with the `pr` skill and containing `Closes #ISSUE`.
+7. Push your branch and open a PR that is ready for review, its body following `.github/PULL_REQUEST_TEMPLATE.md` and containing `Closes #ISSUE` (`gh pr create --body` does not apply the template). The `pr` skill has examples of a good Summary.
 8. Fix and push until the PR is done:
    - every check on the head SHA passes (`gh pr checks <pr> --watch`);
    - the Codecov comment for the head SHA says "All modified and coverable lines are covered by tests", and project coverage is not below base;

@@ -14,7 +14,9 @@
 //   Phase 1 (Implement): An agent works on the issue on a dedicated branch and
 //                        commits the changes. If it finds an open decision, it
 //                        ends with its questions instead, and the host returns
-//                        the issue to triage with them.
+//                        the issue to triage with them. Otherwise it ends with
+//                        the description of the pull request, and is asked once
+//                        more if a section of the template is missing.
 //   Phase 2 (Verify):    Codex reviews the branch and reports findings. It changes
 //                        nothing: the host stops the run if HEAD or git status
 //                        differ afterwards. The implementer fixes or rejects each
@@ -113,6 +115,16 @@ const host = (command: string, ...args: string[]) =>
 const tagged = (stdout: string, tag: string) =>
   stdout.match(new RegExp(`.*<${tag}>(.*?)</${tag}>`, "s"))?.[1].trim();
 
+// The headings a description needs: those of the template.
+const SECTIONS = readFileSync(".github/PULL_REQUEST_TEMPLATE.md", "utf8")
+  .split("\n")
+  .filter((line) => line.startsWith("## "));
+
+const missingSections = (description: string) => {
+  const lines = description.split("\n").map((line) => line.trimEnd());
+  return SECTIONS.filter((heading) => !lines.includes(heading));
+};
+
 // What scripts/readiness.py prints: the issue to start on, the text Jev judged,
 // and whether the change needs the verify phase.
 type Issue = { number: number; text: object; review: boolean };
@@ -125,6 +137,9 @@ type Verification = { attempts: Attempt[]; answer: string | null };
 // What scripts/verification.py prints: what comes next, the findings to fix, and
 // what the pull request says about the verification.
 type Decision = { next: "claude" | "fix" | "open" | "draft"; findings: object[]; note: string };
+
+// What the pull request is opened with.
+type Outcome = { draft: boolean; note: string; description: string };
 
 // Fills the {{KEY}} placeholders. Sandcastle does it for a promptFile only, and
 // neither Codex nor resume() takes one. In one pass: a value may hold a "{{" too.
@@ -193,14 +208,33 @@ async function runClaude(sandbox: sandcastle.Sandbox, prompt: string): Promise<A
   }
 }
 
+// The description the implementer gave, and the run to go on from. Asks once more if
+// a section is missing: before the verification, since the agent could commit again.
+async function describe(implementer: sandcastle.SandboxRunResult) {
+  const description = tagged(implementer.stdout, "pr") ?? "";
+  const missing = missingSections(description);
+  if (missing.length === 0 || !implementer.resume) return { implementer, description };
+  console.log(`The description of the pull request has no ${missing.join(", ")}. Asking for it again.`);
+  const again = await implementer.resume(
+    `Your description of the pull request has no ${missing.join(", ")}. Write the whole description between <pr> and ` +
+      "</pr>, with every section of .github/PULL_REQUEST_TEMPLATE.md. Change no file and make no commit. " +
+      "Then output <promise>COMPLETE</promise>.",
+  );
+  return { implementer: again, description: tagged(again.stdout, "pr") ?? description };
+}
+
 // Verifies the branch and lets the implementer fix it, until scripts/verification.py
 // decides to open the pull request, as a draft or not. Pushes and posts nothing.
-async function verify(sandbox: sandcastle.Sandbox, implement: sandcastle.SandboxRunResult, issue: Issue) {
+async function verify(
+  sandbox: sandcastle.Sandbox,
+  described: Awaited<ReturnType<typeof describe>>,
+  issue: Issue,
+): Promise<Outcome> {
   const schema = host("uv", "run", "scripts/verification.py", "--schema");
   const git = (...args: string[]) => host("git", "-C", sandbox.worktreePath, ...args);
   const verifications: Verification[] = [];
   const earlier: object[] = [];
-  let implementer = implement;
+  let { implementer, description } = described;
 
   for (;;) {
     const verification: Verification = { attempts: [], answer: null };
@@ -246,7 +280,7 @@ async function verify(sandbox: sandcastle.Sandbox, implement: sandcastle.Sandbox
       decision = await attempt(() => runClaude(sandbox, prompt));
     }
     if (decision.next !== "fix") {
-      return { draft: decision.next === "draft", note: decision.note };
+      return { draft: decision.next === "draft", note: decision.note, description };
     }
 
     if (!implementer.resume) {
@@ -256,23 +290,24 @@ async function verify(sandbox: sandcastle.Sandbox, implement: sandcastle.Sandbox
       fill("./.sandcastle/fix-prompt.md", { FINDINGS: JSON.stringify(decision.findings, null, 2) }),
     );
     verification.answer = tagged(implementer.stdout, "reply") ?? "The implementer gave no answer.";
+    // A fix can make the description wrong. An incomplete new one does not replace it.
+    const updated = tagged(implementer.stdout, "pr");
+    if (updated && missingSections(updated).length === 0) description = updated;
     earlier.push({ findings: decision.findings, answer: verification.answer });
     console.log(`Fix ${number}: ${implementer.commits.length} commits\n${verification.answer}`);
   }
 }
 
-// Pushes the branch and opens its pull request. The title and body are the
-// implementer's commit message, which has to name the issue as "Closes #N", and
-// the note on the verification.
-function openPullRequest(branch: string, commit: string, issue: number, { draft, note }: { draft: boolean; note: string }) {
+// Pushes the branch and opens its pull request. The title is the subject of the
+// implementer's commit, the body its description, "Closes #N" and the note on the
+// verification. Without a complete description it is a draft: the work is not lost.
+function openPullRequest(branch: string, commit: string, issue: number, { draft, note, description }: Outcome) {
   const title = host("git", "log", "-1", "--format=%s", commit).replace(/^RALPH:\s*/, "");
-  const body = host("git", "log", "-1", "--format=%b", commit);
-  if (!body.split("\n").includes(`Closes #${issue}`)) {
-    throw new Error(`No "Closes #${issue}" line in commit ${commit}: branch ${branch} is not pushed`);
-  }
+  const missing = missingSections(description);
+  const incomplete = missing.length > 0 ? `**Draft: the description has no ${missing.join(", ")}.**` : "";
   host("git", "push", "origin", `refs/heads/${branch}:refs/heads/${branch}`);
-  const text = note ? `${body}\n\n${note}` : body;
-  const flags = draft ? ["--draft"] : [];
+  const text = [incomplete, description, `Closes #${issue}`, note].filter(Boolean).join("\n\n");
+  const flags = draft || incomplete ? ["--draft"] : [];
   return host("gh", "pr", "create", "--base", "master", "--head", branch, "--title", title, "--body", text, ...flags);
 }
 
@@ -396,6 +431,7 @@ for (let iteration = 1; iteration <= MAX_ITERATIONS; iteration++) {
 
     console.log(`\nImplementation complete on branch: ${branch}`);
     console.log(`Commits: ${implement.commits.length}`);
+    const described = await describe(implement);
 
     // -----------------------------------------------------------------------
     // Phase 2: Verify
@@ -404,7 +440,9 @@ for (let iteration = 1; iteration <= MAX_ITERATIONS; iteration++) {
     // fixes them. A small mechanical change goes without.
     // -----------------------------------------------------------------------
     if (!issue.review) console.log("\nA small mechanical change: no verification.");
-    const outcome = issue.review ? await verify(sandbox, implement, issue) : { draft: false, note: "" };
+    const outcome = issue.review
+      ? await verify(sandbox, described, issue)
+      : { draft: false, note: "", description: described.description };
 
     console.log(`Pull request: ${openPullRequest(branch, implement.commits[0].sha, issue.number, outcome)}`);
   } finally {
