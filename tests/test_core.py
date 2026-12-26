@@ -1,4 +1,5 @@
 import logging
+import pickle
 from collections.abc import Callable
 from typing import Any
 
@@ -6,7 +7,7 @@ import pytest
 from aiohttp import web
 from pydantic import ValidationError
 
-from aiohttp_mcp import AiohttpMCP, Annotations, Icon, Tool, ToolAnnotations, ToolError
+from aiohttp_mcp import AiohttpMCP, Annotations, Icon, ResourceNotFoundError, Tool, ToolAnnotations, ToolError
 from aiohttp_mcp.protocol.models import (
     SERVER_INFO_META_KEY,
     JSONRPCRequest,
@@ -332,6 +333,26 @@ async def test_read_resource_with_invalid_uri() -> None:
 
     with pytest.raises(ValueError, match="Unknown resource"):
         await mcp.read_resource("invalid://nonexistent")
+
+
+async def test_read_resource_whose_function_reports_it_missing() -> None:
+    mcp = AiohttpMCP()
+
+    @mcp.resource("report://{n}")
+    def report(n: int) -> str:
+        raise ResourceNotFoundError()
+
+    with pytest.raises(ResourceNotFoundError, match=r"^Unknown resource: report://007$") as raised:
+        await mcp.read_resource("report://007")
+
+    assert raised.value.uri == "report://007"
+
+
+def test_resource_not_found_error_can_be_pickled() -> None:
+    """A resource function may do its work in a ``ProcessPoolExecutor``, which pickles what the work raises."""
+    error = pickle.loads(pickle.dumps(ResourceNotFoundError()))
+
+    assert (error.uri, str(error)) == (None, "Unknown resource")
 
 
 async def test_add_resource_directly() -> None:

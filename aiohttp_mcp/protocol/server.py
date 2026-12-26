@@ -372,10 +372,10 @@ class MCPServer:
         try:
             contents = await self.registry.read_resource(uri)
         except ResourceNotFoundError as e:
-            # A resource function that reads another unknown URI is a server error, not a missing resource
+            # A resource that reads another one which does not exist is a server error, not a missing resource
             if e.uri != uri:
                 raise
-            raise _ResourceNotFoundError(e.uri, VERSION_RULES[version].unknown_resource_code) from e
+            raise _ResourceNotFoundError(uri, VERSION_RULES[version].unknown_resource_code) from e
         return {"contents": _dump_all(contents, version, "contents")}
 
     async def _call_tool(self, params: dict[str, Any], version: str) -> dict[str, Any]:
@@ -438,7 +438,7 @@ class _InvalidParamsError(Exception):
 
 
 class _ResourceNotFoundError(Exception):
-    """Internal error for a resources/read URI that matches no resource."""
+    """Internal error for a resources/read URI whose resource does not exist."""
 
     def __init__(self, uri: str, code: int) -> None:
         super().__init__(f"Unknown resource: {uri}")

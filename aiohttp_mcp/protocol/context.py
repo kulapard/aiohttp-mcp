@@ -162,7 +162,7 @@ class Context:
     # -- Resource reading --
 
     async def read_resource(self, uri: str) -> Iterable[Any]:
-        """Read a resource by URI."""
+        """Read a resource by URI. Raises ``ResourceNotFoundError`` if it does not exist."""
         reader = self._read_resource
         if reader is None:
             raise RuntimeError("read_resource is not available outside of a server request")

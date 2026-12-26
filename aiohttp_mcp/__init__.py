@@ -2,7 +2,7 @@ from .app import AppBuilder, build_mcp_app, setup_mcp_subapp
 from .core import AiohttpMCP
 from .protocol.context import Context, get_current_context
 from .protocol.models import Annotations, CallToolResult, Icon, Prompt, Resource, Tool, ToolAnnotations
-from .protocol.registry import ToolError
+from .protocol.registry import ResourceNotFoundError, ToolError
 
 __all__ = [
     "AiohttpMCP",
@@ -13,6 +13,7 @@ __all__ = [
     "Icon",
     "Prompt",
     "Resource",
+    "ResourceNotFoundError",
     "Tool",
     "ToolAnnotations",
     "ToolError",

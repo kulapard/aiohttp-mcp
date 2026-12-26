@@ -47,11 +47,20 @@ class ToolError(Exception):
 
 
 class ResourceNotFoundError(ValueError):
-    """Raised when no registered resource or template matches a URI."""
+    """The requested resource does not exist.
 
-    def __init__(self, uri: str) -> None:
-        super().__init__(f"Unknown resource: {uri}")
+    Raise it without arguments in a resource function that finds nothing to return, such as no record with the id in
+    the URI: the client gets the same error as for a URI that no resource or template matches. The library sets
+    ``uri``, the URI that was read (``Registry.read_resource``).
+    """
+
+    def __init__(self, *, uri: str | None = None) -> None:
+        # The text is in __str__: pickle calls the class with the arguments of Exception, and it takes none
+        super().__init__()
         self.uri = uri
+
+    def __str__(self) -> str:
+        return "Unknown resource" if self.uri is None else f"Unknown resource: {self.uri}"
 
 
 class PromptNotFoundError(ValueError):
@@ -360,7 +369,8 @@ class Registry:
         """The contents of the resource at ``uri``.
 
         A template matches if its parameters convert to what the function declares: ``r://{n}`` with ``n: int`` has no
-        resource at ``r://abc``, and a template registered after it may.
+        resource at ``r://abc``, and a template registered after it may. Once a function is called it has answered:
+        its ``ResourceNotFoundError`` is raised with ``uri``, and no later template is tried.
         """
         uri_str = str(uri)
 
@@ -381,12 +391,19 @@ class Registry:
                     continue
                 return await self._call_resource(rd, uri_str, arguments)
 
-        raise ResourceNotFoundError(uri_str)
+        raise ResourceNotFoundError(uri=uri_str)
 
     async def _call_resource(
         self, rd: ResourceDef, uri: str, arguments: dict[str, Any]
     ) -> Iterable[ReadResourceContents]:
-        value = await call_awaiting(rd.fn, arguments | _context_argument(rd.context_kwarg))
+        try:
+            value = await call_awaiting(rd.fn, arguments | _context_argument(rd.context_kwarg))
+        except ResourceNotFoundError as e:
+            # With a URI it comes from another resource that the function read
+            if e.uri is not None:
+                raise
+            # A new exception, since the function may raise the same object for another URI
+            raise ResourceNotFoundError(uri=uri) from e
         body, mime_type = rd.contract.body(rd.contract.checked(value))
         mime_type = rd.mime_type or mime_type
         if isinstance(body, bytes):

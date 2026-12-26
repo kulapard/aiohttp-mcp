@@ -202,7 +202,7 @@ class AiohttpMCP:
         return await self._registry.call_tool(name, arguments)
 
     async def read_resource(self, uri: AnyUrl | str) -> Iterable[ReadResourceContents]:
-        """Read a resource by URI."""
+        """Read a resource by URI. Raises ``ResourceNotFoundError`` if it does not exist."""
         return await self._registry.read_resource(uri)
 
     async def get_prompt(self, name: str, arguments: dict[str, Any] | None = None) -> GetPromptResult:

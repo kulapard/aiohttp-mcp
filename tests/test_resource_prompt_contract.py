@@ -10,6 +10,7 @@ from pydantic import AfterValidator, AliasChoices, BaseModel, Field, Json
 from pydantic.json_schema import SkipJsonSchema
 from typing_extensions import TypedDict
 
+from aiohttp_mcp import ResourceNotFoundError
 from aiohttp_mcp.protocol.context import Context
 from aiohttp_mcp.protocol.func_metadata import InvalidSignature
 from aiohttp_mcp.protocol.models import (
@@ -145,6 +146,46 @@ async def test_uri_parameter_that_does_not_convert_names_no_resource(version: st
 
     assert error.code == VERSION_RULES[version].unknown_resource_code
     assert error.message == "Unknown resource: users://abc"
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize("uri", ["report://7", "report://007"])
+async def test_resource_function_reports_that_the_resource_does_not_exist(uri: str, version: str) -> None:
+    """2026-07-28, Resources, Error Handling: "If the requested resource does not exist, servers **MUST** return a
+    JSON-RPC error with code `-32602` (Invalid Params)". The error has the URI as sent, not as ``n`` converts it.
+    """
+    registry = Registry()
+
+    async def report(n: int) -> str:
+        raise ResourceNotFoundError()
+
+    def later(name: str) -> str:
+        raise AssertionError("not called: the first template has answered")
+
+    registry.register_resource(report, uri="report://{n}")
+    registry.register_resource(later, uri="report://{name}")
+
+    error = await _send(registry, "resources/read", {"uri": uri}, version)
+
+    assert error == ErrorData(
+        code=VERSION_RULES[version].unknown_resource_code, message=f"Unknown resource: {uri}", data={"uri": uri}
+    )
+
+
+async def test_static_resource_reports_that_it_does_not_exist_on_every_read() -> None:
+    """Also when the function raises the same exception object each time, at two URIs."""
+    registry = Registry()
+    missing = ResourceNotFoundError()
+
+    def resource() -> str:
+        raise missing
+
+    for uri in ("report://a", "report://b"):
+        registry.register_resource(resource, uri=uri)
+
+    for uri in ("report://a", "report://b"):
+        error = await _send(registry, "resources/read", {"uri": uri}, "2026-07-28")
+        assert error == ErrorData(code=INVALID_PARAMS, message=f"Unknown resource: {uri}", data={"uri": uri})
 
 
 async def test_uri_goes_to_the_next_template_when_a_parameter_does_not_convert() -> None:
