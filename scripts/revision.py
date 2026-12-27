@@ -17,7 +17,7 @@ import subprocess
 import sys
 from typing import Any
 
-REVIEWER = "korok-reviewer[bot]"
+REVIEWER = 373634519  # The user ID of korok-reviewer[bot], once korok-crew[bot]: a rename of the App changes the login
 BRANCHES = "sandcastle/"
 CHANGES_REQUESTED = "🔄 CHANGES REQUESTED"
 VERDICTS = frozenset({"✅ APPROVED", CHANGES_REQUESTED, "⏸ INCONCLUSIVE", "🛑 MAINTAINER DECISION REQUIRED"})
@@ -39,7 +39,7 @@ def requesting_review(reviews: list[dict[str, Any]], head: str) -> int | None:
         (str(review["submitted_at"]), int(review["id"]), found)
         for review in reviews
         # The user of a deleted account is null
-        if (review["user"] or {}).get("login") == REVIEWER
+        if (review["user"] or {}).get("id") == REVIEWER
         and review["commit_id"] == head
         and review["state"] in SUBMITTED
         and (found := verdict(review["body"]))

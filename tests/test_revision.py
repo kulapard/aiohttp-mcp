@@ -14,7 +14,7 @@ APPROVED = f"Clean.\n\n✅ APPROVED\n\n{MODEL}\n"
 def review(review_id: int, body: str | None = CHANGES, **changes: Any) -> dict[str, Any]:
     return {
         "id": review_id,
-        "user": {"login": "korok-reviewer[bot]"},
+        "user": {"id": revision.REVIEWER, "login": "any-name[bot]"},
         "commit_id": HEAD,
         "state": "COMMENTED",
         "submitted_at": f"2026-12-26T10:00:0{review_id}Z",
@@ -47,7 +47,7 @@ def test_verdict(body: str | None, expected: str | None) -> None:
         pytest.param([review(1), review(2, APPROVED, state="APPROVED")], None, id="approved-later"),
         pytest.param([review(2), review(1, APPROVED)], 2, id="latest-by-time-not-by-place"),
         pytest.param([review(1, commit_id="0ld")], None, id="earlier-head"),
-        pytest.param([review(1, user={"login": "someone"})], None, id="another-author"),
+        pytest.param([review(1, user={"id": 1, "login": "korok-reviewer[bot]"})], None, id="another-author"),
         pytest.param([review(1, user=None)], None, id="deleted-author"),
         pytest.param([review(1, state="DISMISSED")], None, id="dismissed"),
         pytest.param([], None, id="no-review"),
