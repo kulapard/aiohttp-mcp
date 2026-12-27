@@ -9,6 +9,8 @@ on:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    # The owner approves each publication: an App token can create a release.
+    environment: pypi
     permissions:
       id-token: write
       contents: read
