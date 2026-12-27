@@ -10,6 +10,10 @@ What to hold a change against in review. `CLAUDE.md` has the rules of the projec
 - Never simplify away validation of client input, protection against data loss, or a security check.
 - A decision in an ADR or a merged PR stands. Look for one (`git log -- <path>`) before changing behaviour that looks wrong.
 
+## Specification
+
+Protocol behaviour matches the text of the MCP specification: https://modelcontextprotocol.io/specification/2026-07-28 and https://modelcontextprotocol.io/specification/2025-11-25. That text is the source of truth, over issues, pull requests and the `mcp` SDK.
+
 ## Style
 
 - Use the terms of `GLOSSARY.md` in names, docstrings, errors and tests, and none it lists under _Avoid_.
