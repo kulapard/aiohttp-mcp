@@ -1,4 +1,4 @@
-.PHONY: install build clean publish test test-floors crap crap-check mutation mutation-all lint env sandcastle
+.PHONY: install build clean publish test test-floors crap crap-check mutation mutation-all lint env
 
 # Load environment variables from .env file if it exists
 -include .env
@@ -121,15 +121,6 @@ pre-commit:
 pre-commit-update:
 	uv run pre-commit autoupdate
 
-# Let agents revise the Sandcastle pull requests whose review asks for changes, then work on the open issues labelled
-# Sandcastle and ready-for-agent, and open a pull request for each. Needs TYPESAFE_API_KEY
-sandcastle: .sandcastle/node_modules
-	.sandcastle/node_modules/.bin/tsx .sandcastle/main.mts
-
-.sandcastle/node_modules: .sandcastle/package-lock.json
-	npm ci --prefix .sandcastle
-	@touch $@
-
 # Create a new release
 release: clean build publish
 
@@ -149,7 +140,6 @@ help:
 	@echo "  make mutation-all - The same for every mutant of the package"
 	@echo "  make lint       - Run linting"
 	@echo "  make format     - Format code"
-	@echo "  make sandcastle - Run agents on the open issues labelled Sandcastle and ready-for-agent"
 	@echo "  make release    - Create a new release (clean, build, publish)"
 	@echo ""
 	@echo "Example runners:"
