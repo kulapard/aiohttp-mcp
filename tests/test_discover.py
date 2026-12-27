@@ -2,6 +2,7 @@
 import sys
 from collections.abc import Generator
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 import pytest
@@ -50,7 +51,7 @@ def clean_modules() -> Generator[None, None, None]:
     """Clean up imported modules after each test."""
     yield
     # Remove test modules from sys.modules after each test
-    to_remove = [name for name in sys.modules if name.startswith(("package1", "package2"))]
+    to_remove = [name for name in sys.modules if name.startswith(("package1", "package2", "my_tools"))]
     for name in to_remove:
         del sys.modules[name]
 
@@ -139,6 +140,25 @@ def test_subapp_imports_the_given_packages(test_project: Path, monkeypatch: Monk
 
     assert "package2.module" in sys.modules
     assert "package1" not in sys.modules
+
+
+async def test_subapp_imports_a_plain_module(
+    tmp_path: Path, monkeypatch: MonkeyPatch, mcp: AiohttpMCP, caplog: pytest.LogCaptureFixture
+) -> None:
+    (tmp_path / "my_tools.py").write_text(
+        "from my_server import mcp\n\n\n@mcp.tool()\ndef greet() -> str:\n    return 'hello'\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    # The module of the application that holds the server, as `my_tools` imports it
+    my_server = ModuleType("my_server")
+    monkeypatch.setattr(my_server, "mcp", mcp, raising=False)
+    monkeypatch.setitem(sys.modules, "my_server", my_server)
+
+    setup_mcp_subapp(web.Application(), mcp, package_names=["my_tools"])
+
+    assert [tool.name for tool in await mcp.list_tools()] == ["greet"]
+    # Nor does it look for submodules, each of which would log an import error
+    assert [record.getMessage() for record in caplog.records if record.levelname == "ERROR"] == []
 
 
 def test_import_package_modules_with_invalid_package(test_project: Path, monkeypatch: MonkeyPatch) -> None:
