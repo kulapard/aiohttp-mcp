@@ -1,6 +1,6 @@
 # Decided design
 
-What an issue needs before an agent can start on it. Check it in triage before you set `ready-for-agent`: `make sandcastle` asks the same of each issue labelled `Sandcastle`, and returns one that fails to `needs-triage`.
+What an issue needs before an agent can start on it. Check it in triage before you set `ready-for-agent`: Sandcastle asks the same of each issue labelled `Sandcastle`, and returns one that fails to `needs-triage`.
 
 - **No design decision is open.** Each question in the text has an answer further down: in the body, or in a comment. A proposal is not an answer. If the implementer may choose, say so: "No design decision is open. The implementer chooses the details."
 - **The resulting behaviour is concrete.** Two developers would build the same visible result.
@@ -18,7 +18,7 @@ The text of an issue is its title, its body and the comments of the repository o
 
 ## The check of Sandcastle
 
-`scripts/readiness.py` has the questions and the thresholds. `uv run scripts/readiness.py --check <number>` prints the answers and the decision on one issue and changes nothing. It needs `TYPESAFE_API_KEY`.
+Jev, a model of TypeSafe, answers questions about the text, and Sandcastle compares the answers with fixed thresholds.
 
 It can be wrong. If it stops an issue that is decided, add a comment that settles the named point, then replace `needs-triage` with `ready-for-agent`.
 
