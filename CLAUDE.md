@@ -2,7 +2,7 @@
 
 aiohttp-mcp is a Python 3.11+ library that serves the Model Context Protocol (MCP) on aiohttp. It implements the protocol itself: `mcp` is a dev dependency, used only as a client in tests and examples.
 
-This file holds what the code does not show. How a module works is in its docstrings and comments, behaviour for users in `README.md`, decisions in `docs/adr/`, terms in `GLOSSARY.md`: read those of the area you change.
+This file holds what the code does not show. How a module works is in its docstrings and comments, behaviour for users in `docs/*.md`, decisions in `docs/adr/`, terms in `GLOSSARY.md`: read those of the area you change.
 
 ## Commands
 
@@ -62,7 +62,9 @@ Around them:
 Docs ship in the same PR as the change. Each fact has one home:
 
 - **`CHANGELOG.md`**: an entry under `[Unreleased]` for every meaningful change
-- **`README.md`**: public API, behaviour users see, requirements
+- **`README.md`**: what a first run needs, requirements, and the list of the pages in `docs/`. A new feature goes here only if a first run needs it. Links are absolute, since PyPI shows this file
+- **`docs/<page>.md`**: public API, behaviour users see. Links between pages are relative
+- **`CONTRIBUTING.md`**: setup and checks for contributors
 - **Docstrings and comments**: how the code works, and why
 - **`docs/adr/`**: a decision that is hard to reverse, surprising and a real trade-off
 - **`CLAUDE.md`**: only a new command, module or rule that spans modules. Implementation details do not go here

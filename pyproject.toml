@@ -47,7 +47,7 @@ classifiers = [
 [project.urls]
 Homepage = "https://github.com/kulapard/aiohttp-mcp"
 Repository = "https://github.com/kulapard/aiohttp-mcp.git"
-Documentation = "https://github.com/kulapard/aiohttp-mcp#readme"
+Documentation = "https://github.com/kulapard/aiohttp-mcp#documentation"
 
 [tool.hatch.build.targets.wheel]
 packages = ["aiohttp_mcp"]
