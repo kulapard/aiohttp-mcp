@@ -14,7 +14,7 @@ APPROVED = f"Clean.\n\n✅ APPROVED\n\n{MODEL}\n"
 def review(review_id: int, body: str | None = CHANGES, **changes: Any) -> dict[str, Any]:
     return {
         "id": review_id,
-        "user": {"login": "korok-crew[bot]"},
+        "user": {"login": "korok-reviewer[bot]"},
         "commit_id": HEAD,
         "state": "COMMENTED",
         "submitted_at": f"2026-12-26T10:00:0{review_id}Z",

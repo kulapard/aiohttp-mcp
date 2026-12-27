@@ -3,10 +3,10 @@
 ``.sandcastle/main.mts`` runs it before it looks for a new issue. Prints ``{"number", "branch", "head", "review"}`` of
 the oldest such pull request as JSON, or ``null``.
 
-The verdict is the last line of a review by ``korok-crew[bot]``, before the line that names the model. Only the latest
-verdict on the current head counts. A head Sandcastle has answered without a commit is not taken again: its comment
-makes the reviewer review the same head once more, under a new ID, so that the ID of the review would not end the loop.
-A draft waits for the maintainer and is skipped.
+The verdict is the last line of a review by ``korok-reviewer[bot]``, before the line that names the model. Only the
+latest verdict on the current head counts. A head Sandcastle has answered without a commit is not taken again: its
+comment makes the reviewer review the same head once more, under a new ID, so that the ID of the review would not end
+the loop. A draft waits for the maintainer and is skipped.
 
 Usage: ``uv run scripts/revision.py``
 """
@@ -17,7 +17,7 @@ import subprocess
 import sys
 from typing import Any
 
-REVIEWER = "korok-crew[bot]"
+REVIEWER = "korok-reviewer[bot]"
 BRANCHES = "sandcastle/"
 CHANGES_REQUESTED = "🔄 CHANGES REQUESTED"
 VERDICTS = frozenset({"✅ APPROVED", CHANGES_REQUESTED, "⏸ INCONCLUSIVE", "🛑 MAINTAINER DECISION REQUIRED"})
