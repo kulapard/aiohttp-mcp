@@ -50,7 +50,7 @@ Streamable HTTP is the only transport. `transport_mode`, `TransportMode`, `AppBu
 | `add_resource()` and `add_prompt()` with a FastMCP object | `add_resource(fn, uri, **kwargs)` and `add_prompt(fn, **kwargs)`, with the function |
 
 - `AiohttpMCP` takes only `name`, `instructions` and `debug` by position. A call with four or more positional arguments raises `TypeError`.
-- `AiohttpMCP.call_tool()` returns a dict with `content` and, for a tool with an output schema, `structuredContent`.
+- `AiohttpMCP.call_tool()` returns a `CallToolResult` with `content` and, for a tool with an output schema, `structuredContent`, instead of the content blocks alone.
 
 ## Registration
 
