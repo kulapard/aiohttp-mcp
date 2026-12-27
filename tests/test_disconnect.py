@@ -228,7 +228,7 @@ async def test_shutdown_cancels_a_request_whose_client_is_connected(
 
 
 async def test_shielded_work_of_a_cancelled_request_finishes(caplog: pytest.LogCaptureFixture) -> None:
-    """The README's pattern for work that must finish: the tool is cancelled, the shielded work is not."""
+    """The pattern of docs/protocol.md for work that must finish: the tool is cancelled, the shielded work is not."""
     tool, saved = Tool(), asyncio.Event()
     mcp = AiohttpMCP()
     background_tasks: set[asyncio.Task[str]] = set()
@@ -243,7 +243,7 @@ async def test_shielded_work_of_a_cancelled_request_finishes(caplog: pytest.LogC
         """Save, even if the client goes away"""
         tool.entered.set()
         try:
-            # README, Cancellation
+            # docs/protocol.md, Cancellation
             save = asyncio.create_task(save_order("book"))
             background_tasks.add(save)
             save.add_done_callback(background_tasks.discard)
