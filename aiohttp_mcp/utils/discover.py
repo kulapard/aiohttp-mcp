@@ -8,7 +8,7 @@ logger = logging.getLogger(__name__)
 
 
 def discover_modules(package_names: list[str] | None = None) -> None:
-    """Discover and import all modules in the specified packages."""
+    """Discover and import the specified modules, and all modules in the specified packages."""
     logger.debug("Discovering modules")
 
     if package_names is None:
@@ -41,15 +41,16 @@ def _find_project_packages() -> list[str]:
 
 
 def _import_package_modules(package_name: str) -> None:
-    """Import all modules in a package and its subpackages."""
+    """Import a package with all modules in it and its subpackages, or a plain module."""
     try:
         logger.debug("Importing package %r", package_name)
 
         # Import the package
         package = importlib.import_module(package_name)
 
-        # Walk through all modules/subpackages in the package
-        for _, module_name, _ in pkgutil.walk_packages(package.__path__, package.__name__ + "."):
+        # Walk through all modules/subpackages in the package. A plain module has no `__path__`, and gets an
+        # empty one: `None` would walk every module on `sys.path`
+        for _, module_name, _ in pkgutil.walk_packages(getattr(package, "__path__", ()), package.__name__ + "."):
             logger.debug("Importing module %r", module_name)
             try:
                 # Import the module
