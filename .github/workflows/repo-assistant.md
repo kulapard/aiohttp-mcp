@@ -65,9 +65,12 @@ steps:
       mkdir -p "$out"
       gh issue list --state open --limit 200 --json number,title,author,createdAt,labels > "$out/issues.json"
       gh pr list --app github-actions --state all --limit 200 --json number,title,body,state,isCrossRepository > "$out/prs.json"
+      # Task 3 looks at one file per run, in turn: a run does not remember what an earlier one looked at
+      mapfile -t files < <(git ls-files 'aiohttp_mcp/*.py' 'docs/*.md' ':!:*/__init__.py' ':!:docs/adr' ':!:docs/agents')
+      audit_file=${files[GITHUB_RUN_NUMBER % ${#files[@]}]}
       # New: by a person, with no label of a triage state, a priority or another agent yet. Oldest first, at most 5 per run
       # Fixes: approved by the maintainer, and not assigned to another agent
-      jq -n --slurpfile issues "$out/issues.json" --slurpfile prs "$out/prs.json" '
+      jq -n --arg audit_file "$audit_file" --slurpfile issues "$out/issues.json" --slurpfile prs "$out/prs.json" '
         def names: [.labels[].name];
         def any_of($l): any(names[]; IN($l[]));
         # Anyone can write the marker into a body, so the author and the branch have to match too
@@ -86,7 +89,8 @@ steps:
               | {number, title}],
             own_open_prs: [$open[] | {number, title}],
             own_rejected_prs: [$own[] | select(.state == "CLOSED") | {number, title}],
-            may_open_pr: (($open | length) < 3)
+            may_open_pr: (($open | length) < 3),
+            audit_file: $audit_file
           }' | tee "$out/queue.json"
 ---
 
@@ -119,7 +123,9 @@ Write a test that fails because of the bug, then the smallest fix that makes it 
 
 ## Task 3: propose one improvement
 
-Only if task 2 gives no pull request. Look at one module or one page of `docs/` and pick one of:
+Do this whenever `may_open_pr` is true and task 2 gives no pull request, also when the rest of the queue is empty.
+
+Read `audit_file` in full. For a module, read its tests too; for a page of `docs/`, the code it describes. Then check at least one concrete suspicion by running code: a test in a new file, or an example of the page, with `uv run`. Look for one of:
 
 - a defect you can show with a failing test
 - documentation or an example that contradicts the code
@@ -128,7 +134,7 @@ Only if task 2 gives no pull request. Look at one module or one page of `docs/` 
 
 Before you start, read the pull requests in `own_rejected_prs`, with their comments, and issues #239 and #175. Do not propose again what was rejected, parked or planned there, or what an open issue or pull request covers.
 
-No new features, public API changes, dependencies or style-only edits. If nothing is clearly worth a review, propose nothing.
+No new features, public API changes, dependencies or style-only edits. If nothing is clearly worth a review, propose nothing: a run without a pull request is a good result, a run that did not look is not.
 
 ## Pull requests
 
@@ -139,4 +145,4 @@ No new features, public API changes, dependencies or style-only edits. If nothin
 
 ## Finish
 
-Use only the configured safe outputs to write to GitHub. If no task gave a result, call `noop` with one sentence on what you checked. If a missing tool or missing data stopped you, call `report_incomplete`.
+Use only the configured safe outputs to write to GitHub. If no task gave a result, call `noop` and say what you checked: for task 3 the file, the suspicion, the command you ran and its result. If a missing tool or missing data stopped you, call `report_incomplete`.
