@@ -142,6 +142,24 @@ def test_subapp_imports_the_given_packages(test_project: Path, monkeypatch: Monk
     assert "package1" not in sys.modules
 
 
+@pytest.mark.parametrize(
+    ("settings", "imported"),
+    [
+        pytest.param({}, {"package1", "package2"}, id="default"),
+        pytest.param({"package_names": []}, set(), id="empty"),
+    ],
+)
+def test_subapp_imports_the_packages_next_to_the_main_script_by_default(
+    test_project: Path, monkeypatch: MonkeyPatch, mcp: AiohttpMCP, settings: dict[str, Any], imported: set[str]
+) -> None:
+    monkeypatch.setattr(sys, "argv", [str(test_project / "main.py")])
+    monkeypatch.syspath_prepend(str(test_project))
+
+    setup_mcp_subapp(web.Application(), mcp, **settings)
+
+    assert {"package1", "package2"} & set(sys.modules) == imported
+
+
 async def test_subapp_imports_a_plain_module(
     tmp_path: Path, monkeypatch: MonkeyPatch, mcp: AiohttpMCP, caplog: pytest.LogCaptureFixture
 ) -> None:
