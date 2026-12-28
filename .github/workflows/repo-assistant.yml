@@ -53,7 +53,7 @@ jobs:
             echo "code=$(jq '. != null' "$INPUTS/code.json")"
           } >> "$GITHUB_OUTPUT"
           jq '{new: [.new[].number]}' "$INPUTS/triage.json"
-          jq 'if . then {fix: .fix.number, audit_file, own_open_prs} else "Too many open pull requests" end' "$INPUTS/code.json"
+          jq 'if . then {fixes: [.fixes[].number], audit_file, open_prs} else "Too many open pull requests" end' "$INPUTS/code.json"
       - uses: actions/upload-artifact@v7
         with:
           name: triage-input
@@ -190,7 +190,7 @@ jobs:
             --permission-mode dontAsk
             --strict-mcp-config
             --allowedTools "Edit,Write,Read,Glob,Grep,WebFetch(domain:modelcontextprotocol.io),Bash(uv run:*),Bash(make lint),Bash(make crap),Bash(make mutation),Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git restore:*),Bash(rm:*)"
-            --json-schema '{"type":"object","additionalProperties":false,"required":["open_pull_request","fixes_issue","title","body","summary"],"properties":{"open_pull_request":{"type":"boolean"},"fixes_issue":{"type":"boolean"},"title":{"type":"string"},"body":{"type":"string"},"summary":{"type":"string"}}}'
+            --json-schema '{"type":"object","additionalProperties":false,"required":["open_pull_request","fixes_issue","title","body","summary"],"properties":{"open_pull_request":{"type":"boolean"},"fixes_issue":{"type":["integer","null"]},"title":{"type":"string"},"body":{"type":"string"},"summary":{"type":"string"}}}'
       # The action hides Claude's messages. These are safe to print: the session read only the owner's text
       - name: Show the summary and the denied tool calls
         if: always() && steps.claude.outputs.execution_file != ''
@@ -200,7 +200,7 @@ jobs:
         run: |
           stop="stop-$(openssl rand -hex 16)"
           echo "::stop-commands::$stop" # Claude's text may hold workflow commands
-          jq -r '.summary' <<< "${RESULT:-null}"
+          jq -r '.summary' <<< "${RESULT:-null}" | tee -a "$GITHUB_STEP_SUMMARY"
           jq -r '[.[] | select(.type == "result")] | last // empty
             | "Result: \(.subtype), \(.num_turns) turns",
               (.permission_denials // [] | .[] | "Denied \(.tool_name): \(.tool_input | tostring | .[0:300])")' "$EXECUTION_FILE"

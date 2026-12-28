@@ -33,9 +33,10 @@ TYPES = frozenset({"bug", "enhancement", "documentation", "question"})
 STATES = frozenset({"needs-triage", "needs-info"})
 
 _EDITABLE = re.compile(r"aiohttp_mcp/.+|(tests|examples)/[^/]+\.py|docs/[^/]+\.md|README\.md|CHANGELOG\.md")
-_CODE = re.compile(r"((?<![`\\])`[^`\n]+`(?!`))")  # GitHub makes no links or mentions of it
-_URL = re.compile(r"(?:https?:)?//[^\s)>\]]+|\bwww\.[^\s)>\]]+", re.IGNORECASE)
-_TRUSTED_URL = re.compile(r"https://(github\.com/kulapard/aiohttp-mcp|modelcontextprotocol\.io)(/|$)")
+_CODE = re.compile(r"`[^`]+`")
+# Outside code: an escape, HTML or an entity, a mention, a URL, a reference to another repository, an unpaired backtick.
+# Without these GitHub makes no link out of the repository, and notifies nobody
+_REFUSED = re.compile(r"[\\<&@`]|//|www\.|\w#\d", re.IGNORECASE)
 
 
 def _labels(issue: dict[str, Any]) -> set[str]:
@@ -78,15 +79,16 @@ def triage_input(issues: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _fix(issues: list[dict[str, Any]], open_prs: list[dict[str, Any]], owner: str) -> dict[str, Any] | None:
-    """The oldest bug the owner approved that no open pull request closes, in the owner's words."""
+def _fixes(issues: list[dict[str, Any]], open_prs: list[dict[str, Any]], owner: str) -> list[dict[str, Any]]:
+    """The bugs the owner approved that no open pull request closes, oldest first, in the owner's words."""
     taken = {reference["number"] for pr in open_prs for reference in pr["closingIssuesReferences"]}
-    for issue in sorted(issues, key=lambda issue: issue["number"]):
-        labels = _labels(issue)
-        approved = issue["state"] == "OPEN" and labels >= {"bug", "ready-for-agent"} and not labels & NOT_TO_FIX
-        if approved and issue["number"] not in taken and (text := _owner_text(issue, owner)):
-            return text
-    return None
+    return [
+        text
+        for issue in sorted(issues, key=lambda issue: issue["number"])
+        if issue["state"] == "OPEN" and issue["number"] not in taken
+        if (labels := _labels(issue)) >= {"bug", "ready-for-agent"} and not labels & NOT_TO_FIX
+        if (text := _owner_text(issue, owner))
+    ]
 
 
 def code_input(
@@ -105,9 +107,13 @@ def code_input(
     if sum(pr["state"] == "OPEN" for pr in own) >= MAX_OPEN_PRS:
         return None
     return {
-        "fix": _fix(issues, open_prs, owner),
+        "fixes": _fixes(issues, open_prs, owner),
         "audit_file": audit_file,
-        "own_open_prs": [{"number": pr["number"], "title": pr["title"]} for pr in own if pr["state"] == "OPEN"],
+        "open_prs": [
+            {"number": pr["number"], "title": pr["title"]}
+            for pr in open_prs
+            if pr in own or pr["author"]["login"] == owner
+        ],
         "own_rejected_prs": [
             {
                 "number": pr["number"],
@@ -124,17 +130,14 @@ def code_input(
 
 
 def _comment(text: str) -> str:
-    """``text`` as it may be posted, or nothing: a stranger's issue may have dictated it."""
+    """``text`` if it may be posted, or nothing: a stranger's issue may have dictated it."""
     text = text.strip()
-    if len(text) > MAX_COMMENT or "sk-ant-" in text:
+    # Line by line, as a code span may go on in the next line; "``" pairs in its own way
+    refused = "``" in text or any(_REFUSED.search(_CODE.sub("", line)) for line in text.splitlines())
+    if refused or len(text) > MAX_COMMENT or "sk-ant-" in text:
+        sys.stderr.write(f"Comment not posted: {text!r}\n")
         return ""
-    parts = _CODE.split(text)  # text, code, text, ...
-    if any("<" in part for part in parts[::2]):  # HTML, in which a backtick starts no code
-        return ""
-    if any(not _TRUSTED_URL.match(url) for part in parts[::2] for url in _URL.findall(part)):
-        return ""
-    parts[::2] = [re.sub(r"@(?=\w)", "@\u200b", part) for part in parts[::2]]  # notifies nobody
-    return "".join(parts)
+    return text
 
 
 def triage_actions(given: dict[str, Any], result: dict[str, Any]) -> list[dict[str, Any]]:
@@ -170,10 +173,10 @@ def pull_request(given: dict[str, Any], result: dict[str, Any], run_url: str, pa
     if not title or not result["body"].strip():
         raise ValueError("The pull request has no title or no body")
     closes = ""
-    if result["fixes_issue"]:
-        if given["fix"] is None:
-            raise ValueError("There was no issue to fix")
-        closes = f"\n\nCloses #{given['fix']['number']}"
+    if (fixed := result["fixes_issue"]) is not None:
+        if fixed not in {issue["number"] for issue in given["fixes"]}:
+            raise ValueError(f"Issue {fixed} was not given to fix")
+        closes = f"\n\nCloses #{fixed}"
     footer = f"\n\n---\nOpened by the [Repo Assistant]({run_url}), an automated agent."
     return {"title": title, "body": result["body"].strip() + closes + footer}
 

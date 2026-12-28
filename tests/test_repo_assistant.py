@@ -70,7 +70,7 @@ def test_code_session_reads_only_text_by_the_owner() -> None:
 
     work = code(issues, [rejected])
 
-    assert work["fix"] == {"number": 2, "owner_comments": ["Fix it so"]}
+    assert work["fixes"] == [{"number": 2, "owner_comments": ["Fix it so"]}]
     assert [open_issue["number"] for open_issue in work["open_issues"]] == [2, 3]
     assert work["own_rejected_prs"] == [{"number": 4, "title": "PR 4", "owner_comments": ["No"]}]
     assert "EVIL" not in str(work)
@@ -86,15 +86,27 @@ def test_code_session_reads_only_text_by_the_owner() -> None:
     ],
 )
 def test_no_fix_without_approval(candidate: dict[str, Any]) -> None:
-    assert code([candidate], [])["fix"] is None
+    assert code([candidate], [])["fixes"] == []
 
 
 def test_no_fix_for_an_issue_an_open_pull_request_closes() -> None:
     approved = issue(1, "bug", "ready-for-agent")
     closing = {"author": {"login": "someone"}, "closingIssuesReferences": [{"number": 1}]}
 
-    assert code([approved], [pr(2, **closing)])["fix"] is None
-    assert code([approved], [pr(2, state="CLOSED", **closing)])["fix"] is not None
+    assert code([approved], [pr(2, **closing)])["fixes"] == []
+    assert code([approved], [pr(2, state="CLOSED", **closing)])["fixes"] != []
+
+
+def test_every_approved_bug_is_offered_so_that_one_cannot_block_the_rest() -> None:
+    approved = [issue(number, "bug", "ready-for-agent") for number in (3, 1)]
+
+    assert [fix["number"] for fix in code(approved, [])["fixes"]] == [1, 3]
+
+
+def test_open_pull_requests_are_its_own_and_the_owners() -> None:
+    prs = [pr(1), pr(2, author={"login": OWNER}), pr(3, author={"login": "stranger"}), pr(4, state="MERGED")]
+
+    assert [known["number"] for known in code([], prs)["open_prs"]] == [1, 2]
 
 
 @pytest.mark.parametrize(
@@ -149,17 +161,18 @@ def test_triage_refuses_what_it_did_not_ask_for(answers: list[dict[str, Any]]) -
     ("text", "posted"),
     [
         (" Same as #1. ", "Same as #1."),
-        ("`http://[::1]` and `@mcp.tool` in `origin.py:22`", "`http://[::1]` and `@mcp.tool` in `origin.py:22`"),
-        (
-            "See https://github.com/kulapard/aiohttp-mcp/issues/1",
-            "See https://github.com/kulapard/aiohttp-mcp/issues/1",
-        ),
-        ("Ask @someone", "Ask @\u200bsomeone"),
-        ("[docs](https://evil.example)", ""),
+        ("`http://[::1]` and\n`@mcp.tool` in `origin.py:22`", "`http://[::1]` and\n`@mcp.tool` in `origin.py:22`"),
+        ("Ask @someone", ""),
+        ("Ask &#64;someone", ""),
+        ("https://evil.example", ""),
         ("[docs](//evil.example)", ""),
-        ("www.evil.example", ""),
-        ("https://github.com/kulapard/aiohttp-mcp.evil.example", ""),
-        ("\\` https://evil.example `", ""),
+        (r"[docs](https:\/\/evil.example)", ""),
+        ("[docs](https&#58;&#47;&#47;evil.example)", ""),
+        ("WWW.evil.example", ""),
+        ("evil/repo#1", ""),
+        (r"\` https://evil.example `", ""),
+        ("`a\nb` https://evil.example `c\nd`", ""),
+        ("`` ` `` https://evil.example `` ` ``", ""),
         ('<b title="`">https://evil.example</b>`', ""),
         ("token sk-ant-oat01-x", ""),
         ("x" * 1501, ""),
@@ -171,8 +184,8 @@ def test_comment(text: str, posted: str) -> None:
     assert action["comment"] == posted
 
 
-CHANGE = {"title": "Fix\nit", "body": "Text\n", "fixes_issue": True}
-FIX = {"fix": {"number": 7}}
+CHANGE = {"title": "Fix\nit", "body": "Text\n", "fixes_issue": 7}
+FIX = {"fixes": [{"number": 6}, {"number": 7}]}
 
 
 def test_pull_request() -> None:
@@ -209,7 +222,7 @@ def test_pull_request_refuses_other_files(path: str) -> None:
         (FIX, CHANGE, []),
         (FIX, CHANGE | {"title": " "}, ["README.md"]),
         (FIX, CHANGE | {"body": ""}, ["README.md"]),
-        ({"fix": None}, CHANGE, ["README.md"]),
+        ({"fixes": [{"number": 6}]}, CHANGE, ["README.md"]),
     ],
 )
 def test_pull_request_refuses_an_incomplete_change(
