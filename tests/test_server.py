@@ -54,8 +54,8 @@ def _result(response: JSONRPCResponse | JSONRPCError) -> dict[str, Any]:
     return response.result
 
 
-# What an exception may hold that a client must not get
 MODERN = "2026-07-28"
+# What an exception may hold that a client must not get
 SECRET = "postgres://app:secret@db.internal/main"
 
 
