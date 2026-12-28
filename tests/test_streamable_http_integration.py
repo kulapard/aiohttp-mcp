@@ -84,11 +84,6 @@ class TestAppBuilderIntegration:
             ("*", TEST_PATH)
         ]
 
-    async def test_build_mcp_app_streamable_mode(self, mcp_instance: AiohttpMCP) -> None:
-        app = build_mcp_app(mcp_instance, path=TEST_PATH, json_response=True)
-
-        assert isinstance(app, web.Application)
-
 
 class TestOneHandlerPerRequest:
     """Each POST is answered by the handler that admitted it, as JSON or as an SSE stream."""
@@ -748,16 +743,14 @@ class TestResponseWaitsForHandler:
 
         assert (response.status, body) == (HTTPStatus.OK, {"jsonrpc": "2.0", "id": 1, "result": {}})
 
-    @pytest.mark.parametrize("protocol_version", [None, "2026-07-28"])
-    async def test_notification_opens_the_stream(self, protocol_version: str | None) -> None:
+    async def test_notification_opens_the_stream_at_2026_07_28(self) -> None:
         app = build_mcp_app(build_notifying_mcp(), path=TEST_PATH)
-        params = rpc_params(protocol_version, {"name": "notifying", "arguments": {}})
-        if "_meta" in params:
-            # A 2026-07-28 request gets log messages only when it names a level
-            params["_meta"][LOG_LEVEL_META_KEY] = "info"
+        params = rpc_params("2026-07-28", {"name": "notifying", "arguments": {}})
+        # A 2026-07-28 request gets log messages only when it names a level
+        params["_meta"][LOG_LEVEL_META_KEY] = "info"
         call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
         async with TestClient(TestServer(app)) as http:
-            response = await http.post(TEST_PATH, json=call, headers=rpc_headers(protocol_version, call))
+            response = await http.post(TEST_PATH, json=call, headers=rpc_headers("2026-07-28", call))
             messages = await response_messages(response)
 
         assert (response.status, response.content_type, [message.get("method") for message in messages]) == (

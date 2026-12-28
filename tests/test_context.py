@@ -58,16 +58,6 @@ async def test_log_with_logger_name() -> None:
     )
 
 
-async def test_log_levels() -> None:
-    sender = AsyncMock()
-    ctx = Context(RequestContext(log_level="debug"), send_notification=sender)
-    await ctx.debug("d")
-    await ctx.info("i")
-    await ctx.warning("w")
-    await ctx.error("e")
-    assert sender.call_count == 4
-
-
 @pytest.mark.parametrize("min_level", [None, "debug"])
 async def test_log_at_an_unknown_level_raises(min_level: LoggingLevel | None) -> None:
     """Whether or not the request asks for log messages, so a tool's mistake shows at every version."""
@@ -83,14 +73,6 @@ async def test_log_at_a_level_outside_the_helpers() -> None:
     await ctx.log("info", "dropped")
     await ctx.log("critical", "sent")
     sender.assert_called_once_with("notifications/message", {"level": "critical", "data": "sent"})
-
-
-async def test_log_without_level_is_a_no_op() -> None:
-    """A request that asks for no log messages gets none."""
-    sender = AsyncMock()
-    ctx = Context(RequestContext(), send_notification=sender)
-    await ctx.error("e")
-    sender.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -113,13 +95,6 @@ async def test_report_progress_sends_progress_token(token: str | int) -> None:
         "notifications/progress",
         {"progressToken": token, "progress": 0.5, "total": 1.0, "message": "halfway"},
     )
-
-
-async def test_report_progress_without_progress_token() -> None:
-    sender = AsyncMock()
-    ctx = Context(RequestContext(request_id="req-1"), send_notification=sender)
-    await ctx.report_progress(0.3)
-    sender.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

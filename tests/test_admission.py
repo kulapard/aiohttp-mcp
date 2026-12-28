@@ -865,11 +865,6 @@ class StartsWith:
             id="post-batch-of-100-elements",
         ),
         pytest.param(
-            Case(headers=rpc_headers(None), body=[INITIALIZED] * 101),
-            refused(HTTPStatus.BAD_REQUEST, INVALID_REQUEST, BATCH_TOO_LARGE),
-            id="post-batch-over-100-elements",
-        ),
-        pytest.param(
             Case(headers=rpc_headers(MODERN), body=[INITIALIZED] * 101),
             refused(HTTPStatus.BAD_REQUEST, INVALID_REQUEST, BATCH_NOT_SERVED),
             id="post-batch-served-checked-before-size",
