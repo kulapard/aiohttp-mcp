@@ -688,10 +688,13 @@ class TestResponseWaitsForHandler:
             method_not_found("no/such/method"),
         )
 
-    @pytest.mark.parametrize("protocol_version", [None, "2025-06-18", "2025-11-25"])
-    async def test_legacy_unknown_method_gets_200(self, protocol_version: str | None) -> None:
-        """Legacy revisions tie no HTTP status to a JSON-RPC error code."""
-        app = build_mcp_app(AiohttpMCP(), path=TEST_PATH)
+    @pytest.mark.parametrize(
+        ("protocol_version", "json_response"),
+        [(None, False), ("2025-06-18", False), ("2025-11-25", False), ("2025-11-25", True)],
+    )
+    async def test_legacy_unknown_method_gets_200(self, protocol_version: str | None, json_response: bool) -> None:
+        """Legacy revisions tie no HTTP status to a JSON-RPC error code. Each response mode sets the status itself."""
+        app = build_mcp_app(AiohttpMCP(), path=TEST_PATH, json_response=json_response)
         async with TestClient(TestServer(app)) as http:
             response = await http.post(
                 TEST_PATH,

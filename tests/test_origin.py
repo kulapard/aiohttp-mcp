@@ -67,6 +67,8 @@ async def post(app: web.Application, headers: dict[str, str], body: str = PING) 
         # One of each decision: which values pass is a row of test_origin_check
         pytest.param([LISTED], {"Origin": LISTED}, True, id="list-listed"),
         pytest.param([LISTED], {"Origin": "http://localhost:6274"}, False, id="list-not-listed"),
+        # An empty list is not the default: no entry point may take it for None
+        pytest.param([], {"Origin": "http://localhost"}, False, id="empty-list"),
     ],
 )
 async def test_origin_check_at_every_entry_point(
@@ -85,14 +87,21 @@ async def test_origin_check_at_every_entry_point(
         assert (status, json.loads(text)) == (HTTPStatus.FORBIDDEN, FORBIDDEN_BODY)
 
 
-@pytest.mark.parametrize("first_allowed", [True, False], ids=["allowed-first", "allowed-last"])
-async def test_several_origin_headers_get_403(first_allowed: bool) -> None:
+@pytest.mark.parametrize(
+    ("allowed_origins", "origins"),
+    [
+        pytest.param(None, ["http://localhost", FOREIGN], id="default"),
+        pytest.param([LISTED], [LISTED, FOREIGN], id="listed-first"),
+        pytest.param([LISTED], [FOREIGN, LISTED], id="listed-last"),
+        pytest.param(["*"], [LISTED, FOREIGN], id="any"),
+    ],
+)
+async def test_several_origin_headers_get_403(allowed_origins: list[str] | None, origins: list[str]) -> None:
     """RFC 6454, 7.3 allows one Origin field: several are malformed and refused, whichever comes first."""
-    origins = [LISTED, FOREIGN] if first_allowed else [FOREIGN, LISTED]
     headers = CIMultiDict(rpc_headers(None))
     for origin in origins:
         headers.add("Origin", origin)
-    async with TestClient(TestServer(standalone([LISTED]))) as http:
+    async with TestClient(TestServer(standalone(allowed_origins))) as http:
         response = await http.post(PATH, data=PING, headers=headers)
         assert (response.status, await response.json()) == (HTTPStatus.FORBIDDEN, FORBIDDEN_BODY)
 
