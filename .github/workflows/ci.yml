@@ -9,6 +9,8 @@ on:
   schedule:
     # Run every Monday at 9:00 AM UTC
     - cron: '0 9 * * 1'
+  # On a branch that deletes or weakens tests: it runs every mutant, which a PR does not
+  workflow_dispatch:
 
 # one running workflow per branch, others will wait
 concurrency: ${{ github.ref }}
@@ -113,7 +115,7 @@ jobs:
         run: make test-floors
 
   # A PR checks the functions it changes, master every function of the package: a PR can weaken a test
-  # without touching the code, and that shows only there (#260)
+  # without touching the code, and that shows only there (#260), or in a run started by hand on its branch
   mutation:
     runs-on: ubuntu-latest
     needs:
