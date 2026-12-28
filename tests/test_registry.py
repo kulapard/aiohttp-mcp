@@ -11,6 +11,7 @@ from aiohttp_mcp.protocol.contract import ArgModelBase
 from aiohttp_mcp.protocol.func_metadata import InvalidSignature
 from aiohttp_mcp.protocol.models import (
     Annotations,
+    TextContent,
     TextResourceContents,
     ToolAnnotations,
 )
@@ -204,6 +205,17 @@ async def test_register_duplicate_prompt_warns(registry: Registry, caplog: pytes
     with caplog.at_level(logging.WARNING):
         registry.register_prompt(prompt_fn, name="dup")
     assert "already registered" in caplog.text
+
+
+async def test_prompt_with_context_fallback(registry: Registry) -> None:
+    async def ctx_prompt(ctx: Context) -> str:
+        return "has-context"
+
+    registry.register_prompt(ctx_prompt)
+    result = await registry.get_prompt("ctx_prompt")
+    content = result.messages[0].content
+    assert isinstance(content, TextContent)
+    assert content.text == "has-context"
 
 
 def _all_kinds(b: str, *args: str, c: str = "c", d: str, ctx: Context, **kwargs: str) -> str:
