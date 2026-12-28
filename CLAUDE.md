@@ -52,6 +52,7 @@ Around them:
 
 ## Testing
 
+- Before you write a test, look for the one that checks the same behaviour, and add a row to it. Parametrize by version, response mode or kind (tool, resource, prompt) only where the code tells them apart; for each kind of result one test runs at every version (ADR 0005).
 - An admission rule is a table row in `tests/test_admission.py`, not a transport test. HTTP tests keep one test per kind of decision, to check the wiring.
 - Build the headers of raw requests with `rpc_headers(version, message)` from `tests/utils.py`.
 - `tests/test_mcp_client_interop.py` drives the server with the official client over real HTTP.
