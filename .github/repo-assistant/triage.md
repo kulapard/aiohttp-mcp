@@ -11,7 +11,7 @@ For each issue in `new`:
 1. Look for the same problem in `all`, and check the claim against the code and `docs/`.
 2. `type`: `bug`, `enhancement`, `documentation` or `question`.
 3. `state`: `needs-info` if facts that only the reporter has are missing, otherwise `needs-triage`.
-4. `duplicate_of`: the number of the earlier issue with the same problem, or null.
-5. `comment`: empty, unless one of these helps: the exact question for `needs-info`, the earlier issue for a duplicate, or the cause of a bug as `file:line`. You cannot run code, so do not say that you reproduced it. No thanks, and no restating of the issue. At most 1500 characters. Outside `inline code`, no URLs, HTML, `@`, `&` or backslashes, and no fenced code blocks: a comment that breaks this is not posted. Refer to an issue as `#1`, without the backticks.
+4. `duplicate_of`: the number of the earlier issue with the same problem, or null. The comment names it by itself.
+5. `comment`: empty, unless one of these helps: the exact question for `needs-info`, or the cause of a bug as `file:line`. You cannot run code, so do not say that you reproduced it. No thanks, and no restating of the issue. At most 1500 characters of plain text: it is shown in a code block, so Markdown does nothing there.
 
 If an issue describes a security vulnerability, use `needs-triage`, a null `type` and an empty comment: do not confirm it in public.

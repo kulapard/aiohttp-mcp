@@ -138,7 +138,7 @@ def answer(**fields: Any) -> dict[str, Any]:
 def test_triage_labels(fields: dict[str, Any], labels: list[str]) -> None:
     actions = repo_assistant.triage_actions(GIVEN, {"issues": [answer(**fields)]})
 
-    assert actions == [{"number": 2, "labels": labels, "comment": ""}]
+    assert [(action["number"], action["labels"]) for action in actions] == [(2, labels)]
 
 
 @pytest.mark.parametrize(
@@ -157,31 +157,39 @@ def test_triage_refuses_what_it_did_not_ask_for(answers: list[dict[str, Any]]) -
         repo_assistant.triage_actions(GIVEN, {"issues": answers})
 
 
-@pytest.mark.parametrize(
-    ("text", "posted"),
-    [
-        (" Same as #1. ", "Same as #1."),
-        ("`http://[::1]` and\n`@mcp.tool` in `origin.py:22`", "`http://[::1]` and\n`@mcp.tool` in `origin.py:22`"),
-        ("Ask @someone", ""),
-        ("Ask &#64;someone", ""),
-        ("https://evil.example", ""),
-        ("[docs](//evil.example)", ""),
-        (r"[docs](https:\/\/evil.example)", ""),
-        ("[docs](https&#58;&#47;&#47;evil.example)", ""),
-        ("WWW.evil.example", ""),
-        ("evil/repo#1", ""),
-        (r"\` https://evil.example `", ""),
-        ("`a\nb` https://evil.example `c\nd`", ""),
-        ("`` ` `` https://evil.example `` ` ``", ""),
-        ('<b title="`">https://evil.example</b>`', ""),
-        ("token sk-ant-oat01-x", ""),
-        ("x" * 1501, ""),
-    ],
-)
-def test_comment(text: str, posted: str) -> None:
-    [action] = repo_assistant.triage_actions(GIVEN, {"issues": [answer(comment=text)]})
+def comment_for(text: str, duplicate_of: int | None = None) -> str:
+    answers = [answer(comment=text, duplicate_of=duplicate_of)]
+    [action] = repo_assistant.triage_actions(GIVEN, {"issues": answers})
+    assert isinstance(action["comment"], str)
+    return action["comment"]
 
-    assert action["comment"] == posted
+
+def test_comment_is_a_code_block() -> None:
+    lines = comment_for(" Which version?\n\n" + "word " * 30).split("\n")
+
+    assert lines[:5] == ["Repo Assistant, an automated agent:", "", "```text", "Which version?", ""]
+    assert lines[-1] == "```"
+    assert max(map(len, lines)) <= 90
+
+
+@pytest.mark.parametrize("text", ["```\n@someone", "a\n`````\nhttps://evil.example\n```", "x\r```\r@someone"])
+def test_comment_cannot_close_its_code_block(text: str) -> None:
+    _, _, opening, *inside, closing = comment_for(text).split("\n")
+
+    assert opening == f"{closing}text"
+    assert closing not in "\n".join(inside)
+    assert "\r" not in "".join(inside)
+
+
+def test_comment_names_the_earlier_issue() -> None:
+    assert comment_for("", duplicate_of=1) == "Possible duplicate of #1."
+    assert comment_for("See", duplicate_of=1).startswith("Possible duplicate of #1.\n\nRepo Assistant")
+
+
+@pytest.mark.parametrize("text", ["", "token sk-ant-oat01-x", "x" * 1501])
+def test_no_comment(text: str, capsys: pytest.CaptureFixture[str]) -> None:
+    assert comment_for(text) == ""
+    assert "sk-ant" not in capsys.readouterr().err
 
 
 CHANGE = {"title": "Fix\nit", "body": "Text\n", "fixes_issue": 7}

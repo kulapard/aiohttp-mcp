@@ -15,6 +15,7 @@ import json
 import re
 import subprocess
 import sys
+import textwrap
 from pathlib import Path
 from typing import Any
 
@@ -33,10 +34,6 @@ TYPES = frozenset({"bug", "enhancement", "documentation", "question"})
 STATES = frozenset({"needs-triage", "needs-info"})
 
 _EDITABLE = re.compile(r"aiohttp_mcp/.+|(tests|examples)/[^/]+\.py|docs/[^/]+\.md|README\.md|CHANGELOG\.md")
-_CODE = re.compile(r"`[^`]+`")
-# Outside code: an escape, HTML or an entity, a mention, a URL, a reference to another repository, an unpaired backtick.
-# Without these GitHub makes no link out of the repository, and notifies nobody
-_REFUSED = re.compile(r"[\\<&@`]|//|www\.|\w#\d", re.IGNORECASE)
 
 
 def _labels(issue: dict[str, Any]) -> set[str]:
@@ -129,15 +126,21 @@ def code_input(
     }
 
 
-def _comment(text: str) -> str:
-    """``text`` if it may be posted, or nothing: a stranger's issue may have dictated it."""
+def _comment(text: str, duplicate_of: int | None) -> str:
+    """The comment to post, or nothing. A stranger's issue may have dictated ``text``.
+
+    So it goes into a code block, where GitHub makes no links and notifies nobody, whatever the text is.
+    """
+    parts = [] if duplicate_of is None else [f"Possible duplicate of #{duplicate_of}."]
     text = text.strip()
-    # Line by line, as a code span may go on in the next line; "``" pairs in its own way
-    refused = "``" in text or any(_REFUSED.search(_CODE.sub("", line)) for line in text.splitlines())
-    if refused or len(text) > MAX_COMMENT or "sk-ant-" in text:
-        sys.stderr.write(f"Comment not posted: {text!r}\n")
-        return ""
-    return text
+    if len(text) > MAX_COMMENT or "sk-ant-" in text:
+        sys.stderr.write("A comment was not posted: it is too long, or holds a token\n")
+    elif text:
+        # Only a line of at least as many backticks closes the block
+        fence = "`" * max(3, 1 + max(map(len, re.findall("`+", text)), default=0))
+        lines = [part for line in text.splitlines() for part in textwrap.wrap(line, 90) or [""]]
+        parts.append("\n".join(["Repo Assistant, an automated agent:", "", f"{fence}text", *lines, fence]))
+    return "\n\n".join(parts)
 
 
 def triage_actions(given: dict[str, Any], result: dict[str, Any]) -> list[dict[str, Any]]:
@@ -159,7 +162,7 @@ def triage_actions(given: dict[str, Any], result: dict[str, Any]) -> list[dict[s
             labels.append(item["type"])
         if duplicate_of is not None:
             labels.append("duplicate")
-        actions.append({"number": number, "labels": labels, "comment": _comment(item["comment"])})
+        actions.append({"number": number, "labels": labels, "comment": _comment(item["comment"], duplicate_of)})
     return actions
 
 
