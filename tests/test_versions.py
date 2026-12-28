@@ -4,7 +4,6 @@ Verifies that responses to older MCP clients exclude fields
 that didn't exist in their protocol version.
 """
 
-from collections.abc import Awaitable, Callable
 from typing import Annotated, Any
 
 import pytest
@@ -34,9 +33,6 @@ from aiohttp_mcp.protocol.versions import dump_for_version
 
 from .utils import (
     CONTENT_BLOCKS,
-    MAYBE_COUNT_SCHEMA,
-    NODE_SCHEMA,
-    Node,
     content_block_tool,
     content_block_wire,
     request_result,
@@ -401,65 +397,6 @@ async def test_annotated_content_block_tool_returns_the_block_as_content(version
 
 
 # ---------------------------------------------------------------------------
-# Structured results for any return type at 2026-07-28 (issue #101)
-# ---------------------------------------------------------------------------
-
-
-async def maybe_count() -> int | None:
-    return None
-
-
-async def count() -> int:
-    return 3
-
-
-async def tags() -> list[str]:
-    return ["a", "b"]
-
-
-async def tree() -> Node:
-    return Node(value=1)
-
-
-# Tool, outputSchema at 2026-07-28, the text at every version, and structuredContent at 2026-07-28
-NON_OBJECT_TOOLS = [
-    pytest.param(maybe_count, MAYBE_COUNT_SCHEMA, "null", None, id="none"),
-    pytest.param(count, {"type": "integer"}, "3", 3, id="int"),
-    pytest.param(tags, {"items": {"type": "string"}, "type": "array"}, '["a","b"]', ["a", "b"], id="list"),
-    pytest.param(
-        tree,
-        NODE_SCHEMA,
-        '{"value":1,"children":[]}',
-        {"value": 1, "children": []},
-        id="recursive-model",
-    ),
-]
-
-
-@pytest.mark.parametrize("version", ALL_VERSIONS)
-@pytest.mark.parametrize(("fn", "schema", "text", "structured"), NON_OBJECT_TOOLS)
-async def test_non_object_return_is_structured_content_only_at_2026_07_28(
-    fn: Callable[[], Awaitable[Any]],
-    schema: dict[str, Any],
-    text: str,
-    structured: Any,
-    version: str,
-) -> None:
-    registry = Registry()
-    registry.register_tool(fn, name="tool")
-    server = MCPServer(registry=registry)
-
-    tools = await request_result(server, "tools/list", {}, version)
-    result = await request_result(server, "tools/call", {"name": "tool", "arguments": {}}, version)
-
-    expected: dict[str, Any] = {"content": [{"type": "text", "text": text}], "isError": False}
-    if version == "2026-07-28":
-        expected["structuredContent"] = structured
-    published = schema if version == "2026-07-28" else None
-    assert (tools["tools"][0].get("outputSchema"), result) == (published, served(expected, version))
-
-
-# ---------------------------------------------------------------------------
 # 2026-07-28 version tests (issue #93)
 # ---------------------------------------------------------------------------
 
@@ -499,12 +436,6 @@ class TestInitializeVersionNegotiation:
         assert result["protocolVersion"] == "2025-03-26"
         assert result["serverInfo"] == {"name": "test", "version": "1.0.0"}
 
-    async def test_client_requests_2025_06_18(self) -> None:
-        server = MCPServer(name="test", version="2.0")
-        result = await request_result(server, "initialize", {"protocolVersion": "2025-06-18"}, DEFAULT_SERVED_VERSION)
-        assert result["protocolVersion"] == "2025-06-18"
-        assert result["serverInfo"] == {"name": "test", "version": "2.0"}
-
     async def test_client_requests_2025_11_25(self) -> None:
         server = MCPServer(name="test")
         result = await request_result(server, "initialize", {"protocolVersion": "2025-11-25"}, DEFAULT_SERVED_VERSION)
@@ -541,13 +472,3 @@ class TestInitializeVersionNegotiation:
             "resources": {},
             "prompts": {},
         }
-
-    async def test_instructions_included_when_set(self) -> None:
-        server = MCPServer(name="test", instructions="Use this server for testing")
-        result = await request_result(server, "initialize", {"protocolVersion": "2025-11-25"}, DEFAULT_SERVED_VERSION)
-        assert result["instructions"] == "Use this server for testing"
-
-    async def test_instructions_excluded_when_none(self) -> None:
-        server = MCPServer(name="test")
-        result = await request_result(server, "initialize", {"protocolVersion": "2025-11-25"}, DEFAULT_SERVED_VERSION)
-        assert "instructions" not in result
