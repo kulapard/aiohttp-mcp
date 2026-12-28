@@ -81,7 +81,7 @@ dev = [
 only-packages = true
 
 [tool.ty.environment]
-# tests/test_<name>.py imports scripts/<name>.py as <name>: crap, floors, mutation
+# tests/test_<name>.py imports scripts/<name>.py as <name>: crap, floors, mutation, repo_assistant
 extra-paths = ["scripts"]
 
 [tool.ty.rules]
@@ -150,14 +150,14 @@ addopts = """
 asyncio_mode = "auto"
 # Not mutants/tests, the copy mutmut makes
 testpaths = ["tests"]
-# tests/test_<name>.py imports scripts/<name>.py as <name>: crap, floors, mutation
+# tests/test_<name>.py imports scripts/<name>.py as <name>: crap, floors, mutation, repo_assistant
 pythonpath = ["scripts"]
 
 [tool.mutmut]
 source_paths = ["aiohttp_mcp"]
 # Logger calls: the whole call, on however many lines it is written
 do_not_mutate_patterns = ['\blogger\.(debug|info|warning|error|exception|critical)\(']
-# tests/test_crap.py and tests/test_mutation.py import from it
+# tests/test_crap.py, tests/test_mutation.py and tests/test_repo_assistant.py import from it
 also_copy = ["scripts"]
 pytest_add_cli_args = [
     "--no-cov",

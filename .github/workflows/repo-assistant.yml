@@ -1,0 +1,266 @@
+name: Repo Assistant
+
+# Twice a day: triages new issues, and opens one draft pull request at most, for an approved bug or an improvement.
+# It runs on the owner's Claude subscription: CLAUDE_CODE_OAUTH_TOKEN comes from `claude setup-token`.
+#
+# The jobs with that token cannot write to GitHub, and the jobs that can do not have it. In between,
+# scripts/repo_assistant.py checks what Claude returned. It also says who reads what.
+on:
+  schedule:
+    - cron: '53 */12 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: repo-assistant
+  cancel-in-progress: false
+
+env:
+  GH_REPO: ${{ github.repository }}
+  INPUTS: .cache/repo-assistant # ignored by git, and inside the checkout, where Claude may read
+  MODEL: claude-opus-5-6
+
+jobs:
+  queue:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    outputs:
+      triage: ${{ steps.queue.outputs.triage }}
+      code: ${{ steps.queue.outputs.code }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Collect the work of this run
+        id: queue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$INPUTS"
+          gh issue list --state all --limit 1000 \
+            --json number,title,body,state,author,labels,comments > "$RUNNER_TEMP/issues.json"
+          gh pr list --state all --limit 500 \
+            --json number,title,state,author,headRefName,isCrossRepository,closingIssuesReferences,comments > "$RUNNER_TEMP/prs.json"
+          python3 scripts/repo_assistant.py queue "$GITHUB_REPOSITORY_OWNER" "$GITHUB_RUN_NUMBER" \
+            "$RUNNER_TEMP/issues.json" "$RUNNER_TEMP/prs.json" "$INPUTS"
+          {
+            echo "triage=$(jq '.new | length > 0' "$INPUTS/triage.json")"
+            echo "code=$(jq '. != null' "$INPUTS/code.json")"
+          } >> "$GITHUB_OUTPUT"
+          jq '{new: [.new[].number]}' "$INPUTS/triage.json"
+          jq 'if . then {fix: .fix.number, audit_file, own_open_prs} else "Too many open pull requests" end' "$INPUTS/code.json"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: triage-input
+          path: ${{ env.INPUTS }}/triage.json
+          include-hidden-files: true
+      - uses: actions/upload-artifact@v7
+        with:
+          name: code-input
+          path: ${{ env.INPUTS }}/code.json
+          include-hidden-files: true
+
+  # Reads text by anyone: no shell, no network, no file outside the checkout
+  triage:
+    needs: queue
+    if: needs.queue.outputs.triage == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      result: ${{ steps.claude.outputs.structured_output }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: triage-input
+          path: ${{ env.INPUTS }}
+      - name: Run Claude
+        id: claude
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          prompt: Read .github/repo-assistant/triage.md and do what it says.
+          claude_args: >-
+            --model ${{ env.MODEL }}
+            --max-turns 60
+            --permission-mode dontAsk
+            --restricted
+            --strict-mcp-config
+            --tools "Read,Glob,Grep"
+            --json-schema '{"type":"object","additionalProperties":false,"required":["issues"],"properties":{"issues":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["number","type","state","duplicate_of","comment"],"properties":{"number":{"type":"integer"},"type":{"enum":["bug","enhancement","documentation","question",null]},"state":{"enum":["needs-triage","needs-info"]},"duplicate_of":{"type":["integer","null"]},"comment":{"type":"string"}}}}}}'
+
+  apply-triage:
+    needs: triage
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: triage-input
+          path: ${{ env.INPUTS }}
+      - name: Label and comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ needs.triage.outputs.result }}
+        run: |
+          printf '%s' "$RESULT" > "$RUNNER_TEMP/result.json"
+          python3 scripts/repo_assistant.py triage "$INPUTS/triage.json" "$RUNNER_TEMP/result.json" > "$RUNNER_TEMP/actions.json"
+          jq -c '.[]' "$RUNNER_TEMP/actions.json" | while read -r action; do
+            number=$(jq .number <<< "$action")
+            comment=$(jq -r .comment <<< "$action")
+            # First: an issue without labels is new again in the next run, which would repeat the comment
+            gh issue edit "$number" --add-label "$(jq -r '.labels | join(",")' <<< "$action")" < /dev/null
+            if [ -n "$comment" ]; then
+              gh issue comment "$number" --body "$comment" < /dev/null
+            fi
+          done
+
+  # Has a shell: reads only text by the owner
+  code:
+    needs: queue
+    if: needs.queue.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      result: ${{ steps.claude.outputs.structured_output }}
+    env:
+      # Claude's commands have no network and write only to the checkout and a temporary folder
+      UV_NO_SYNC: "1"
+      UV_CACHE_DIR: ${{ github.workspace }}/.cache/uv
+      PRE_COMMIT_HOME: ${{ github.workspace }}/.cache/pre-commit
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # `make mutation` needs the merge base with origin/master
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: false
+          python-version: "3.14"
+      - name: Install dependencies and pre-commit hooks
+        run: |
+          uv sync --all-extras
+          uv run pre-commit install-hooks
+      # CLAUDE_CODE_SUBPROCESS_ENV_SCRUB runs commands in bubblewrap, and without these every command fails (#170).
+      # The action installs them only with allowed_non_write_users
+      - name: Install subprocess isolation dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bubblewrap socat
+          # Ubuntu 24.04 stops bubblewrap from creating user namespaces through AppArmor
+          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+      - uses: actions/download-artifact@v8
+        with:
+          name: code-input
+          path: ${{ env.INPUTS }}
+      - name: Run Claude
+        id: claude
+        uses: anthropics/claude-code-action@v1
+        env:
+          CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1" # keeps the token out of the commands Claude runs
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          prompt: Read .github/repo-assistant/code.md and do what it says.
+          # The file tools run outside bubblewrap: without this they could read the token from /proc
+          settings: '{"permissions":{"blockReadsOutsideWorkingDirectories":true,"blockWritesOutsideWorkingDirectories":true}}'
+          claude_args: >-
+            --model ${{ env.MODEL }}
+            --max-turns 120
+            --permission-mode dontAsk
+            --strict-mcp-config
+            --allowedTools "Edit,Write,Read,Glob,Grep,WebFetch(domain:modelcontextprotocol.io),Bash(uv run:*),Bash(make lint),Bash(make crap),Bash(make mutation),Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git restore:*),Bash(rm:*)"
+            --json-schema '{"type":"object","additionalProperties":false,"required":["open_pull_request","fixes_issue","title","body","summary"],"properties":{"open_pull_request":{"type":"boolean"},"fixes_issue":{"type":"boolean"},"title":{"type":"string"},"body":{"type":"string"},"summary":{"type":"string"}}}'
+      # The action hides Claude's messages. These are safe to print: the session read only the owner's text
+      - name: Show the summary and the denied tool calls
+        if: always() && steps.claude.outputs.execution_file != ''
+        env:
+          EXECUTION_FILE: ${{ steps.claude.outputs.execution_file }}
+          RESULT: ${{ steps.claude.outputs.structured_output }}
+        run: |
+          stop="stop-$(openssl rand -hex 16)"
+          echo "::stop-commands::$stop" # Claude's text may hold workflow commands
+          jq -r '.summary' <<< "${RESULT:-null}"
+          jq -r '[.[] | select(.type == "result")] | last // empty
+            | "Result: \(.subtype), \(.num_turns) turns",
+              (.permission_denials // [] | .[] | "Denied \(.tool_name): \(.tool_input | tostring | .[0:300])")' "$EXECUTION_FILE"
+          echo "::$stop::"
+      - name: Make the patch
+        if: fromJSON(steps.claude.outputs.structured_output || '{}').open_pull_request == true
+        run: |
+          git add --all
+          git diff --cached --binary > "$RUNNER_TEMP/change.patch"
+      - uses: actions/upload-artifact@v7
+        if: fromJSON(steps.claude.outputs.structured_output || '{}').open_pull_request == true
+        with:
+          name: patch
+          path: ${{ runner.temp }}/change.patch
+
+  open-pull-request:
+    needs: code
+    if: fromJSON(needs.code.outputs.result || '{}').open_pull_request == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: code-input
+          path: ${{ env.INPUTS }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: patch
+          path: ${{ env.INPUTS }}
+      - name: Open a draft pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # A pull request opened with github.token starts no CI, a push with a personal token does
+          CI_TRIGGER_TOKEN: ${{ secrets.GH_AW_CI_TRIGGER_TOKEN }}
+          RESULT: ${{ needs.code.outputs.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          BRANCH: repo-assistant/${{ github.run_number }}-${{ github.run_attempt }}
+        run: |
+          push() {
+            PUSH_TOKEN="$1" git -c credential.helper='!f() { echo username=x-access-token; echo "password=$PUSH_TOKEN"; }; f' \
+              push origin "HEAD:refs/heads/$BRANCH"
+          }
+          printf '%s' "$RESULT" > "$RUNNER_TEMP/result.json"
+          cp scripts/repo_assistant.py "$RUNNER_TEMP/check.py" # the check must not be one the patch changed
+          git apply --index "$INPUTS/change.patch"
+          git -c core.quotePath=false diff --cached --no-renames --name-only > "$RUNNER_TEMP/paths.txt"
+          python3 -I "$RUNNER_TEMP/check.py" pull-request "$INPUTS/code.json" "$RUNNER_TEMP/result.json" "$RUN_URL" \
+            "$RUNNER_TEMP/paths.txt" > "$RUNNER_TEMP/pr.json"
+          title=$(jq -r .title "$RUNNER_TEMP/pr.json")
+          jq -r .body "$RUNNER_TEMP/pr.json" > "$RUNNER_TEMP/body.md"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit --quiet --message "$title"
+          push "$GH_TOKEN"
+          gh pr create --draft --head "$BRANCH" --title "$title" --body-file "$RUNNER_TEMP/body.md"
+          git commit --quiet --allow-empty --message "Start CI"
+          push "$CI_TRIGGER_TOKEN"
