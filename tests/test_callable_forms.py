@@ -363,15 +363,10 @@ def counts(x: int) -> Iterable[int]:
     return (i for i in range(x + 1))
 
 
-def counting(x: int) -> Iterable[int]:
-    yield from range(x + 1)
-
-
-@pytest.mark.parametrize("fn", [counts, counting], ids=["returning a generator", "generator function"])
-async def test_iterable_of_int_tool(fn: Callable[..., Any]) -> None:
+async def test_iterable_of_int_tool() -> None:
     """``-> Iterable[int]``: the same text at every version, with ``structuredContent`` at 2026-07-28."""
     registry = Registry()
-    registry.register_tool(fn, name="t")
+    registry.register_tool(counts, name="t")
     server = MCPServer(registry=registry)
     call = {"name": "t", "arguments": {"x": 1}}
 

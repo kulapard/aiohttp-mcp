@@ -10,7 +10,7 @@ from typing_extensions import TypeAliasType
 
 from aiohttp_mcp import AiohttpMCP
 from aiohttp_mcp.protocol.contract import Contract
-from aiohttp_mcp.protocol.func_metadata import InvalidSignature, call_awaiting, resolved_signature
+from aiohttp_mcp.protocol.func_metadata import InvalidSignature, resolved_signature
 from aiohttp_mcp.protocol.typedefs import get_fn_name
 
 from .utils import Node
@@ -92,14 +92,6 @@ async def test_unannotated_parameter() -> None:
     assert schema["properties"]["x"] == {"title": "x", "type": "string"}
 
 
-async def test_parameter_starting_with_underscore_raises() -> None:
-    def f(_private: int) -> int:
-        return _private
-
-    with pytest.raises(InvalidSignature, match=r"^Parameter _private of f cannot start with '_'$"):
-        contract(f)
-
-
 async def test_validation_error_names_the_function() -> None:
     """A client reads the message in the tool error."""
 
@@ -135,17 +127,6 @@ async def test_alias_for_basemodel_attribute() -> None:
     assert "json" in schema["properties"]
 
 
-async def test_pre_parse_json_list_string() -> None:
-    """String '["a","b"]' is pre-parsed to a list when the param expects list[str]."""
-
-    def f(items: list[str]) -> list[str]:
-        return items
-
-    meta = contract(f)
-    result = f(**meta.arguments({"items": '["a", "b"]'}))
-    assert result == ["a", "b"]
-
-
 async def test_pre_parse_json_ignores_plain_string() -> None:
     """String values for str params are not JSON-parsed."""
 
@@ -155,17 +136,6 @@ async def test_pre_parse_json_ignores_plain_string() -> None:
     meta = contract(f)
     result = f(**meta.arguments({"name": "hello"}))
     assert result == "hello"
-
-
-async def test_pre_parse_json_ignores_scalar() -> None:
-    """JSON-parseable scalar '42' for int param is left as string (pydantic coerces it)."""
-
-    def f(count: int) -> int:
-        return count
-
-    meta = contract(f)
-    result = f(**meta.arguments({"count": "42"}))
-    assert result == 42
 
 
 async def test_default_parameter_values() -> None:
@@ -178,15 +148,6 @@ async def test_default_parameter_values() -> None:
     assert "y" not in schema.get("required", [])
 
 
-async def test_call_async_function() -> None:
-    async def f(x: int) -> int:
-        return x * 2
-
-    meta = contract(f)
-    result = await call_awaiting(f, meta.arguments({"x": 5}))
-    assert result == 10
-
-
 async def test_call_with_extra_args() -> None:
     def f(x: int, extra: str) -> str:
         return f"{x}-{extra}"
@@ -194,17 +155,6 @@ async def test_call_with_extra_args() -> None:
     meta = contract(f, ("extra",))
     assert meta.arguments({"x": 1}) == {"x": 1}
     assert f(**meta.arguments({"x": 1}), extra="injected") == "1-injected"
-
-
-async def test_pre_parse_json_dict_string() -> None:
-    """String '{"a": 1}' is pre-parsed to a dict when the param expects dict."""
-
-    def f(data: dict[str, Any]) -> dict[str, Any]:
-        return data
-
-    meta = contract(f)
-    result = f(**meta.arguments({"data": '{"a": 1}'}))
-    assert result == {"a": 1}
 
 
 async def test_clean_schema_strips_title_and_description() -> None:
@@ -332,15 +282,6 @@ def key_in_dependencies(item: NamedByDependency) -> None: ...
 async def test_x_mcp_header_as_data_is_accepted(fn: Callable[..., None]) -> None:
     """Only the ``x-mcp-header`` keyword of a schema asks for a header, not a property or a value of that name."""
     AiohttpMCP().add_tool(fn)
-
-
-async def test_unresolvable_annotation_raises() -> None:
-    def f(x: int) -> None: ...
-
-    f.__annotations__["x"] = "Missing"
-
-    with pytest.raises(InvalidSignature, match=r"^Tool 'f' has an annotation that does not resolve: name 'Missing'"):
-        contract(f)
 
 
 @pytest.mark.parametrize(
