@@ -16,6 +16,10 @@ concurrency:
   group: repo-assistant
   cancel-in-progress: false
 
+defaults:
+  run:
+    shell: bash # with pipefail, unlike the default
+
 env:
   GH_REPO: ${{ github.repository }}
   INPUTS: .cache/repo-assistant # ignored by git, and inside the checkout, where Claude may read

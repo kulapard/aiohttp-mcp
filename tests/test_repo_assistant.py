@@ -186,6 +186,12 @@ def test_comment_names_the_earlier_issue() -> None:
     assert comment_for("See", duplicate_of=1).startswith("Possible duplicate of #1.\n\nRepo Assistant")
 
 
+def test_comment_has_only_characters_the_shell_and_jq_keep() -> None:
+    comment = comment_for("``\0``\n@someone \ud800")
+
+    assert comment.endswith("`````text\n````\n@someone\n`````")
+
+
 @pytest.mark.parametrize("text", ["", "token sk-ant-oat01-x", "x" * 1501])
 def test_no_comment(text: str, capsys: pytest.CaptureFixture[str]) -> None:
     assert comment_for(text) == ""

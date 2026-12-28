@@ -132,7 +132,8 @@ def _comment(text: str, duplicate_of: int | None) -> str:
     So it goes into a code block, where GitHub makes no links and notifies nobody, whatever the text is.
     """
     parts = [] if duplicate_of is None else [f"Possible duplicate of #{duplicate_of}."]
-    text = text.strip()
+    # The shell drops NUL, which may join two runs of backticks, and jq fails on a lone surrogate
+    text = "".join(char for char in text if char.isprintable() or char.isspace()).strip()
     if len(text) > MAX_COMMENT or "sk-ant-" in text:
         sys.stderr.write("A comment was not posted: it is too long, or holds a token\n")
     elif text:
