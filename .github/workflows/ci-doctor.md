@@ -67,7 +67,8 @@ steps:
       # Whole logs: the last lines are often a consequence of the error, not the error.
       # Without timestamps, colours and the frames of progress spinners
       save_log() { # <job id> <file>
-        gh api "$api/jobs/$1/logs" > "$RUNNER_TEMP/job.log" || { echo "The log could not be downloaded" > "$2"; return 0; }
+        # gh refuses a response with colours without the flag
+        gh api --allow-escape-sequences "$api/jobs/$1/logs" > "$RUNNER_TEMP/job.log" || return 1
         tr '\r' '\n' < "$RUNNER_TEMP/job.log" \
           | sed -E -e 's/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z //' -e 's/\x1b\[[0-9;]*[A-Za-z]//g' \
               -e '/^(⠋|⠙|⠹|⠸|⠼|⠴|⠦|⠧|⠇|⠏)/d' > "$2"
@@ -89,7 +90,7 @@ steps:
           | jq -r --slurpfile failed "$out/failed_jobs.json" \
               '. as $job | $failed[0][] | select(.name == $job.name) | "\(.id) \($job.id)"' > "$RUNNER_TEMP/pairs"
         while read -r job passed_job; do
-          save_log "$passed_job" "$out/logs/$job.passed.log"
+          save_log "$passed_job" "$out/logs/$job.passed.log" || echo "The log could not be downloaded" > "$out/logs/$job.passed.log"
         done < "$RUNNER_TEMP/pairs"
       fi
 

@@ -8,6 +8,8 @@ updates:
     cooldown:
       default-days: 7
     open-pull-requests-limit: 10
+    ignore:
+      - dependency-name: "github/gh-aw-actions/*" # pinned to the compiler version by gh aw compile
 
   - package-ecosystem: "uv"
     directory: "/"
