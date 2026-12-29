@@ -51,9 +51,6 @@ jobs:
     permissions:
       contents: read
       id-token: write # Codecov uploads authenticate with OIDC
-    needs:
-      - pre-commit
-      - ty
     strategy:
       matrix:
         python-version: [ '3.11', '3.12', '3.13', '3.14', '3.15' ]
@@ -101,9 +98,6 @@ jobs:
   # The suite on the lowest versions of the direct runtime dependencies that pyproject.toml allows
   test-floors:
     runs-on: ubuntu-latest
-    needs:
-      - pre-commit
-      - ty
     steps:
       - uses: actions/checkout@v7
       - name: Install the latest version of uv
@@ -115,12 +109,14 @@ jobs:
         run: make test-floors
 
   # A PR checks the functions it changes, master every function of the package: a PR can weaken a test
-  # without touching the code, and that shows only there (#260), or in a run started by hand on its branch
+  # without touching the code, and that shows only there (#260), or in a run started by hand on its branch.
+  # Every function takes one machine 10 to 20 minutes, so that run is split; a PR takes about a minute
   mutation:
     runs-on: ubuntu-latest
-    needs:
-      - pre-commit
-      - ty
+    strategy:
+      fail-fast: false # each shard names its own surviving mutants
+      matrix:
+        shard: ${{ fromJSON(github.event_name == 'pull_request' && '["changed"]' || '["1/4", "2/4", "3/4", "4/4"]') }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -134,7 +130,7 @@ jobs:
       - name: Install dependencies
         run: uv sync --all-extras
       - name: Check that the tests notice the mutants
-        run: make ${{ github.event_name == 'pull_request' && 'mutation' || 'mutation-all' }}
+        run: make ${{ matrix.shard == 'changed' && 'mutation' || format('mutation-all SHARD={0}', matrix.shard) }}
 
   # https://github.com/marketplace/actions/alls-green#why
   check: # This job does nothing and is only used for the branch protection
