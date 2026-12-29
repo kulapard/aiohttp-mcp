@@ -10,7 +10,11 @@ a test without touching the code, or changes a constant outside a function, can 
 ``--all`` runs every mutant. A change of ``[tool.mutmut]`` or of the mutmut release runs every mutant too: it can bring
 mutants to functions that did not change.
 
-Usage: ``uv run scripts/mutation.py [--all]``. ``make mutation`` and ``make mutation-all`` remove earlier results first.
+``--all --shard 2/4`` runs the mutants of every fourth function, from the second on, so that CI can split the full run
+into parallel jobs. Each of them also fails on a mutant of a function this script does not find: no job would run it.
+
+Usage: ``uv run scripts/mutation.py [--all [--shard <number>/<count>]]``. ``make mutation`` and ``make mutation-all``
+remove earlier results first.
 """
 
 import argparse
@@ -45,10 +49,18 @@ def outcomes(results: str) -> dict[str, str]:
     return found
 
 
-def verdict(found: dict[str, str], functions: set[str] | None = None) -> tuple[bool, str]:
-    """Whether every mutant, or every mutant of ``functions``, passes, and what to print."""
+def verdict(
+    found: dict[str, str], functions: set[str] | None = None, known: set[str] | None = None
+) -> tuple[bool, str]:
+    """Whether every mutant, or every mutant of ``functions``, passes, and what to print.
+
+    ``known`` are the functions of all shards: a mutant of another one fails the check.
+    """
     if not found:
         return False, "No mutants: mutmut did not get to generate them"
+    lost = [name for name in found if known is not None and name.rpartition("__mutmut_")[0] not in known]
+    if lost:
+        return False, "\n  ".join(["Mutants of functions that are in no shard:", *lost])
     checked = {
         name: outcome
         for name, outcome in found.items()
@@ -100,6 +112,17 @@ def gate(pyproject: str) -> tuple[Any, list[str]]:
     return config["tool"].get("mutmut"), [pin for pin in dev if str(pin).startswith("mutmut")]
 
 
+def shard_of(functions: set[str], shard: str) -> set[str]:
+    """The part of ``functions`` that ``shard`` runs, as ``2/4``: the second of four.
+
+    It takes every fourth function, not a quarter in a row: neighbours are often equally slow to check.
+    """
+    number, _, count = shard.partition("/")
+    if not (number.isdecimal() and count.isdecimal() and 1 <= int(number) <= int(count)):
+        raise SystemExit(f"Not a shard, such as 2/4: {shard!r}")
+    return set(sorted(functions)[int(number) - 1 :: int(count)])
+
+
 def report(line: str) -> None:
     """Write a line now, before the output of mutmut that follows it."""
     sys.stdout.write(line + "\n")
@@ -114,6 +137,14 @@ def git(*args: str) -> str:
     return done.stdout
 
 
+def package_modules() -> dict[str, str]:
+    """The source of each module of the package, by its path from the root."""
+    return {
+        file.relative_to(ROOT).as_posix(): file.read_text(encoding="utf-8")
+        for file in sorted((ROOT / "aiohttp_mcp").rglob("*.py"))
+    }
+
+
 def changed_since_base() -> set[str] | None:
     """The changed functions of the package, or None if every mutant has to run."""
     base = git("merge-base", BASE, "HEAD").strip()
@@ -123,23 +154,32 @@ def changed_since_base() -> set[str] | None:
         return None
     tracked = set(git("ls-tree", "-r", "--name-only", base).splitlines())
     changed: set[str] = set()
-    for file in sorted((ROOT / "aiohttp_mcp").rglob("*.py")):
-        path = file.relative_to(ROOT).as_posix()
+    for path, source in package_modules().items():
         before = git("show", f"{base}:{path}") if path in tracked else ""
-        changed |= changed_functions(path, before, file.read_text(encoding="utf-8"))
+        changed |= changed_functions(path, before, source)
     return changed
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Check that the tests notice the mutants of the changed functions")
     parser.add_argument("--all", action="store_true", help="check every mutant of the package")
-    everything = parser.parse_args().all
+    parser.add_argument("--shard", metavar="NUMBER/COUNT", help="with --all: check only this part of the functions")
+    args = parser.parse_args()
+    if args.shard and not args.all:
+        parser.error("--shard needs --all")
 
-    functions = None if everything else changed_since_base()
-    if functions is not None:
-        report("\n".join([f"Changed functions: {len(functions)}", *sorted(functions)]))
-        if not functions:
-            return 0
+    known: set[str] | None = None
+    functions: set[str] | None = None
+    if args.shard:
+        known = {name for path, source in package_modules().items() for name in functions_of(path, source)}
+        functions = shard_of(known, args.shard)
+        report(f"Shard {args.shard}: {len(functions)} of {len(known)} functions")
+    elif not args.all:
+        functions = changed_since_base()
+        if functions is not None:
+            report("\n".join([f"Changed functions: {len(functions)}", *sorted(functions)]))
+            if not functions:
+                return 0
 
     run = subprocess.run(
         [*MUTMUT, "run", *(f"{name}__mutmut_*" for name in sorted(functions or ()))],
@@ -156,7 +196,7 @@ def main() -> int:
     results = subprocess.run(
         [*MUTMUT, "results", "--all", "true"], cwd=ROOT, check=True, stdout=subprocess.PIPE, encoding="utf-8"
     )
-    passed, message = verdict(outcomes(results.stdout), functions)
+    passed, message = verdict(outcomes(results.stdout), functions, known)
     (sys.stdout if passed else sys.stderr).write(message + "\n")
     return 0 if passed and not failed else 1
 

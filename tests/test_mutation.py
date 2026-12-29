@@ -151,6 +151,20 @@ def test_gate_changes_with_mutmut_only(old: str, new: str, same: bool) -> None:
     assert (mutation.gate(PYPROJECT) == mutation.gate(PYPROJECT.replace(old, new))) is same
 
 
+def test_every_function_is_in_one_shard() -> None:
+    functions = {f"f{number}" for number in range(10)}
+    shards = [mutation.shard_of(functions, f"{number}/4") for number in range(1, 5)]
+
+    assert set().union(*shards) == functions
+    assert sorted(len(shard) for shard in shards) == [2, 2, 3, 3]
+
+
+@pytest.mark.parametrize("shard", ["0/4", "5/4", "1", "1/", "a/4", "1/0"])
+def test_another_shard_is_refused(shard: str) -> None:
+    with pytest.raises(SystemExit, match="Not a shard"):
+        mutation.shard_of({"f"}, shard)
+
+
 def test_a_change_below_a_form_feed_is_seen() -> None:
     before = "# \f\ndef first():\n    return 1\n"
 
@@ -161,6 +175,7 @@ SOURCE = "def first(): ...\n"
 FIRST_PATTERN = "aiohttp_mcp.origin.x_first__mutmut_*"
 KILLED = "aiohttp_mcp.origin.x_first__mutmut_1: killed\n"
 OTHER = "aiohttp_mcp.origin.x_other__mutmut_1: not checked\n"
+SECOND = "aiohttp_mcp.origin.x_second__mutmut_1: not checked\n"
 
 
 @pytest.mark.parametrize(
@@ -179,6 +194,29 @@ OTHER = "aiohttp_mcp.origin.x_other__mutmut_1: not checked\n"
         pytest.param(["--all"], SOURCE, PYPROJECT, (0, ""), KILLED, [], 0, id="all"),
         pytest.param(["--all"], SOURCE, PYPROJECT, (0, ""), OTHER, [], 1, id="all, one not checked"),
         pytest.param(["--all"], SOURCE, PYPROJECT, (0, ""), "", [], 1, id="all, no mutants"),
+        pytest.param(
+            ["--all", "--shard", "1/2"],
+            SOURCE + "def second(): ...",
+            PYPROJECT,
+            (0, ""),
+            KILLED + SECOND,
+            [FIRST_PATTERN],
+            0,
+            id="shard, the other one not checked",
+        ),
+        pytest.param(
+            ["--all", "--shard", "1/1"],
+            SOURCE,
+            PYPROJECT,
+            (0, ""),
+            KILLED + OTHER,
+            [FIRST_PATTERN],
+            1,
+            id="shard, a mutant of an unknown function",
+        ),
+        pytest.param(
+            ["--all", "--shard", "1/1"], SOURCE, PYPROJECT, (0, ""), "", [FIRST_PATTERN], 1, id="shard, no mutants"
+        ),
     ],
 )
 def test_main(
