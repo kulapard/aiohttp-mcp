@@ -1,0 +1,155 @@
+name: CI Doctor
+
+# When Build fails on master: finds the likely root cause, and opens an issue with it and the next steps.
+# It runs on the owner's Claude subscription: CLAUDE_CODE_OAUTH_TOKEN comes from `claude setup-token`.
+#
+# The job with that token cannot write to GitHub, and the job that can does not have it. In between,
+# scripts/ci_doctor.py checks what Claude returned.
+on:
+  workflow_run:
+    workflows: [Build] # the name in ci.yml
+    types: [completed]
+    branches: [master]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: ID of the failed run to investigate
+        required: true
+        type: string
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash # with pipefail, unlike the default
+
+env:
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  # Reads logs, which may hold text by anyone: no shell, no network, no file outside the checkout
+  diagnose:
+    # The branch filter sees only the name of the head branch, which a pull request from a fork can also call master
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event != 'pull_request' &&
+      contains(fromJSON('["failure", "timed_out"]'), github.event.workflow_run.conclusion))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+      issues: read
+    outputs:
+      result: ${{ steps.claude.outputs.structured_output }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # to compare the failed commit with the last one that passed
+          persist-credentials: false
+      - name: Collect the failed run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
+        run: |
+          out=.cache/ci-doctor # ignored by git, and inside the checkout, where Claude may read
+          mkdir -p "$out/logs" "$out/source"
+          api="repos/$GH_REPO/actions"
+
+          gh api "$api/runs/$RUN_ID" --jq '{id, name, event, conclusion, run_attempt, head_branch, head_sha,
+            created_at, html_url, workflow_id, commit: .head_commit.message}' > "$out/run.json"
+
+          # The latest attempt only. `check` fails because another job did, so it counts only when it failed alone
+          gh api --paginate "$api/runs/$RUN_ID/jobs" --jq '.jobs[]' | jq -s '
+            map(select(.conclusion == "failure" or .conclusion == "timed_out")
+                | {id, name, conclusion, html_url,
+                   failed_steps: [.steps[] | select(.conclusion == "failure" or .conclusion == "timed_out") | .name]})
+            | (map(select(.name != "check")) | select(length > 0)) // .' > "$out/failed_jobs.json"
+
+          # Whole logs: the last lines are often a consequence of the error, not the error.
+          # Without timestamps, colours and the frames of progress spinners
+          save_log() { # <job id> <file>
+            # gh refuses a response with colours without the flag
+            gh api --allow-escape-sequences "$api/jobs/$1/logs" > "$RUNNER_TEMP/job.log" || return 1
+            tr '\r' '\n' < "$RUNNER_TEMP/job.log" \
+              | sed -E -e 's/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z //' -e 's/\x1b\[[0-9;]*[A-Za-z]//g' \
+                  -e '/^(⠋|⠙|⠹|⠸|⠼|⠴|⠦|⠧|⠇|⠏)/d' > "$2"
+          }
+          for job in $(jq -r '.[].id' "$out/failed_jobs.json"); do
+            save_log "$job" "$out/logs/$job.log"
+          done
+
+          # Earlier runs on master, newest first: the last one that passed, and whether the failure is new
+          created=$(jq -r .created_at "$out/run.json")
+          gh api "$api/workflows/$(jq -r .workflow_id "$out/run.json")/runs?branch=master&status=completed&per_page=20&created=<$created" \
+            --jq '[.workflow_runs[] | select(.event != "pull_request")
+                   | {id, event, conclusion, head_sha, created_at, html_url}]' > "$out/history.json"
+
+          # Claude has no git: the code as it failed, and what changed before and after it
+          failed_sha=$(jq -r .head_sha "$out/run.json")
+          git cat-file -e "$failed_sha^{commit}" 2> /dev/null || git fetch --quiet origin "$failed_sha"
+          git archive "$failed_sha" | tar -x -C "$out/source"
+          git log --stat --format='%n%H %s%n%b' "$failed_sha..HEAD" > "$out/later_commits.txt"
+
+          # The same jobs in the last run that passed, to compare the versions they installed
+          passed=$(jq -c 'map(select(.conclusion == "success"))[0] // empty' "$out/history.json")
+          if [ -n "$passed" ]; then
+            passed_sha=$(jq -r .head_sha <<< "$passed")
+            git log --stat --format='%n%H %s%n%b' "$passed_sha..$failed_sha" > "$out/changes.txt"
+            git diff "$passed_sha" "$failed_sha" -- ':!uv.lock' > "$out/changes.diff"
+            gh api --paginate "$api/runs/$(jq .id <<< "$passed")/jobs" --jq '.jobs[]' \
+              | jq -r --slurpfile failed "$out/failed_jobs.json" \
+                  '. as $job | $failed[0][] | select(.name == $job.name) | "\(.id) \($job.id)"' > "$RUNNER_TEMP/pairs"
+            while read -r job passed_job; do
+              save_log "$passed_job" "$out/logs/$job.passed.log" \
+                || echo "The log could not be downloaded" > "$out/logs/$job.passed.log"
+            done < "$RUNNER_TEMP/pairs"
+          fi
+
+          gh issue list --app github-actions --state open --search '"[ci]" in:title' --limit 50 \
+            --json number,title,body > "$out/open_issues.json"
+
+          jq . "$out/run.json" "$out/failed_jobs.json"
+          find "$out" -path "$out/source" -prune -o -type f -exec wc -c {} +
+      - name: Run Claude
+        id: claude
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          prompt: Read .github/ci-doctor/diagnose.md and do what it says.
+          claude_args: >-
+            --model claude-opus-5-6
+            --max-turns 80
+            --permission-mode dontAsk
+            --restricted
+            --strict-mcp-config
+            --tools "Read,Glob,Grep"
+            --json-schema '{"type":"object","additionalProperties":false,"required":["open_issue","reason","title","body"],"properties":{"open_issue":{"type":"boolean"},"reason":{"type":"string"},"title":{"type":"string"},"body":{"type":"string"}}}'
+
+  open-issue:
+    needs: diagnose
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Open the issue, or say why not
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ needs.diagnose.outputs.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          printf '%s' "$RESULT" > "$RUNNER_TEMP/result.json"
+          python3 scripts/ci_doctor.py "$RUNNER_TEMP/result.json" "$RUN_URL" > "$RUNNER_TEMP/issue.json"
+          if jq -e .title "$RUNNER_TEMP/issue.json" > /dev/null; then
+            jq -r .body "$RUNNER_TEMP/issue.json" > "$RUNNER_TEMP/body.md"
+            gh issue create --title "$(jq -r .title "$RUNNER_TEMP/issue.json")" --label needs-triage \
+              --body-file "$RUNNER_TEMP/body.md" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            jq -r '"No issue: " + .reason' "$RUNNER_TEMP/issue.json" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
