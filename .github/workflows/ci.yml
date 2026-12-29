@@ -13,7 +13,8 @@ on:
   workflow_dispatch:
 
 # One run at a time per branch. One more waits, and a newer one replaces it. A PR shares the group with the runs started
-# by hand on its branch. A PR from a fork keeps its own ref: its branch can have the name of one here, such as master
+# by hand on its branch. Those do not count for the required check, so start one only when no run of the PR waits.
+# A PR from a fork keeps its own ref: its branch can have the name of one here, such as master
 concurrency: >-
   ${{
     github.event.pull_request.head.repo.full_name == github.repository
