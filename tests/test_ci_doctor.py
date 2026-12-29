@@ -60,6 +60,8 @@ def test_control_characters_are_dropped() -> None:
         r"sk\-ant\-oat01-x",
         r"sk&#45;ant\-oat01-x",
         "sk-<b></b>ant-**api03**-x",
+        "```\nExpected <sk-\u200bant-oat01-x>\n```",
+        "sk-\u200bant-x",
     ],
 )
 @pytest.mark.parametrize("field", ["title", "body", "reason"])

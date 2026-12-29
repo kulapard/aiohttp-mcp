@@ -31,15 +31,17 @@ def _text(text: str) -> str:
 
 def _has_token(text: str) -> bool:
     """Whether ``text`` holds a Claude token, however Markdown, HTML or stray characters split it."""
-    shown = re.sub(r"<[^>]*>", "", html.unescape(text))
-    return "sk-ant-" in text or _TOKEN.search(re.sub(r"[^A-Za-z0-9]", "", shown)) is not None
+    decoded = html.unescape(text)
+    # GitHub drops <...> as a tag in prose, and shows it in a code block
+    forms = (decoded, re.sub(r"<[^>]*>", "", decoded))
+    return "sk-ant-" in text or any(_TOKEN.search(re.sub(r"[^A-Za-z0-9]", "", form)) for form in forms)
 
 
 def issue(result: dict[str, Any], run_url: str) -> dict[str, str]:
     """The ``title`` and ``body`` to open, or only the ``reason`` for no issue; ``ValueError`` for an unfit one."""
     reason, title = (" ".join(_text(result[key]).split()) for key in ("reason", "title"))
     body = _text(result["body"])
-    if any(_has_token(result[key]) for key in ("reason", "title", "body")):
+    if any(map(_has_token, (result["reason"], result["title"], result["body"], reason, title, body))):
         raise ValueError("The result holds a token")
     if not result["open_issue"]:
         return {"reason": reason}
