@@ -59,10 +59,10 @@ setup_mcp_subapp(app, mcp, prefix="/mcp", package_names=["my_app.tools"])
 Without `package_names` it imports every package, a directory with an `__init__.py`, next to the script that Python runs, with all modules in it, whether they register anything or not: a `tests` package there is imported too. How the server is started therefore decides what it finds:
 
 - `python main.py`: the packages next to `main.py`.
-- `python -m my_app`: it looks inside `my_app`, logs an error for each subpackage, since it cannot import `my_app.tools` as `tools`, and registers none of their functions.
+- `python -m my_app`: it looks inside `my_app`, but imports `my_app/tools/` under the bare name `tools`. Usually there is no such package, so it logs an error and registers nothing. If another package named `tools` can be imported, it imports that one, with all its modules.
 - a launcher in another directory, such as `gunicorn`: none of your packages.
 
-Name the packages in the last two cases, and to keep other packages from being imported; `package_names=[]` imports nothing. A module that raises `ImportError` is logged at `ERROR` and skipped, so its functions are missing; any other exception comes out of `setup_mcp_subapp()`.
+Name the packages in the last two cases, and to keep other packages from being imported; `package_names=[]` imports nothing. When a module raises `ImportError`, the error is logged at `ERROR` and the import goes on after it, for a package without the modules in it: functions registered before the error stay available to clients, later ones are missing. Any other exception comes out of `setup_mcp_subapp()`.
 
 `build_mcp_app()` and `AppBuilder` import nothing: import the modules yourself.
 
