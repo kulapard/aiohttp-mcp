@@ -48,6 +48,24 @@ The annotations of a resource or prompt decide what its function receives and wh
 
 A resource registered with a `mime_type` sends that one instead.
 
+## Functions in Other Modules
+
+A decorator registers its function when Python imports the module that holds it. `setup_mcp_subapp()` imports the modules you name in `package_names`: a package with all its modules and subpackages, or a single module.
+
+```python
+setup_mcp_subapp(app, mcp, prefix="/mcp", package_names=["my_app.tools"])
+```
+
+Without `package_names` it imports every package, a directory with an `__init__.py`, next to the script that Python runs, with all modules in it, whether they register anything or not: a `tests` package there is imported too. How the server is started therefore decides what it finds:
+
+- `python main.py`: the packages next to `main.py`.
+- `python -m my_app`: it looks inside `my_app`, but imports `my_app/tools/` under the bare name `tools`. Usually there is no such package, so it logs an error and registers nothing. If another package named `tools` can be imported, it imports that one, with all its modules.
+- a launcher in another directory, such as `gunicorn`: none of your packages.
+
+Name the packages in the last two cases, and to keep other packages from being imported; `package_names=[]` imports nothing. When a module raises `ImportError`, the error is logged at `ERROR` and the import goes on after it, for a package without the modules in it: functions registered before the error stay available to clients, later ones are missing. Any other exception comes out of `setup_mcp_subapp()`.
+
+`build_mcp_app()` and `AppBuilder` import nothing: import the modules yourself.
+
 ## JSON Strings as Arguments
 
 Some clients send an array or an object as a JSON string, `"[1,2]"` for a `list[int]`. When a string argument of a tool holds a JSON array, object or `null`, the server parses it if the parameter's schema in `inputSchema` allows that type, and otherwise passes it on as sent: `str | None` receives the text `{"a":1}`, and `Json[list[int]]` decodes the string itself. A parameter without an annotation is published as a string, so it receives the string.

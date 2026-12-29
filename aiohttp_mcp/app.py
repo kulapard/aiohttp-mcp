@@ -114,7 +114,11 @@ def setup_mcp_subapp(
     json_response: bool = False,
     allowed_origins: Sequence[str] | None = None,
 ) -> None:
-    """Set up the MCP server sub-application with the given prefix."""
+    """Set up the MCP server sub-application with the given prefix.
+
+    It first imports the packages and modules in ``package_names``, so that their decorators register. ``None``
+    imports every package next to the main script (``sys.argv[0]``), an empty list nothing.
+    """
     discover_modules(package_names)
 
     app_builder = AppBuilder(mcp=mcp, json_response=json_response, allowed_origins=allowed_origins)
