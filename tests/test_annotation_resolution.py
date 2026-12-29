@@ -334,13 +334,12 @@ QUOTED_INSIDE = [
 ]
 
 
-@pytest.mark.parametrize("kind", list(KINDS))
 @pytest.mark.parametrize(("source", "place"), QUOTED_INSIDE)
 async def test_name_quoted_inside_an_annotation_naming_nothing_is_refused(
-    source: str, place: str, kind: str, monkeypatch: pytest.MonkeyPatch
+    source: str, place: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     reason = re.escape(f"{place} annotation list['Missing'] does not resolve in its tool module: name 'Missing'")
-    await assert_kind_refused(kind, module(monkeypatch, source)["own"], reason)
+    await assert_kind_refused("tool", module(monkeypatch, source)["own"], reason)
 
 
 async def test_whole_annotation_that_raises_type_error_is_refused_as_without_signature(
@@ -378,13 +377,12 @@ async def test_string_argument_of_a_generic_pydantic_model_is_refused_with_the_f
 
 
 @pytest.mark.parametrize("annotation", ["Box['Payload']", "Box['Payload'] | None", "Annotated[Box['Payload'], 'note']"])
-@pytest.mark.parametrize("theirs", ["", PAYLOAD], ids=["only-the-tool-module-has-it", "both-have-it"])
 @pytest.mark.parametrize("kind", ["alias", "dataclass"])
 async def test_string_argument_of_a_generic_alias_or_dataclass_resolves_in_the_tool_module(
-    kind: str, theirs: str, annotation: str, monkeypatch: pytest.MonkeyPatch
+    kind: str, annotation: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Row: -> Box["Payload"], Box a generic alias or generic dataclass of another module, Payload in the tool module
-    module(monkeypatch, PRELUDE + theirs + BOXES[kind], "models_of_217")
+    # Row: -> Box["Payload"], Box a generic alias or generic dataclass of another module, Payload in both modules
+    module(monkeypatch, PRELUDE + PAYLOAD + BOXES[kind], "models_of_217")
     source = PRELUDE + "from models_of_217 import Box\n\n" + OWN_PAYLOAD + returns(annotation)
 
     schema = await output_schema(monkeypatch, source)
@@ -654,13 +652,10 @@ async def test_unsupported_form_is_refused_as_a_parameter(
     await assert_refused(monkeypatch, source, unsupported("parameter x annotation", shown))
 
 
-@pytest.mark.parametrize(("annotation", "shown"), UNSUPPORTED_FORMS)
-async def test_unsupported_form_is_refused_as_a_return_annotation(
-    annotation: str, shown: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    await assert_refused(
-        monkeypatch, UNSUPPORTED_IMPORTS + returns(annotation), unsupported("return annotation", shown)
-    )
+async def test_unsupported_form_is_refused_as_a_return_annotation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The forms are those of a parameter: one check reads both."""
+    source = UNSUPPORTED_IMPORTS + returns("list[typing.Callable]")
+    await assert_refused(monkeypatch, source, unsupported("return annotation", r"typing\.Callable"))
 
 
 async def test_tuple_of_any_length_and_new_type_get_a_schema(monkeypatch: pytest.MonkeyPatch) -> None:

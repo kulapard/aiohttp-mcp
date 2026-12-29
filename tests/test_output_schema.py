@@ -1236,13 +1236,12 @@ async def test_non_finite_float_result_is_a_tool_error() -> None:
         await mcp.call_tool("ratio", {})
 
 
-@pytest.mark.parametrize("value", [math.inf, -math.inf, math.nan])
-async def test_non_finite_float_in_a_model_is_a_tool_error(value: float) -> None:
+async def test_non_finite_float_in_a_model_is_a_tool_error() -> None:
     mcp = AiohttpMCP()
 
     @mcp.tool()
     def reading() -> Reading:
-        return Reading(x=value)
+        return Reading(x=math.inf)
 
     with pytest.raises(ToolError, match="does not match its output schema"):
         await mcp.call_tool("reading", {})

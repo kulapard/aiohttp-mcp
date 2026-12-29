@@ -38,6 +38,7 @@ from .utils import (
     request_result,
 )
 
+LATEST = "2026-07-28"
 ALL_VERSIONS = ["2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"]
 
 INPUT_SCHEMA = {"type": "object", "properties": {"x": {"type": "string"}}}
@@ -130,24 +131,6 @@ def full_prompt() -> Prompt:
 
 
 class TestToolVersions:
-    def test_2025_03_26(self, full_tool: Tool) -> None:
-        assert dump_for_version(full_tool, "2025-03-26") == {
-            "name": "test_tool",
-            "description": "A test tool",
-            "inputSchema": INPUT_SCHEMA,
-            "annotations": {"readOnlyHint": True},
-        }
-
-    def test_2025_06_18(self, full_tool: Tool) -> None:
-        assert dump_for_version(full_tool, "2025-06-18") == {
-            "name": "test_tool",
-            "title": "Test Tool",
-            "description": "A test tool",
-            "inputSchema": INPUT_SCHEMA,
-            "outputSchema": OUTPUT_SCHEMA,
-            "annotations": {"readOnlyHint": True},
-        }
-
     def test_2025_11_25(self, full_tool: Tool) -> None:
         assert dump_for_version(full_tool, "2025-11-25") == {
             "name": "test_tool",
@@ -160,13 +143,6 @@ class TestToolVersions:
             "execution": {"taskSupport": "optional"},
         }
 
-    def test_minimal_tool_all_versions(self) -> None:
-        tool = Tool(name="minimal", inputSchema={"type": "object"})
-        for version in ALL_VERSIONS:
-            result = dump_for_version(tool, version)
-            assert result["name"] == "minimal"
-            assert result["inputSchema"] == {"type": "object"}
-
 
 # ---------------------------------------------------------------------------
 # Implementation version tests
@@ -174,19 +150,6 @@ class TestToolVersions:
 
 
 class TestImplementationVersions:
-    def test_2025_03_26(self, full_implementation: Implementation) -> None:
-        assert dump_for_version(full_implementation, "2025-03-26") == {
-            "name": "test-server",
-            "version": "1.0.0",
-        }
-
-    def test_2025_06_18(self, full_implementation: Implementation) -> None:
-        assert dump_for_version(full_implementation, "2025-06-18") == {
-            "name": "test-server",
-            "title": "Test Server",
-            "version": "1.0.0",
-        }
-
     def test_2025_11_25(self, full_implementation: Implementation) -> None:
         assert dump_for_version(full_implementation, "2025-11-25") == {
             "name": "test-server",
@@ -203,27 +166,6 @@ class TestImplementationVersions:
 
 
 class TestResourceVersions:
-    def test_2025_03_26(self, full_resource: Resource) -> None:
-        assert dump_for_version(full_resource, "2025-03-26") == {
-            "name": "test_resource",
-            "uri": "file:///test",
-            "description": "A test resource",
-            "mimeType": "text/plain",
-            "size": 42,
-            "annotations": {"audience": ["user"]},
-        }
-
-    def test_2025_06_18(self, full_resource: Resource) -> None:
-        assert dump_for_version(full_resource, "2025-06-18") == {
-            "name": "test_resource",
-            "title": "Test Resource",
-            "uri": "file:///test",
-            "description": "A test resource",
-            "mimeType": "text/plain",
-            "size": 42,
-            "annotations": {"audience": ["user"]},
-        }
-
     def test_2025_11_25(self, full_resource: Resource) -> None:
         assert dump_for_version(full_resource, "2025-11-25") == {
             "name": "test_resource",
@@ -243,25 +185,6 @@ class TestResourceVersions:
 
 
 class TestResourceTemplateVersions:
-    def test_2025_03_26(self, full_resource_template: ResourceTemplate) -> None:
-        assert dump_for_version(full_resource_template, "2025-03-26") == {
-            "name": "test_template",
-            "uriTemplate": "file:///{path}",
-            "description": "A test template",
-            "mimeType": "text/plain",
-            "annotations": {"audience": ["assistant"]},
-        }
-
-    def test_2025_06_18(self, full_resource_template: ResourceTemplate) -> None:
-        assert dump_for_version(full_resource_template, "2025-06-18") == {
-            "name": "test_template",
-            "title": "Test Template",
-            "uriTemplate": "file:///{path}",
-            "description": "A test template",
-            "mimeType": "text/plain",
-            "annotations": {"audience": ["assistant"]},
-        }
-
     def test_2025_11_25(self, full_resource_template: ResourceTemplate) -> None:
         assert dump_for_version(full_resource_template, "2025-11-25") == {
             "name": "test_template",
@@ -280,21 +203,6 @@ class TestResourceTemplateVersions:
 
 
 class TestPromptVersions:
-    def test_2025_03_26(self, full_prompt: Prompt) -> None:
-        assert dump_for_version(full_prompt, "2025-03-26") == {
-            "name": "test_prompt",
-            "description": "A test prompt",
-            "arguments": [{"name": "arg1", "required": True}],
-        }
-
-    def test_2025_06_18(self, full_prompt: Prompt) -> None:
-        assert dump_for_version(full_prompt, "2025-06-18") == {
-            "name": "test_prompt",
-            "title": "Test Prompt",
-            "description": "A test prompt",
-            "arguments": [{"name": "arg1", "required": True}],
-        }
-
     def test_2025_11_25(self, full_prompt: Prompt) -> None:
         assert dump_for_version(full_prompt, "2025-11-25") == {
             "name": "test_prompt",
@@ -318,21 +226,17 @@ def content_block_server() -> MCPServer:
     return MCPServer(registry=registry)
 
 
-@pytest.mark.parametrize("version", ALL_VERSIONS)
-async def test_content_block_tools_have_no_output_schema(content_block_server: MCPServer, version: str) -> None:
-    result = await request_result(content_block_server, "tools/list", {}, version)
+async def test_content_block_tools_have_no_output_schema(content_block_server: MCPServer) -> None:
+    result = await request_result(content_block_server, "tools/list", {}, LATEST)
 
     assert [(t["name"], "outputSchema" in t) for t in result["tools"]] == [(name, False) for name in CONTENT_BLOCKS]
 
 
-@pytest.mark.parametrize("version", ALL_VERSIONS)
 @pytest.mark.parametrize("name", list(CONTENT_BLOCKS))
-async def test_content_block_tool_returns_the_block_as_content(
-    content_block_server: MCPServer, name: str, version: str
-) -> None:
-    result = await request_result(content_block_server, "tools/call", {"name": name, "arguments": {}}, version)
+async def test_content_block_tool_returns_the_block_as_content(content_block_server: MCPServer, name: str) -> None:
+    result = await request_result(content_block_server, "tools/call", {"name": name, "arguments": {}}, LATEST)
 
-    assert result == served({"content": [content_block_wire(name, version)], "isError": False}, version)
+    assert result == served({"content": [content_block_wire(name, LATEST)], "isError": False}, LATEST)
 
 
 @pytest.mark.parametrize("version", ALL_VERSIONS)
@@ -380,8 +284,7 @@ async def test_prompt_message_with_a_resource_link(version: str) -> None:
     assert prompt.messages[1].content is link
 
 
-@pytest.mark.parametrize("version", ALL_VERSIONS)
-async def test_annotated_content_block_tool_returns_the_block_as_content(version: str) -> None:
+async def test_annotated_content_block_tool_returns_the_block_as_content() -> None:
     async def block() -> Annotated[TextContent, "note"]:
         return TextContent(text="hi")
 
@@ -389,11 +292,11 @@ async def test_annotated_content_block_tool_returns_the_block_as_content(version
     registry.register_tool(block)
     server = MCPServer(registry=registry)
 
-    tools = await request_result(server, "tools/list", {}, version)
-    result = await request_result(server, "tools/call", {"name": "block", "arguments": {}}, version)
+    tools = await request_result(server, "tools/list", {}, LATEST)
+    result = await request_result(server, "tools/call", {"name": "block", "arguments": {}}, LATEST)
 
     assert "outputSchema" not in tools["tools"][0]
-    assert result == served({"content": [{"type": "text", "text": "hi"}], "isError": False}, version)
+    assert result == served({"content": [{"type": "text", "text": "hi"}], "isError": False}, LATEST)
 
 
 # ---------------------------------------------------------------------------

@@ -31,7 +31,8 @@ from aiohttp_mcp.utils.discover import discover_modules
 
 from .utils import request_result
 
-VERSIONS = ["2025-11-25", "2026-07-28"]
+# The registry never sees the version, so one is enough for what a callable form does
+VERSION = "2026-07-28"
 
 
 def function(x: str) -> str:
@@ -181,47 +182,44 @@ SUPPORTED: dict[str, Callable[..., Any]] = {
 }
 
 
-@pytest.mark.parametrize("version", VERSIONS)
 @pytest.mark.parametrize("fn", SUPPORTED.values(), ids=SUPPORTED.keys())
-async def test_supported_form_as_tool(fn: Callable[..., Any], version: str) -> None:
+async def test_supported_form_as_tool(fn: Callable[..., Any]) -> None:
     registry = Registry()
     registry.register_tool(fn, name="t")
     server = MCPServer(registry=registry)
 
-    listed = await request_result(server, "tools/list", {}, version)
+    listed = await request_result(server, "tools/list", {}, VERSION)
     schema = listed["tools"][0]["inputSchema"]
     assert (list(schema["properties"]), schema["required"]) == (["x"], ["x"])
 
-    result = await request_result(server, "tools/call", {"name": "t", "arguments": {"x": "a"}}, version)
+    result = await request_result(server, "tools/call", {"name": "t", "arguments": {"x": "a"}}, VERSION)
     assert result["content"] == [{"type": "text", "text": "a!"}]
     assert not result.get("isError")
 
 
-@pytest.mark.parametrize("version", VERSIONS)
 @pytest.mark.parametrize("fn", SUPPORTED.values(), ids=SUPPORTED.keys())
-async def test_supported_form_as_resource(fn: Callable[..., Any], version: str) -> None:
+async def test_supported_form_as_resource(fn: Callable[..., Any]) -> None:
     registry = Registry()
     registry.register_resource(fn, uri="r://{x}", name="r")
     server = MCPServer(registry=registry)
 
-    listed = await request_result(server, "resources/templates/list", {}, version)
+    listed = await request_result(server, "resources/templates/list", {}, VERSION)
     assert [t["uriTemplate"] for t in listed["resourceTemplates"]] == ["r://{x}"]
 
-    result = await request_result(server, "resources/read", {"uri": "r://a"}, version)
+    result = await request_result(server, "resources/read", {"uri": "r://a"}, VERSION)
     assert [c["text"] for c in result["contents"]] == ["a!"]
 
 
-@pytest.mark.parametrize("version", VERSIONS)
 @pytest.mark.parametrize("fn", SUPPORTED.values(), ids=SUPPORTED.keys())
-async def test_supported_form_as_prompt(fn: Callable[..., Any], version: str) -> None:
+async def test_supported_form_as_prompt(fn: Callable[..., Any]) -> None:
     registry = Registry()
     registry.register_prompt(fn, name="p")
     server = MCPServer(registry=registry)
 
-    listed = await request_result(server, "prompts/list", {}, version)
+    listed = await request_result(server, "prompts/list", {}, VERSION)
     assert listed["prompts"][0]["arguments"] == [{"name": "x", "required": True}]
 
-    result = await request_result(server, "prompts/get", {"name": "p", "arguments": {"x": "a"}}, version)
+    result = await request_result(server, "prompts/get", {"name": "p", "arguments": {"x": "a"}}, VERSION)
     assert [m["content"]["text"] for m in result["messages"]] == ["a!"]
 
 
@@ -297,27 +295,25 @@ GENERATORS: dict[str, Callable[..., Any]] = {
 }
 
 
-@pytest.mark.parametrize("version", VERSIONS)
 @pytest.mark.parametrize("fn", GENERATORS.values(), ids=GENERATORS.keys())
-async def test_generator_as_tool(fn: Callable[..., Any], version: str) -> None:
+async def test_generator_as_tool(fn: Callable[..., Any]) -> None:
     registry = Registry()
     registry.register_tool(fn, name="t")
     server = MCPServer(registry=registry)
 
-    result = await request_result(server, "tools/call", {"name": "t", "arguments": {"x": "a"}}, version)
+    result = await request_result(server, "tools/call", {"name": "t", "arguments": {"x": "a"}}, VERSION)
 
     assert (result["content"], result["isError"]) == ([{"type": "text", "text": '["a!"]'}], False)
 
 
-@pytest.mark.parametrize("version", VERSIONS)
 @pytest.mark.parametrize("fn", GENERATORS.values(), ids=GENERATORS.keys())
-async def test_generator_as_resource(fn: Callable[..., Any], version: str) -> None:
+async def test_generator_as_resource(fn: Callable[..., Any]) -> None:
     """A resource's list becomes its JSON, and one it yields too."""
     registry = Registry()
     registry.register_resource(fn, uri="r://{x}", name="r")
     server = MCPServer(registry=registry)
 
-    result = await request_result(server, "resources/read", {"uri": "r://a"}, version)
+    result = await request_result(server, "resources/read", {"uri": "r://a"}, VERSION)
 
     assert [c["text"] for c in result["contents"]] == ['["a!"]']
 
@@ -346,15 +342,14 @@ MESSAGE_GENERATORS: dict[str, Callable[..., Any]] = {
 }
 
 
-@pytest.mark.parametrize("version", VERSIONS)
 @pytest.mark.parametrize("fn", MESSAGE_GENERATORS.values(), ids=MESSAGE_GENERATORS.keys())
-async def test_generator_as_prompt(fn: Callable[..., Any], version: str) -> None:
+async def test_generator_as_prompt(fn: Callable[..., Any]) -> None:
     """A prompt that returns a list of messages answers with them, and one that yields them too."""
     registry = Registry()
     registry.register_prompt(fn, name="p")
     server = MCPServer(registry=registry)
 
-    result = await request_result(server, "prompts/get", {"name": "p", "arguments": {"x": "a"}}, version)
+    result = await request_result(server, "prompts/get", {"name": "p", "arguments": {"x": "a"}}, VERSION)
 
     assert [m["content"]["text"] for m in result["messages"]] == ["a!"]
 
@@ -464,9 +459,8 @@ ACCEPTED_BY_RESOURCES_AND_PROMPTS: dict[str, Callable[..., Any]] = {
 }
 
 
-@pytest.mark.parametrize("version", VERSIONS)
 @pytest.mark.parametrize("fn", ACCEPTED_BY_RESOURCES_AND_PROMPTS.values(), ids=ACCEPTED_BY_RESOURCES_AND_PROMPTS.keys())
-async def test_variadic_parameters_of_resources_and_prompts(fn: Callable[..., Any], version: str) -> None:
+async def test_variadic_parameters_of_resources_and_prompts(fn: Callable[..., Any]) -> None:
     """A URI template's parameters fill ``**kwargs``, and a prompt with ``**kwargs`` takes any argument (#173).
 
     Nothing fills ``*args``, which stays empty.
@@ -476,8 +470,8 @@ async def test_variadic_parameters_of_resources_and_prompts(fn: Callable[..., An
     registry.register_prompt(fn, name="p")
     server = MCPServer(registry=registry)
 
-    resource = await request_result(server, "resources/read", {"uri": "r://a"}, version)
-    prompt = await request_result(server, "prompts/get", {"name": "p", "arguments": {"x": "a"}}, version)
+    resource = await request_result(server, "resources/read", {"uri": "r://a"}, VERSION)
+    prompt = await request_result(server, "prompts/get", {"name": "p", "arguments": {"x": "a"}}, VERSION)
 
     assert [c["text"] for c in resource["contents"]] == ["a!"]
     assert [m["content"]["text"] for m in prompt["messages"]] == ["a!"]
@@ -608,14 +602,13 @@ MATCHING_RESOURCES: dict[str, tuple[Callable[..., Any], str, str]] = {
 }
 
 
-@pytest.mark.parametrize("version", VERSIONS)
 @pytest.mark.parametrize(("fn", "uri", "read"), MATCHING_RESOURCES.values(), ids=MATCHING_RESOURCES.keys())
-async def test_resource_whose_function_and_uri_match(fn: Callable[..., Any], uri: str, read: str, version: str) -> None:
+async def test_resource_whose_function_and_uri_match(fn: Callable[..., Any], uri: str, read: str) -> None:
     registry = Registry()
     registry.register_resource(fn, uri=uri, name="r")
     server = MCPServer(registry=registry)
 
-    result = await request_result(server, "resources/read", {"uri": read}, version)
+    result = await request_result(server, "resources/read", {"uri": read}, VERSION)
 
     assert [c["text"] for c in result["contents"]] == ["a!"]
 
@@ -632,8 +625,7 @@ class PartialCall:
 
 
 @pytest.mark.filterwarnings("ignore:functools.partial will be a method descriptor:FutureWarning")
-@pytest.mark.parametrize("version", VERSIONS)
-async def test_partial_as_call_follows_python(version: str) -> None:
+async def test_partial_as_call_follows_python() -> None:
     """``__call__ = functools.partial(fn)`` does what Python does with it.
 
     Up to Python 3.13 the partial is called as it is, and 3.13 warns that this will change. From 3.14 a partial
@@ -643,8 +635,8 @@ async def test_partial_as_call_follows_python(version: str) -> None:
     registry.register_tool(PartialCall(), name="t")
     server = MCPServer(registry=registry)
 
-    listed = await request_result(server, "tools/list", {}, version)
-    result = await request_result(server, "tools/call", {"name": "t", "arguments": {"x": "a"}}, version)
+    listed = await request_result(server, "tools/list", {}, VERSION)
+    result = await request_result(server, "tools/call", {"name": "t", "arguments": {"x": "a"}}, VERSION)
 
     expected = ({}, "instance!") if sys.version_info >= (3, 14) else ({"x": {"title": "X"}}, "a!")
     assert (listed["tools"][0]["inputSchema"]["properties"], result["content"][0]["text"]) == expected
@@ -700,14 +692,13 @@ async def test_resource_uri_check_names_the_mismatch(fn: Callable[..., Any], uri
     assert await registry.list_resource_templates() == []
 
 
-@pytest.mark.parametrize("version", VERSIONS)
-async def test_wrapper_with_its_own_signature_as_resource(version: str) -> None:
+async def test_wrapper_with_its_own_signature_as_resource() -> None:
     """A wrapper that injects an argument sets ``__signature__`` to what it takes, and reads."""
     registry = Registry()
     registry.register_resource(injects_db_with_signature, uri="r://{user_id}", name="r")
     server = MCPServer(registry=registry)
 
-    result = await request_result(server, "resources/read", {"uri": "r://u1"}, version)
+    result = await request_result(server, "resources/read", {"uri": "r://u1"}, VERSION)
 
     assert [c["text"] for c in result["contents"]] == ["u1@DB"]
 
@@ -772,11 +763,10 @@ async def test_annotated_generator_has_the_output_of_a_list(
     assert (modern["content"], modern["structuredContent"]) == (content, [0, 1])
 
 
-@pytest.mark.parametrize("version", VERSIONS)
 @pytest.mark.parametrize(
     "annotation", [Iterator[int], AsyncIterator[int], AsyncIterable[int], AsyncGenerator[int, None]]
 )
-async def test_generator_that_yields_another_type_is_a_tool_error(annotation: Any, version: str) -> None:
+async def test_generator_that_yields_another_type_is_a_tool_error(annotation: Any) -> None:
     async def words() -> Any:
         yield "many"
 
@@ -785,7 +775,7 @@ async def test_generator_that_yields_another_type_is_a_tool_error(annotation: An
     registry.register_tool(words, name="t")
     server = MCPServer(registry=registry)
 
-    result = await request_result(server, "tools/call", {"name": "t"}, version)
+    result = await request_result(server, "tools/call", {"name": "t"}, VERSION)
 
     text = "Tool output does not match its output schema"
     assert (result["content"], result["isError"]) == ([{"type": "text", "text": text}], True)
@@ -796,14 +786,13 @@ async def async_blocks(x: str) -> AsyncIterator[TextContent]:
     yield TextContent(text=x + "!")
 
 
-@pytest.mark.parametrize("version", VERSIONS)
-async def test_iterator_of_content_blocks_tool(version: str) -> None:
+async def test_iterator_of_content_blocks_tool() -> None:
     registry = Registry()
     registry.register_tool(async_blocks, name="t")
     server = MCPServer(registry=registry)
 
-    result = await request_result(server, "tools/call", {"name": "t", "arguments": {"x": "a"}}, version)
-    listed = await request_result(server, "tools/list", {}, version)
+    result = await request_result(server, "tools/call", {"name": "t", "arguments": {"x": "a"}}, VERSION)
+    listed = await request_result(server, "tools/list", {}, VERSION)
 
     assert result["content"] == [{"type": "text", "text": "a"}, {"type": "text", "text": "a!"}]
     assert "structuredContent" not in result
@@ -873,7 +862,6 @@ Deep = TypeAliasType("Deep", NotedRows[T], type_params=(T,))
 """
 
 
-@pytest.mark.parametrize("version", VERSIONS)
 @pytest.mark.parametrize(
     "annotation",
     [
@@ -889,9 +877,7 @@ Deep = TypeAliasType("Deep", NotedRows[T], type_params=(T,))
         pytest.param("Noted[Noted[AsyncIterator[TextContent]]]", id="alias as its own type argument"),
     ],
 )
-async def test_iterator_alias_has_the_output_of_a_list(
-    annotation: str, version: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_iterator_alias_has_the_output_of_a_list(annotation: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """The item type is the one the alias names in its own module, and a field it does not declare stays out."""
     module = types.ModuleType("aliases_of_an_application")
     monkeypatch.setitem(sys.modules, module.__name__, module)
@@ -911,8 +897,8 @@ async def test_iterator_alias_has_the_output_of_a_list(
         registry = Registry()
         registry.register_tool(fn, name="t")
         server = MCPServer(registry=registry)
-        listed = await request_result(server, "tools/list", {}, version)
-        outputs.append((listed, await request_result(server, "tools/call", {"name": "t"}, version)))
+        listed = await request_result(server, "tools/list", {}, VERSION)
+        outputs.append((listed, await request_result(server, "tools/call", {"name": "t"}, VERSION)))
 
     assert outputs[0] == outputs[1]
     assert outputs[0][1]["content"] == [{"type": "text", "text": '[{"name":"a"}]'}]
@@ -933,7 +919,6 @@ Images = typing_extensions.TypeAliasType("Images", AsyncIterator[CheckedImage], 
 Block = Annotated[Content, Field(discriminator="type")]
 
 
-@pytest.mark.parametrize("version", VERSIONS)
 @pytest.mark.parametrize(
     ("annotation", "as_list"),
     [
@@ -946,7 +931,7 @@ Block = Annotated[Content, Field(discriminator="type")]
         pytest.param(Annotated[Rows[Block], "note"], list[Block], id="Annotated alias"),
     ],
 )
-async def test_iterator_alias_of_content_blocks_sends_the_blocks(annotation: Any, as_list: Any, version: str) -> None:
+async def test_iterator_alias_of_content_blocks_sends_the_blocks(annotation: Any, as_list: Any) -> None:
     """The core schema pydantic builds hides these blocks: only the type argument shows them (#149)."""
     image = CheckedImage(data="aGk=", mimeType="image/png")
 
@@ -963,8 +948,8 @@ async def test_iterator_alias_of_content_blocks_sends_the_blocks(annotation: Any
         registry = Registry()
         registry.register_tool(fn, name="t")
         server = MCPServer(registry=registry)
-        listed = await request_result(server, "tools/list", {}, version)
-        outputs.append((listed, await request_result(server, "tools/call", {"name": "t"}, version)))
+        listed = await request_result(server, "tools/list", {}, VERSION)
+        outputs.append((listed, await request_result(server, "tools/call", {"name": "t"}, VERSION)))
 
     assert outputs[0] == outputs[1]
     listed, result = outputs[0]
