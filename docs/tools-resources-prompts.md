@@ -48,6 +48,8 @@ The annotations of a resource or prompt decide what its function receives and wh
 
 A resource registered with a `mime_type` sends that one instead.
 
+`resources/list` sends the URI of a resource normalized: `https://example.com/` for `https://example.com`, `file:///my%20notes.txt` for `file:///my notes.txt`. Both forms read the resource.
+
 ## JSON Strings as Arguments
 
 Some clients send an array or an object as a JSON string, `"[1,2]"` for a `list[int]`. When a string argument of a tool holds a JSON array, object or `null`, the server parses it if the parameter's schema in `inputSchema` allows that type, and otherwise passes it on as sent: `str | None` receives the text `{"a":1}`, and `Json[list[int]]` decodes the string itself. A parameter without an annotation is published as a string, so it receives the string.
