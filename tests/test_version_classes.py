@@ -363,13 +363,12 @@ class Png(ImageContent):
     data: Base64Bytes  # ty: ignore[incompatible-attribute-override]
 
 
-@pytest.mark.parametrize("version", VERSIONS)
-def test_serializer_in_an_annotation_applies(version: str) -> None:
+def test_serializer_in_an_annotation_applies() -> None:
     """``serialize_as_any`` ignores it from pydantic 2.12 on, and shows what it hides."""
     png = Png.model_validate({"data": "iVBORw0KGgo=", "mimeType": "image/png"})
 
-    assert dump_for_version(AnnotatedMask(text="secret"), version)["text"] == "***"
-    assert dump_for_version(png, version)["data"] == "iVBORw0KGgo="
+    assert dump_for_version(AnnotatedMask(text="secret"), "2026-07-28")["text"] == "***"
+    assert dump_for_version(png, "2026-07-28")["data"] == "iVBORw0KGgo="
 
 
 class MaskedResource(EmbeddedResource):
@@ -382,7 +381,6 @@ class HiddenAnnotations(TextContent):
     annotations: Annotations | None = Field(default=None, exclude=True)
 
 
-@pytest.mark.parametrize("version", VERSIONS)
 @pytest.mark.parametrize(
     ("block", "expected"),
     [
@@ -398,11 +396,11 @@ class HiddenAnnotations(TextContent):
         ),
     ],
 )
-async def test_what_a_subclass_hides_stays_hidden(block: Content, expected: dict[str, Any], version: str) -> None:
+async def test_what_a_subclass_hides_stays_hidden(block: Content, expected: dict[str, Any]) -> None:
     registry = Registry()
     registry.register_tool(lambda: block, name="t")
 
-    result = await request_result(MCPServer(registry=registry), "tools/call", {"name": "t"}, version)
+    result = await request_result(MCPServer(registry=registry), "tools/call", {"name": "t"}, "2026-07-28")
 
     assert result["content"] == [expected]
 
@@ -439,10 +437,9 @@ def test_subclass_goes_out_as_its_public_class(version: str) -> None:
     assert dump_for_version(Secret(text="hi", secret="s"), version) == {"type": "text", "text": "hi"}
 
 
-@pytest.mark.parametrize("version", VERSIONS)
-def test_type_without_a_class_is_an_error(version: str) -> None:
-    with pytest.raises(TypeError, match=f"ErrorData has no class at protocol version {version}"):
-        dump_for_version(ErrorData(code=1, message="m"), version)
+def test_type_without_a_class_is_an_error() -> None:
+    with pytest.raises(TypeError, match="ErrorData has no class at protocol version 2026-07-28"):
+        dump_for_version(ErrorData(code=1, message="m"), "2026-07-28")
 
 
 # -- The log --

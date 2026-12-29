@@ -27,7 +27,7 @@ If nothing is clearly worth a review, change nothing: a run without a pull reque
 
 - One concern, with the docs and the `CHANGELOG.md` entry that `CLAUDE.md` asks for.
 - Only `aiohttp_mcp/`, `tests/*.py`, `examples/*.py`, `docs/*.md`, `README.md` and `CHANGELOG.md`. A patch that touches another file is refused.
-- Run all of `.sandcastle/checks.md`, "Before every commit", `make mutation` included: you do not see CI. If a check fails because of your change and you cannot fix it, undo the change.
+- Run all of `.sandcastle/checks.md`, "Before every commit", `make mutation` included: you do not see CI. Instead of `make lint`, which fails here because some files are read-only, run `uv run pre-commit run --files <each file you changed or added>` and `uv run ty check`. If a check fails because of your change and you cannot fix it, undo the change.
 - Delete the files you made only to try something.
 - Commands run without network. Run one simple command per call: no pipes, loops or heredocs, and `Edit` or `Write` for files.
 
