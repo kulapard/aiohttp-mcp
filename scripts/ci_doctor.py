@@ -7,29 +7,35 @@ Usage, from the workflow, with the standard library only::
     ci_doctor.py RESULT RUN_URL  # prints the title and body of the issue, or the reason for none
 """
 
+import html
 import json
 import re
 import sys
 from pathlib import Path
 from typing import Any
 
-# Not the @ of `actions/checkout@v7` or of an email address
-_MENTION = re.compile(r"(?<![\w/.-])@(?=\w)")
+# GitHub makes no mention after a letter or digit: `actions/checkout@v7` and email addresses stay as they are
+_MENTION = re.compile(r"(?<![A-Za-z0-9])@")
+_REFERENCE = re.compile(r"&#?\w+;")
+_SILENT_AT = "@\N{ZERO WIDTH SPACE}"
 
 
 def _text(text: str) -> str:
     """``text`` without control characters, and with mentions that notify nobody."""
     text = "".join(char for char in text if char.isprintable() or char in "\n\t").strip()
-    return _MENTION.sub("@\N{ZERO WIDTH SPACE}", text)
+    text = _MENTION.sub(_SILENT_AT, text)
+    return _REFERENCE.sub(lambda match: _SILENT_AT if html.unescape(match[0]) == "@" else match[0], text)
 
 
 def issue(result: dict[str, Any], run_url: str) -> dict[str, str]:
     """The ``title`` and ``body`` to open, or only the ``reason`` for no issue; ``ValueError`` for an unfit one."""
-    if "sk-ant-" in json.dumps(result):
+    reason, title = (" ".join(_text(result[key]).split()) for key in ("reason", "title"))
+    body = _text(result["body"])
+    # Also as cleaned and as shown: dropping a character or decoding a reference can put a token together
+    if any("sk-ant-" in html.unescape(text) for text in (*map(str, result.values()), reason, title, body)):
         raise ValueError("The result holds a token")
     if not result["open_issue"]:
-        return {"reason": " ".join(_text(result["reason"]).split())}
-    title, body = " ".join(_text(result["title"]).split()), _text(result["body"])
+        return {"reason": reason}
     if not title or not body:
         raise ValueError("The issue has no title or no body")
     footer = f"\n\n---\nOpened by the [CI Doctor]({run_url}), an automated agent."
