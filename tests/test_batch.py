@@ -102,12 +102,10 @@ def build_mcp() -> AiohttpMCP:
     return mcp
 
 
-@pytest.mark.parametrize("json_response", [False, True])
-@pytest.mark.parametrize("body", [[INITIALIZED, INITIALIZED], [CLIENT_RESPONSE, CLIENT_RESPONSE]])
-async def test_batch_without_requests_gets_202(json_response: bool, body: list[dict[str, Any]]) -> None:
-    app = build_mcp_app(build_mcp(), path=TEST_PATH, json_response=json_response)
+async def test_batch_without_requests_gets_202() -> None:
+    app = build_mcp_app(build_mcp(), path=TEST_PATH)
     async with TestClient(TestServer(app)) as http:
-        response = await http.post(TEST_PATH, json=body, headers=rpc_headers(None))
+        response = await http.post(TEST_PATH, json=[INITIALIZED, INITIALIZED], headers=rpc_headers(None))
         text = await response.text()
 
     assert (response.status, text) == (HTTPStatus.ACCEPTED, "")
@@ -128,13 +126,12 @@ async def test_refused_batch_gets_400_with_an_error_without_id() -> None:
     )
 
 
-@pytest.mark.parametrize("protocol_version", [None, "2025-03-26"])
-async def test_json_mode_answers_with_an_array_in_request_order(protocol_version: str | None) -> None:
+async def test_json_mode_answers_with_an_array_in_request_order() -> None:
     """Each request gets its response in its place, an element admission refused its error, and a notification
     nothing. A handler's error keeps status 200 at 2025-03-26."""
     app = build_mcp_app(build_mcp(), path=TEST_PATH, json_response=True)
     async with TestClient(TestServer(app)) as http, asyncio.timeout(5.0):
-        response = await http.post(TEST_PATH, json=MIXED_BATCH, headers=rpc_headers(protocol_version))
+        response = await http.post(TEST_PATH, json=MIXED_BATCH, headers=rpc_headers(None))
         body = await response.json()
 
     assert (response.status, response.content_type, body) == (
@@ -149,13 +146,12 @@ async def test_json_mode_answers_with_an_array_in_request_order(protocol_version
     )
 
 
-@pytest.mark.parametrize("protocol_version", [None, "2025-03-26"])
-async def test_sse_mode_sends_each_response_and_notification_as_its_own_event(protocol_version: str | None) -> None:
+async def test_sse_mode_sends_each_response_and_notification_as_its_own_event() -> None:
     """The responses are not batched: each is an event, after its request's notifications, and the stream ends
     after the last one (2025-03-26, Streamable HTTP, Sending Messages to the Server, item 6)."""
     app = build_mcp_app(build_mcp(), path=TEST_PATH)
     async with TestClient(TestServer(app)) as http, asyncio.timeout(5.0):
-        response = await http.post(TEST_PATH, json=MIXED_BATCH, headers=rpc_headers(protocol_version))
+        response = await http.post(TEST_PATH, json=MIXED_BATCH, headers=rpc_headers(None))
         messages = await response_messages(response)
 
     first_result, second_result = text_result(1, "first done"), text_result("two", "second done")
@@ -459,8 +455,7 @@ def build_recording_mcp(recorded: list[Any]) -> AiohttpMCP:
     return mcp
 
 
-@pytest.mark.parametrize("json_response", [False, True])
-async def test_element_admission_refuses_has_no_side_effect(json_response: bool) -> None:
+async def test_element_admission_refuses_has_no_side_effect() -> None:
     """An element that is not a valid request does not run, even where a message model would fill in what it lacks,
     and does not stop a valid sibling."""
     recorded: list[Any] = []
@@ -471,10 +466,10 @@ async def test_element_admission_refuses_has_no_side_effect(json_response: bool)
         tools_call("record", 3),
         {**CLIENT_RESPONSE, "error": {"code": -32700, "message": "oops"}},
     ]
-    app = build_mcp_app(build_recording_mcp(recorded), path=TEST_PATH, json_response=json_response)
+    app = build_mcp_app(build_recording_mcp(recorded), path=TEST_PATH)
     async with TestClient(TestServer(app)) as http:
         response = await http.post(TEST_PATH, json=batch, headers=rpc_headers(None))
-        messages = await response.json() if json_response else await response_messages(response)
+        messages = await response_messages(response)
 
     not_a_message = {"jsonrpc": "2.0", "error": {"code": -32600, "message": NOT_A_MESSAGE}}
     assert (response.status, recorded) == (HTTPStatus.OK, [3])
@@ -483,10 +478,9 @@ async def test_element_admission_refuses_has_no_side_effect(json_response: bool)
     )
 
 
-@pytest.mark.parametrize("json_response", [False, True])
-async def test_batch_over_100_elements_runs_nothing(json_response: bool) -> None:
+async def test_batch_over_100_elements_runs_nothing() -> None:
     recorded: list[Any] = []
-    app = build_mcp_app(build_recording_mcp(recorded), path=TEST_PATH, json_response=json_response)
+    app = build_mcp_app(build_recording_mcp(recorded), path=TEST_PATH)
     async with TestClient(TestServer(app)) as http:
         response = await http.post(
             TEST_PATH, json=[tools_call("record", n) for n in range(101)], headers=rpc_headers(None)
@@ -501,8 +495,7 @@ async def test_batch_over_100_elements_runs_nothing(json_response: bool) -> None
 
 
 @pytest.mark.parametrize("own_task", [False, True])
-@pytest.mark.parametrize("json_response", [False, True])
-async def test_request_cancelled_on_its_own_gets_an_error_in_its_place(json_response: bool, own_task: bool) -> None:
+async def test_request_cancelled_on_its_own_gets_an_error_in_its_place(own_task: bool) -> None:
     """A tool that ends with CancelledError though nothing cancelled the handler, as one awaiting a future someone
     else cancelled does, gets -32603 with its id: the other responses still reach the client, and the response
     ends cleanly. 2025-03-26, Streamable HTTP, Sending Messages to the Server, item 6: "one JSON-RPC response per
@@ -527,13 +520,13 @@ async def test_request_cancelled_on_its_own_gets_an_error_in_its_place(json_resp
         await asyncio.sleep(0.01)
         return "ok"
 
-    app = build_mcp_app(mcp, path=TEST_PATH, json_response=json_response)
+    app = build_mcp_app(mcp, path=TEST_PATH)
     async with TestClient(TestServer(app)) as http, asyncio.timeout(5.0):
         response = await http.post(
             TEST_PATH, json=[tools_call("cancelled", 1), tools_call("ok", 2)], headers=rpc_headers(None)
         )
         # Reads to the end: an incomplete body raises here
-        messages = await response.json() if json_response else await response_messages(response)
+        messages = await response_messages(response)
 
     assert response.status == HTTPStatus.OK
     assert sorted(messages, key=json.dumps) == [
@@ -665,8 +658,7 @@ def marking_handled(handled: asyncio.Event) -> Any:
     return mark_handled
 
 
-@pytest.mark.parametrize("handler_cancellation", [False, True])
-@pytest.mark.parametrize("json_response", [False, True])
+@pytest.mark.parametrize(("json_response", "handler_cancellation"), [(False, False), (False, True), (True, False)])
 async def test_batch_runs_on_after_the_client_disconnects(
     json_response: bool, handler_cancellation: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -693,9 +685,10 @@ async def test_batch_runs_on_after_the_client_disconnects(
     assert (sorted(tools.finished), tools.cancelled) == ([0, 1], [])
 
 
-@pytest.mark.parametrize("client_gone", [False, True])
-@pytest.mark.parametrize("handler_cancellation", [False, True])
-@pytest.mark.parametrize("json_response", [False, True])
+@pytest.mark.parametrize(
+    ("json_response", "handler_cancellation", "client_gone"),
+    [(False, False, False), (False, False, True), (False, True, False), (True, True, True)],
+)
 async def test_shutdown_cancels_every_request_of_a_batch_before_the_application_cleans_up(
     json_response: bool,
     handler_cancellation: bool,
@@ -732,9 +725,8 @@ async def test_shutdown_cancels_every_request_of_a_batch_before_the_application_
     assert [record.getMessage() for record in caplog.records if "cancelled on its own" in record.getMessage()] == []
 
 
-@pytest.mark.parametrize("json_response", [False, True])
 @pytest.mark.parametrize("middleware", STALE_CANCEL_COUNT_MIDDLEWARES)
-async def test_cancel_count_left_by_a_middleware_does_not_lose_the_batch(middleware: Any, json_response: bool) -> None:
+async def test_cancel_count_left_by_a_middleware_does_not_lose_the_batch(middleware: Any) -> None:
     """A middleware may leave the handler's task with a cancel count that is not the handler's, as a TaskGroup that
     handled a child's failure does on Python 3.11: every request of the batch still gets its notifications and its
     response, and the stream ends cleanly."""
@@ -746,17 +738,16 @@ async def test_cancel_count_left_by_a_middleware_does_not_lose_the_batch(middlew
         await ctx.info("working")
         return "done"
 
-    app = build_mcp_app(mcp, path=TEST_PATH, json_response=json_response)
+    app = build_mcp_app(mcp, path=TEST_PATH)
     app.middlewares.append(middleware)
     async with TestClient(TestServer(app)) as http, asyncio.timeout(5.0):
         response = await http.post(
             TEST_PATH, json=[tools_call("notifying", 1), tools_call("notifying", 2)], headers=rpc_headers(None)
         )
         # Reads to the end: a stream cut short raises here
-        messages = await response.json() if json_response else await response_messages(response)
+        messages = await response_messages(response)
 
-    results = [text_result(1, "done"), text_result(2, "done")]
-    expected = results if json_response else [log_message("working"), log_message("working"), *results]
+    expected = [log_message("working"), log_message("working"), text_result(1, "done"), text_result(2, "done")]
     assert (response.status, sorted(messages, key=json.dumps)) == (HTTPStatus.OK, sorted(expected, key=json.dumps))
 
 

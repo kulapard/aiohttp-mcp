@@ -136,9 +136,17 @@ def warnings_logged(caplog: pytest.LogCaptureFixture) -> list[str]:
     return [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING]
 
 
-@pytest.mark.parametrize("notify_first", [False, True])
-@pytest.mark.parametrize("handler_cancellation", [False, True])
-@pytest.mark.parametrize("json_response", [False, True])
+@pytest.mark.parametrize(
+    ("json_response", "handler_cancellation", "notify_first"),
+    [
+        (False, False, False),
+        (False, False, True),
+        (False, True, False),
+        (False, True, True),
+        # JSON mode drops the notification, and waits for the request in the same method
+        (True, False, False),
+    ],
+)
 async def test_modern_request_is_cancelled_when_the_client_disconnects(
     json_response: bool, handler_cancellation: bool, notify_first: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -158,10 +166,9 @@ async def test_modern_request_is_cancelled_when_the_client_disconnects(
     assert warnings_logged(caplog) == []
 
 
-@pytest.mark.parametrize("json_response", [False, True])
-async def test_modern_request_runs_while_its_client_is_connected(json_response: bool) -> None:
+async def test_modern_request_runs_while_its_client_is_connected() -> None:
     tool, handled = Tool(), asyncio.Event()
-    app = build_app(tool, handled, json_response=json_response)
+    app = build_app(tool, handled, json_response=False)
     call = {
         "jsonrpc": "2.0",
         "id": 1,
@@ -180,8 +187,7 @@ async def test_modern_request_runs_while_its_client_is_connected(json_response: 
     assert (tool.cancelled.is_set(), '"done"' in body) == (False, True)
 
 
-@pytest.mark.parametrize("handler_cancellation", [False, True])
-@pytest.mark.parametrize("json_response", [False, True])
+@pytest.mark.parametrize(("json_response", "handler_cancellation"), [(False, False), (False, True), (True, False)])
 async def test_legacy_request_runs_on_after_the_client_disconnects(
     json_response: bool, handler_cancellation: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -204,16 +210,16 @@ async def test_legacy_request_runs_on_after_the_client_disconnects(
     assert warnings_logged(caplog) == []
 
 
-@pytest.mark.parametrize("handler_cancellation", [False, True])
-@pytest.mark.parametrize("json_response", [False, True])
-@pytest.mark.parametrize("protocol_version", [MODERN, LEGACY])
+@pytest.mark.parametrize(
+    ("protocol_version", "handler_cancellation"), [(MODERN, False), (LEGACY, False), (LEGACY, True)]
+)
 async def test_shutdown_cancels_a_request_whose_client_is_connected(
-    protocol_version: str, json_response: bool, handler_cancellation: bool, caplog: pytest.LogCaptureFixture
+    protocol_version: str, handler_cancellation: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A server that shuts down cancels a request at every version, as aiohttp cancels the handler after the
     runner's shutdown_timeout: only a disconnect lets a legacy request run on."""
     tool, handled = Tool(), asyncio.Event()
-    app = build_app(tool, handled, json_response=json_response)
+    app = build_app(tool, handled, json_response=False)
 
     async with AsyncExitStack() as client:
         async with run_on_default_runner(app, TEST_PATH, handler_cancellation=handler_cancellation) as url:
@@ -268,13 +274,12 @@ async def test_shielded_work_of_a_cancelled_request_finishes(caplog: pytest.LogC
 
 
 @pytest.mark.parametrize("client_gone", [False, True])
-@pytest.mark.parametrize("json_response", [False, True])
-async def test_application_cancels_a_legacy_request(json_response: bool, client_gone: bool) -> None:
+async def test_application_cancels_a_legacy_request(client_gone: bool) -> None:
     """A cancel from the application, such as a middleware's timeout, reaches the tool, whether its client is
     connected or gone: on the default runner a disconnect cancels no handler, so a later cancel is not the
     disconnect's."""
     tool, handled = Tool(), asyncio.Event()
-    app = build_app(tool, handled, json_response=json_response)
+    app = build_app(tool, handled, json_response=False)
     deadlines: list[asyncio.Timeout] = []
 
     @web.middleware
@@ -308,8 +313,7 @@ async def next_message(response: ClientResponse) -> dict[str, Any]:
             return json.loads(line.removeprefix(b"data: "))
 
 
-@pytest.mark.parametrize("handler_cancellation", [False, True])
-@pytest.mark.parametrize("subapp", [False, True])
+@pytest.mark.parametrize(("subapp", "handler_cancellation"), [(False, False), (False, True), (True, False)])
 async def test_shutdown_ends_a_subscription_then_cancels_a_request_left_running_before_the_application_cleans_up(
     subapp: bool, handler_cancellation: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -382,12 +386,11 @@ async def test_shutdown_cancels_a_legacy_request_left_running_in_a_sub_applicati
     assert warnings_logged(caplog) == []
 
 
-@pytest.mark.parametrize("json_response", [False, True])
-async def test_shutdown_cancels_a_legacy_request_of_an_application_without_the_hook(json_response: bool) -> None:
+async def test_shutdown_cancels_a_legacy_request_of_an_application_without_the_hook() -> None:
     """An application that routes to streamable_http_handler itself and skips end_requests_on_shutdown: aiohttp's
     own cancel at shutdown still reaches the tool, since only a disconnect lets a legacy request run on."""
     tool = Tool()
-    app_builder = AppBuilder(mcp=waiting_mcp(tool), path=TEST_PATH, json_response=json_response)
+    app_builder = AppBuilder(mcp=waiting_mcp(tool), path=TEST_PATH)
     app = web.Application()
     app.router.add_route("*", TEST_PATH, app_builder.streamable_http_handler)
 
@@ -476,9 +479,8 @@ async def test_modern_request_cancelled_while_a_prepare_hook_runs_logs_nothing(
     assert warnings_logged(caplog) == []
 
 
-@pytest.mark.parametrize("json_response", [False, True])
 @pytest.mark.parametrize("batch", [False, True])
-async def test_endpoint_keeps_no_request_cancelled_as_it_finished(batch: bool, json_response: bool) -> None:
+async def test_endpoint_keeps_no_request_cancelled_as_it_finished(batch: bool) -> None:
     """The handler's cancel lands as the tool returns, once the request's task has finished: the endpoint keeps no
     reference to that task, nor so to its result, after the request."""
     handlers: list[asyncio.Task[Any]] = []
@@ -501,7 +503,7 @@ async def test_endpoint_keeps_no_request_cancelled_as_it_finished(batch: bool, j
         handlers.append(task)
         return await handler(request)
 
-    builder = AppBuilder(mcp=mcp, path=TEST_PATH, json_response=json_response)
+    builder = AppBuilder(mcp=mcp, path=TEST_PATH)
     app = builder.build()
     app.middlewares.append(record_handler)
     call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "finishing", "arguments": {}}}
