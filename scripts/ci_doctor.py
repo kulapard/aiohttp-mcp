@@ -17,6 +17,8 @@ from typing import Any
 # GitHub makes no mention after a letter or digit: `actions/checkout@v7` and email addresses stay as they are
 _MENTION = re.compile(r"(?<![A-Za-z0-9])@")
 _REFERENCE = re.compile(r"&#?\w+;")
+# A Claude token without its punctuation. Only its known kinds: "risk anticipated" holds "skant" too
+_TOKEN = re.compile(r"skant(oat|api|ort|sid|admin)\d\d")
 _SILENT_AT = "@\N{ZERO WIDTH SPACE}"
 
 
@@ -27,12 +29,17 @@ def _text(text: str) -> str:
     return _REFERENCE.sub(lambda match: _SILENT_AT if html.unescape(match[0]) == "@" else match[0], text)
 
 
+def _has_token(text: str) -> bool:
+    """Whether ``text`` holds a Claude token, however Markdown, HTML or stray characters split it."""
+    shown = re.sub(r"<[^>]*>", "", html.unescape(text))
+    return "sk-ant-" in text or _TOKEN.search(re.sub(r"[^A-Za-z0-9]", "", shown)) is not None
+
+
 def issue(result: dict[str, Any], run_url: str) -> dict[str, str]:
     """The ``title`` and ``body`` to open, or only the ``reason`` for no issue; ``ValueError`` for an unfit one."""
     reason, title = (" ".join(_text(result[key]).split()) for key in ("reason", "title"))
     body = _text(result["body"])
-    # Also as cleaned and as shown: dropping a character or decoding a reference can put a token together
-    if any("sk-ant-" in html.unescape(text) for text in (*map(str, result.values()), reason, title, body)):
+    if any(_has_token(result[key]) for key in ("reason", "title", "body")):
         raise ValueError("The result holds a token")
     if not result["open_issue"]:
         return {"reason": reason}

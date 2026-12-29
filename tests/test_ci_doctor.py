@@ -39,7 +39,9 @@ def test_encoded_mentions_notify_nobody(reference: str) -> None:
     assert issue(result(body=f"ask {reference}someone"), URL)["body"].startswith("ask @\u200bsomeone")
 
 
-@pytest.mark.parametrize("text", ["a &lt; b &amp;&amp; c", "actions/checkout@v7", "a@example.com"])
+@pytest.mark.parametrize(
+    "text", ["a &lt; b &amp;&amp; c", "a risk anticipated in 2026", "actions/checkout@v7", "a@example.com"]
+)
 def test_other_text_stays(text: str) -> None:
     assert issue(result(body=text), URL)["body"].startswith(text)
 
@@ -48,7 +50,18 @@ def test_control_characters_are_dropped() -> None:
     assert issue(result(body="a\x00\x1b[31mb\n\tc"), URL)["body"].startswith("a[31mb\n\tc")
 
 
-@pytest.mark.parametrize("token", ["sk-ant-oat01-x", "sk-\u200bant-oat01-x", "sk&#45;ant-oat01-x"])
+@pytest.mark.parametrize(
+    "token",
+    [
+        "sk-ant-x",
+        "sk-ant-oat01-x",
+        "sk-\u200bant-oat01-x",
+        "sk&#45;ant-oat01-x",
+        r"sk\-ant\-oat01-x",
+        r"sk&#45;ant\-oat01-x",
+        "sk-<b></b>ant-**api03**-x",
+    ],
+)
 @pytest.mark.parametrize("field", ["title", "body", "reason"])
 def test_token_is_refused(field: str, token: str) -> None:
     with pytest.raises(ValueError, match="token"):
