@@ -65,6 +65,7 @@ async def post(app: web.Application, headers: dict[str, str], body: str = PING) 
     ("allowed_origins", "headers", "allowed"),
     [
         # One of each decision: which values pass is a row of test_origin_check
+        pytest.param(None, {"Origin": FOREIGN}, False, id="default-foreign"),
         pytest.param([LISTED], {"Origin": LISTED}, True, id="list-listed"),
         pytest.param([LISTED], {"Origin": "http://localhost:6274"}, False, id="list-not-listed"),
         # An empty list is not the default: no entry point may take it for None
