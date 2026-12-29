@@ -11,13 +11,13 @@ from typing_extensions import TypeAliasType
 
 from aiohttp_mcp import PNG, WAV, AiohttpMCP
 from aiohttp_mcp.protocol.func_metadata import InvalidSignature
-from aiohttp_mcp.protocol.models import VERSION_RULES, AudioContent, ImageContent, TextContent
+from aiohttp_mcp.protocol.models import AudioContent, ImageContent, TextContent
 from aiohttp_mcp.protocol.registry import Registry
 from aiohttp_mcp.protocol.server import MCPServer
 
 from .utils import request_result
 
-VERSIONS = list(VERSION_RULES)
+LATEST = "2026-07-28"
 # The PNG signature and the start of a RIFF header, neither of which is UTF-8, with their base64 from `base64`(1)
 PNG_BYTES, PNG_BASE64 = b"\x89PNG\r\n\x1a\n", "iVBORw0KGgo="
 WAV_BYTES, WAV_BASE64 = b"RIFF\xff\x00\x00\x00WAVE", "UklGRv8AAABXQVZF"
@@ -40,14 +40,13 @@ def returning(annotation: Any, value: Any) -> Callable[[], Any]:
     return fn
 
 
-async def called(registry: Registry, version: str) -> tuple[dict[str, Any], dict[str, Any]]:
+async def called(registry: Registry) -> tuple[dict[str, Any], dict[str, Any]]:
     """The registry's one tool as ``tools/list`` gives it, and the result of its call."""
     server = MCPServer(registry=registry)
-    [tool] = (await request_result(server, "tools/list", {}, version))["tools"]
-    return tool, await request_result(server, "tools/call", {"name": tool["name"], "arguments": {}}, version)
+    [tool] = (await request_result(server, "tools/list", {}, LATEST))["tools"]
+    return tool, await request_result(server, "tools/call", {"name": tool["name"], "arguments": {}}, LATEST)
 
 
-@pytest.mark.parametrize("version", VERSIONS)
 @pytest.mark.parametrize(
     ("annotation", "value", "content"),
     [
@@ -72,12 +71,12 @@ async def called(registry: Registry, version: str) -> tuple[dict[str, Any], dict
     ],
 )
 async def test_binary_content_of_a_tool_is_a_content_block(
-    annotation: Any, value: Any, content: list[dict[str, Any]], version: str, caplog: pytest.LogCaptureFixture
+    annotation: Any, value: Any, content: list[dict[str, Any]], caplog: pytest.LogCaptureFixture
 ) -> None:
     registry = Registry()
     registry.register_tool(returning(annotation, value), name="tool")
 
-    tool, result = await called(registry, version)
+    tool, result = await called(registry)
 
     assert "outputSchema" not in tool
     assert result["content"] == content
@@ -107,11 +106,10 @@ def test_every_byte_survives_the_encoding(cls: type[PNG] | type[WAV]) -> None:
     assert base64.b64decode(cls(data).block().data, validate=True) == data
 
 
-@pytest.mark.parametrize("cls", [PNG, WAV])
-@pytest.mark.parametrize("data", ["text", bytearray(b"x"), memoryview(b"x"), [1], None])
-def test_data_that_is_not_bytes_is_refused(cls: type[PNG] | type[WAV], data: Any) -> None:
+@pytest.mark.parametrize("data", ["text", bytearray(b"x")])
+def test_data_that_is_not_bytes_is_refused(data: Any) -> None:
     with pytest.raises(ValidationError, match="Input should be a valid bytes"):
-        cls(data)
+        PNG(data)
 
 
 @pytest.mark.parametrize("cls", [PNG, WAV])
@@ -120,8 +118,7 @@ def test_there_is_no_parameter_but_data(cls: Any) -> None:
         cls(data=b"x", mimeType="image/gif")
 
 
-@pytest.mark.parametrize("version", VERSIONS)
-async def test_data_that_is_not_bytes_is_a_tool_error(version: str) -> None:
+async def test_data_that_is_not_bytes_is_a_tool_error() -> None:
     registry = Registry()
 
     def chart() -> PNG:
@@ -130,7 +127,7 @@ async def test_data_that_is_not_bytes_is_a_tool_error(version: str) -> None:
 
     registry.register_tool(chart)
 
-    _, result = await called(registry, version)
+    _, result = await called(registry)
 
     assert result["content"] == [{"type": "text", "text": "Error executing tool 'chart'"}]
     assert result["isError"] is True

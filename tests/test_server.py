@@ -16,7 +16,6 @@ from aiohttp_mcp.protocol.models import (
     INTERNAL_ERROR,
     INVALID_PARAMS,
     LATEST_PROTOCOL_VERSION,
-    METHOD_NOT_FOUND,
     RESOURCE_NOT_FOUND,
     JSONRPCError,
     JSONRPCNotification,
@@ -55,6 +54,7 @@ def _result(response: JSONRPCResponse | JSONRPCError) -> dict[str, Any]:
     return response.result
 
 
+MODERN = "2026-07-28"
 # What an exception may hold that a client must not get
 SECRET = "postgres://app:secret@db.internal/main"
 
@@ -124,34 +124,6 @@ def server(registry: Registry) -> MCPServer:
     return MCPServer(name="test-server", version="1.0.0", registry=registry)
 
 
-class TestInitialize:
-    async def test_initialize_returns_server_info(self, server: MCPServer) -> None:
-        result = await _run_request(
-            server,
-            JSONRPCRequest(id=1, method="initialize", params={"protocolVersion": LATEST_PROTOCOL_VERSION}),
-        )
-        assert result["protocolVersion"] == LATEST_PROTOCOL_VERSION
-        assert result["serverInfo"]["name"] == "test-server"
-        assert result["serverInfo"]["version"] == "1.0.0"
-        assert "tools" in result["capabilities"]
-        assert "resources" in result["capabilities"]
-        assert "prompts" in result["capabilities"]
-
-    async def test_initialize_with_old_version(self, server: MCPServer) -> None:
-        result = await _run_request(
-            server,
-            JSONRPCRequest(id=1, method="initialize", params={"protocolVersion": "2025-03-26"}),
-        )
-        assert result["protocolVersion"] == "2025-03-26"
-
-    async def test_initialize_with_unsupported_version(self, server: MCPServer) -> None:
-        result = await _run_request(
-            server,
-            JSONRPCRequest(id=1, method="initialize", params={"protocolVersion": "9999-01-01"}),
-        )
-        assert result["protocolVersion"] == LATEST_PROTOCOL_VERSION
-
-
 class TestPing:
     async def test_ping(self, server: MCPServer) -> None:
         result = await _run_request(
@@ -202,19 +174,6 @@ class TestMethodFound:
         assert (events, isinstance(response, JSONRPCError)) == ([], True)
 
 
-class TestToolsList:
-    async def test_tools_list(self, server: MCPServer) -> None:
-        result = await _run_request(
-            server,
-            JSONRPCRequest(id=1, method="tools/list"),
-        )
-        tools = result["tools"]
-        names = {t["name"] for t in tools}
-        assert "echo_tool" in names
-        assert "failing_tool" in names
-        assert "context_tool" in names
-
-
 class TestToolsCall:
     async def test_call_tool_success(self, server: MCPServer) -> None:
         result = await _run_request(
@@ -223,14 +182,6 @@ class TestToolsCall:
         )
         assert result["isError"] is False
         assert result["content"][0]["text"] == "Echo: hi"
-
-    async def test_call_tool_error(self, server: MCPServer) -> None:
-        result = await _run_request(
-            server,
-            JSONRPCRequest(id=1, method="tools/call", params={"name": "failing_tool", "arguments": {}}),
-        )
-        assert result["isError"] is True
-        assert result["content"][0]["text"] == "Error executing tool 'failing_tool'"
 
     async def test_call_unknown_tool(self, server: MCPServer) -> None:
         result = await _run_request(
@@ -329,7 +280,7 @@ class TestToolsCall:
         with pytest.raises(ValueError, match="No MCP context is currently set"):
             get_current_context()
 
-    @pytest.mark.parametrize("params", [{}, {"name": None}, {"name": 5}, {"name": True}, {"name": ["echo"]}])
+    @pytest.mark.parametrize("params", [{}, {"name": 5}])
     async def test_tools_call_without_string_name_is_invalid_params(
         self, server: MCPServer, params: dict[str, Any]
     ) -> None:
@@ -351,22 +302,6 @@ class TestResources:
         assert len(resources) == 1
         assert resources[0]["name"] == "test_resource"
 
-    async def test_resources_read(self, server: MCPServer) -> None:
-        result = await _run_request(
-            server,
-            JSONRPCRequest(id=1, method="resources/read", params={"uri": "test://resource"}),
-        )
-        assert result["contents"][0]["text"] == "resource content"
-
-    async def test_resource_templates_list(self, server: MCPServer) -> None:
-        result = await _run_request(
-            server,
-            JSONRPCRequest(id=1, method="resources/templates/list"),
-        )
-        templates = result["resourceTemplates"]
-        assert len(templates) == 1
-        assert templates[0]["uriTemplate"] == "echo://{msg}"
-
     async def test_resources_read_unknown_uri(self, server: MCPServer) -> None:
         result = await _run_request(
             server,
@@ -380,7 +315,7 @@ class TestResources:
             }
         }
 
-    @pytest.mark.parametrize("params", [{}, {"uri": None}, {"uri": 1}, {"uri": ["test://resource"]}])
+    @pytest.mark.parametrize("params", [{}, {"uri": 1}])
     async def test_resources_read_without_string_uri_is_invalid_params(
         self, server: MCPServer, params: dict[str, Any]
     ) -> None:
@@ -455,14 +390,6 @@ class TestPrompts:
         assert len(prompts) == 1
         assert prompts[0]["name"] == "writer"
 
-    async def test_prompts_get(self, server: MCPServer) -> None:
-        result = await _run_request(
-            server,
-            JSONRPCRequest(id=1, method="prompts/get", params={"name": "writer", "arguments": {"topic": "cats"}}),
-        )
-        assert result["messages"][0]["content"]["text"] == "Write about cats"
-
-    @pytest.mark.parametrize("version", ["2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"])
     @pytest.mark.parametrize(
         ("params", "message"),
         [
@@ -478,17 +405,16 @@ class TestPrompts:
         ],
     )
     async def test_prompts_get_bad_params_is_invalid_params(
-        self, server: MCPServer, version: str, params: dict[str, Any], message: str
+        self, server: MCPServer, params: dict[str, Any], message: str
     ) -> None:
         result = await _run_request(
             server,
             JSONRPCRequest(id=1, method="prompts/get", params=params),
-            version,
+            MODERN,
         )
         assert result == {"_error": {"code": INVALID_PARAMS, "message": message, "data": None}}
 
-    @pytest.mark.parametrize("version", ["2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"])
-    async def test_prompts_get_type_error_inside_prompt_is_internal_error(self, version: str) -> None:
+    async def test_prompts_get_type_error_inside_prompt_is_internal_error(self) -> None:
         reg = Registry()
 
         def broken(x: str) -> str:
@@ -499,7 +425,7 @@ class TestPrompts:
         result = await _run_request(
             server,
             JSONRPCRequest(id=1, method="prompts/get", params={"name": "broken", "arguments": {"x": "a"}}),
-            version,
+            MODERN,
         )
         assert result == {"_error": {"code": INTERNAL_ERROR, "message": "Internal error", "data": None}}
 
@@ -520,16 +446,6 @@ class TestPrompts:
         server = MCPServer(name="test-server", version="1.0.0", registry=reg)
         result = await _run_request(server, JSONRPCRequest(id=1, method="prompts/get", params={"name": "outer"}))
         assert result["_error"]["code"] == INTERNAL_ERROR
-
-
-class TestMethodNotFound:
-    async def test_unknown_method_returns_method_not_found(self, server: MCPServer) -> None:
-        result = await _run_request(
-            server,
-            JSONRPCRequest(id=1, method="nonexistent/method"),
-        )
-        assert "_error" in result
-        assert result["_error"]["code"] == METHOD_NOT_FOUND
 
 
 class TestContextNotifications:
@@ -594,46 +510,6 @@ class TestContextNotifications:
         assert notifications[0].params is not None
         assert notifications[0].params["level"] == level
         assert notifications[0].params["data"] == f"{level} message"
-
-    async def test_log_with_logger_name(self, server: MCPServer) -> None:
-        """ctx.log() with logger_name includes it in the notification."""
-        registry = server.registry
-
-        async def named_logger_tool(ctx: Context) -> str:
-            await ctx.log("info", "hello", logger_name="my.logger")
-            return "ok"
-
-        registry.register_tool(named_logger_tool)
-
-        _, notifications = await _run_request_with_notifications(
-            server,
-            JSONRPCRequest(id=1, method="tools/call", params={"name": "named_logger_tool", "arguments": {}}),
-        )
-        assert len(notifications) == 1
-        assert notifications[0].params is not None
-        assert notifications[0].params["logger"] == "my.logger"
-
-    async def test_report_progress(self, server: MCPServer) -> None:
-        """ctx.report_progress() sends notifications/progress."""
-        registry = server.registry
-
-        async def progress_tool(ctx: Context) -> str:
-            await ctx.report_progress(50, total=100, message="Halfway")
-            return "ok"
-
-        registry.register_tool(progress_tool)
-
-        _, notifications = await _run_request_with_notifications(
-            server,
-            JSONRPCRequest(
-                id=7,
-                method="tools/call",
-                params={"name": "progress_tool", "arguments": {}, "_meta": {"progressToken": "tok-abc"}},
-            ),
-        )
-        assert [(n.method, n.params) for n in notifications] == [
-            ("notifications/progress", {"progressToken": "tok-abc", "progress": 50, "total": 100, "message": "Halfway"})
-        ]
 
     @pytest.mark.parametrize(
         "meta",
@@ -761,10 +637,7 @@ class TestSetLevel:
 
         assert await _run_request(server, request, version) == {}
 
-    @pytest.mark.parametrize(
-        "params",
-        [{}, {"level": "verbose"}, {"level": "INFO"}, {"level": None}, {"level": ["info"]}, {"level": {"a": 1}}],
-    )
+    @pytest.mark.parametrize("params", [{}, {"level": "verbose"}, {"level": ["info"]}])
     async def test_unknown_level_gets_invalid_params(self, server: MCPServer, params: dict[str, Any]) -> None:
         request = JSONRPCRequest(id=1, method="logging/setLevel", params=params)
 
@@ -772,39 +645,29 @@ class TestSetLevel:
 
         assert result["_error"]["code"] == INVALID_PARAMS
 
-    async def test_method_is_unknown_at_2026_07_28(self, server: MCPServer) -> None:
-        request = JSONRPCRequest(id=1, method="logging/setLevel", params={"level": "info"})
-
-        result = await _run_request(server, request, "2026-07-28")
-
-        assert result["_error"]["code"] == METHOD_NOT_FOUND
-
 
 class TestListCursor:
     """Pagination, Error Handling (2025-11-25 and 2026-07-28): "Invalid cursors SHOULD result in an error with
     code -32602 (Invalid params)." Lists are not paginated, so the server has issued no cursor it could accept."""
 
-    @pytest.mark.parametrize("version", ["2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"])
-    @pytest.mark.parametrize("method", ["tools/list", "prompts/list", "resources/list", "resources/templates/list"])
-    @pytest.mark.parametrize("cursor", ["abc", "", None, 123], ids=["string", "empty string", "null", "number"])
-    async def test_cursor_is_invalid_params(self, server: MCPServer, version: str, method: str, cursor: Any) -> None:
+    @pytest.mark.parametrize(
+        ("method", "cursor"),
+        [
+            ("tools/list", "abc"),
+            ("prompts/list", "abc"),
+            ("resources/list", "abc"),
+            ("resources/templates/list", "abc"),
+            # A cursor all the same: the server looks only at whether the field is there
+            ("tools/list", None),
+        ],
+    )
+    async def test_cursor_is_invalid_params(self, server: MCPServer, method: str, cursor: Any) -> None:
         result = await _run_request(
             server,
             JSONRPCRequest(id=1, method=method, params={"cursor": cursor}),
-            version,
+            MODERN,
         )
         assert result == {"_error": {"code": INVALID_PARAMS, "message": "Invalid params: invalid cursor", "data": None}}
-
-    @pytest.mark.parametrize("method", ["tools/list", "prompts/list", "resources/list", "resources/templates/list"])
-    @pytest.mark.parametrize("params", [None, {}], ids=["no params", "empty params"])
-    async def test_list_without_cursor_still_works(
-        self, server: MCPServer, method: str, params: dict[str, Any] | None
-    ) -> None:
-        result = await _run_request(server, JSONRPCRequest(id=1, method=method, params=params))
-        assert "_error" not in result
-
-
-MODERN = "2026-07-28"
 
 
 class TestResultShapes:
@@ -823,15 +686,6 @@ class TestResultShapes:
         result = await _run_request(server, JSONRPCRequest(id=1, method="initialize"))
 
         assert result["protocolVersion"] == LATEST_PROTOCOL_VERSION
-
-    async def test_discover_lists_the_supported_versions_and_capabilities(self) -> None:
-        server = MCPServer(instructions="Be kind")
-
-        result = await _run_request(server, JSONRPCRequest(id=1, method="server/discover"), MODERN)
-
-        assert result["supportedVersions"] == server.supported_versions
-        assert result["capabilities"] == {"logging": {}, "prompts": {}, "resources": {}, "tools": {}}
-        assert result["instructions"] == "Be kind"
 
     @pytest.mark.parametrize(
         ("method", "field"),

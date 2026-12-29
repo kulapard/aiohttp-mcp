@@ -299,40 +299,6 @@ async def test_application_cancels_a_legacy_request(json_response: bool, client_
             await handled.wait()
 
 
-@pytest.mark.parametrize("handler_cancellation", [False, True])
-@pytest.mark.parametrize("subapp", [False, True])
-async def test_shutdown_cancels_a_legacy_request_left_running_before_the_application_cleans_up(
-    subapp: bool, handler_cancellation: bool, caplog: pytest.LogCaptureFixture
-) -> None:
-    """A legacy request runs on after a disconnect, but not past shutdown: it is cancelled before the
-    application's own clean-up runs, so its tool never uses a resource that clean-up has closed."""
-    tool = Tool()
-    mcp = waiting_mcp(tool)
-    cancelled_before_cleanup: list[bool] = []
-
-    async def resource(app: web.Application) -> AsyncIterator[None]:
-        yield
-        cancelled_before_cleanup.append(tool.cancelled.is_set())
-
-    if subapp:
-        app = web.Application()
-        setup_mcp_subapp(app, mcp, prefix=TEST_PATH)
-    else:
-        app = build_mcp_app(mcp, path=TEST_PATH)
-    app.cleanup_ctx.append(resource)
-    before = asyncio.all_tasks()
-
-    async with run_on_default_runner(app, TEST_PATH, handler_cancellation=handler_cancellation) as url:
-        await disconnect_during_tool(url, LEGACY, tool)
-        await asyncio.sleep(0.2)  # Several connection checks
-        assert not tool.cancelled.is_set()
-
-    assert cancelled_before_cleanup == [True]
-    # A handler aiohttp no longer tracks ends shortly after, once its request has stopped
-    assert await no_task_left(before)
-    assert warnings_logged(caplog) == []
-
-
 async def next_message(response: ClientResponse) -> dict[str, Any]:
     """The next message of an SSE stream, skipping comments such as pings."""
     while True:

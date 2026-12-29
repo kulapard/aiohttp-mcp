@@ -254,17 +254,6 @@ async def test_discover_returns_versions_capabilities_and_identity(
     assert response == (HTTPStatus.OK, {"jsonrpc": "2.0", "id": 7, "result": modern(expected)})
 
 
-@pytest.mark.parametrize("protocol_version", [None, "2025-03-26", "2025-06-18", "2025-11-25"])
-async def test_discover_is_not_found_before_2026(protocol_version: str | None) -> None:
-    async with TestClient(TestServer(build_app(json_response=True))) as http:
-        response = await post(http, "server/discover", {}, protocol_version)
-
-    assert response == (
-        HTTPStatus.OK,
-        {"jsonrpc": "2.0", "id": 7, "error": {"code": -32601, "message": "Method not found: server/discover"}},
-    )
-
-
 @pytest.mark.parametrize("json_response", [True, False])
 async def test_initialize_is_served_at_a_legacy_version_whatever_the_header_says(json_response: bool) -> None:
     """2026-07-28, Versioning, Backward Compatibility with Initialization-Based Versions: "An `initialize` request

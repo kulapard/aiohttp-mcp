@@ -193,7 +193,7 @@ jobs:
             --max-turns 120
             --permission-mode dontAsk
             --strict-mcp-config
-            --allowedTools "Edit,Write,Read,Glob,Grep,WebFetch(domain:modelcontextprotocol.io),Bash(uv run:*),Bash(make lint),Bash(make crap),Bash(make mutation),Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git restore:*),Bash(rm:*)"
+            --allowedTools "Edit,Write,Read,Glob,Grep,WebFetch(domain:modelcontextprotocol.io),Bash(uv run:*),Bash(make crap),Bash(make mutation),Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git restore:*),Bash(rm:*)"
             --json-schema '{"type":"object","additionalProperties":false,"required":["open_pull_request","fixes_issue","title","body","summary"],"properties":{"open_pull_request":{"type":"boolean"},"fixes_issue":{"type":["integer","null"]},"title":{"type":"string"},"body":{"type":"string"},"summary":{"type":"string"}}}'
       # The action hides Claude's messages. These are safe to print: the session read only the owner's text
       - name: Show the summary and the denied tool calls

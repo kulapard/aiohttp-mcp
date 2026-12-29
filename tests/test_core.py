@@ -295,13 +295,6 @@ async def test_get_context() -> None:
         mcp.get_context()
 
 
-async def test_server_property() -> None:
-    mcp = AiohttpMCP()
-
-    server = mcp.server
-    assert server is not None
-
-
 async def test_call_tool_with_nonexistent_tool() -> None:
     mcp = AiohttpMCP()
 

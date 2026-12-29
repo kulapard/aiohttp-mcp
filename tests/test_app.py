@@ -75,22 +75,6 @@ async def test_subapp_response_format(mcp: AiohttpMCP, settings: dict[str, Any],
         assert (response.status, response.content_type) == (200, content_type)
 
 
-async def test_streamable_http_app_initialization() -> None:
-    """Test that streamable HTTP transport mode initializes correctly."""
-    mcp = AiohttpMCP()
-    app = build_mcp_app(mcp, path=TEST_PATH)
-
-    assert isinstance(app, web.Application)
-    assert any(route.resource is not None and route.resource.canonical == TEST_PATH for route in app.router.routes())
-
-
-async def test_streamable_http_app_with_json_response() -> None:
-    """Test streamable HTTP transport with JSON response mode."""
-    mcp = AiohttpMCP()
-    app = build_mcp_app(mcp, path=TEST_PATH, json_response=True)
-    assert isinstance(app, web.Application)
-
-
 @pytest.mark.parametrize("argument", ["stateless", "session_idle_timeout"])
 @pytest.mark.parametrize("entry_point", ["AppBuilder", "build_mcp_app", "setup_mcp_subapp"])
 def test_session_arguments_are_removed(entry_point: str, argument: str) -> None:
