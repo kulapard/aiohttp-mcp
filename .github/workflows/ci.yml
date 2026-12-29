@@ -12,8 +12,15 @@ on:
   # On a branch that deletes or weakens tests: it runs every mutant, which a PR does not
   workflow_dispatch:
 
-# one running workflow per branch, others will wait
-concurrency: ${{ github.ref }}
+# One run at a time per branch. One more waits, and a newer one replaces it. A PR shares the group with the runs started
+# by hand on its branch. Those do not count for the required check, so start one only when no run of the PR waits.
+# A PR from a fork keeps its own ref: its branch can have the name of one here, such as master
+concurrency: >-
+  ${{
+    github.event.pull_request.head.repo.full_name == github.repository
+    && format('refs/heads/{0}', github.head_ref)
+    || github.ref
+  }}
 
 env:
   MIN_PYTHON_VERSION: "3.11"
