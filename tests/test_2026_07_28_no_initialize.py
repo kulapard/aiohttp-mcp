@@ -28,7 +28,7 @@ CLIENT_CAPABILITIES_KEY = "io.modelcontextprotocol/clientCapabilities"
 SERVER_INFO_META: dict[str, Any] = {"io.modelcontextprotocol/serverInfo": {"name": "test-server", "version": "1.0.0"}}
 
 
-def build_app(*, json_response: bool, instructions: str | None = None) -> web.Application:
+def build_app(*, instructions: str | None = None) -> web.Application:
     mcp = AiohttpMCP(name="test-server", instructions=instructions)
 
     @mcp.tool()
@@ -59,7 +59,7 @@ def build_app(*, json_response: bool, instructions: str | None = None) -> web.Ap
             _meta={"tag": "x"},
         )
 
-    return build_mcp_app(mcp, path=PATH, json_response=json_response)
+    return build_mcp_app(mcp, path=PATH)
 
 
 def text_result(text: str) -> dict[str, Any]:
@@ -94,7 +94,6 @@ async def post(
     return response.status, body
 
 
-@pytest.mark.parametrize("json_response", [True, False])
 @pytest.mark.parametrize(
     ("method", "params", "expected"),
     [
@@ -124,18 +123,17 @@ async def post(
     ],
 )
 async def test_request_without_initialize_is_served(
-    json_response: bool, method: str, params: dict[str, Any], expected: dict[str, Any]
+    method: str, params: dict[str, Any], expected: dict[str, Any]
 ) -> None:
-    async with TestClient(TestServer(build_app(json_response=json_response))) as http:
+    async with TestClient(TestServer(build_app())) as http:
         response = await post(http, method, {**params, **request_meta(MODERN)}, MODERN)
 
     assert response == (HTTPStatus.OK, {"jsonrpc": "2.0", "id": 7, "result": expected})
 
 
-@pytest.mark.parametrize("json_response", [True, False])
-async def test_invalid_request_is_rejected_with_400(json_response: bool) -> None:
-    """A refusal after parse is a 400 in both response modes; tests/test_admission.py has one row per rule."""
-    async with TestClient(TestServer(build_app(json_response=json_response))) as http:
+async def test_invalid_request_is_rejected_with_400() -> None:
+    """A refusal after parse is a 400; tests/test_admission.py has one row per rule."""
+    async with TestClient(TestServer(build_app())) as http:
         response = await post(http, "tools/list", {}, MODERN)
 
     assert response == (
@@ -151,7 +149,6 @@ async def test_invalid_request_is_rejected_with_400(json_response: bool) -> None
     )
 
 
-@pytest.mark.parametrize("json_response", [True, False])
 @pytest.mark.parametrize(
     ("protocol_version", "code"),
     [
@@ -161,10 +158,8 @@ async def test_invalid_request_is_rejected_with_400(json_response: bool) -> None
         pytest.param("2025-03-26", -32002, id="2025-03-26"),
     ],
 )
-async def test_unknown_resource_error_code_follows_the_version(
-    json_response: bool, protocol_version: str, code: int
-) -> None:
-    async with TestClient(TestServer(build_app(json_response=json_response))) as http:
+async def test_unknown_resource_error_code_follows_the_version(protocol_version: str, code: int) -> None:
+    async with TestClient(TestServer(build_app())) as http:
         response = await post(
             http, "resources/read", rpc_params(protocol_version, {"uri": "missing://x"}), protocol_version
         )
@@ -179,12 +174,9 @@ async def test_unknown_resource_error_code_follows_the_version(
     )
 
 
-@pytest.mark.parametrize("json_response", [True, False])
 @pytest.mark.parametrize("protocol_version", [MODERN, "2025-11-25"])
-async def test_resource_reading_another_unknown_uri_is_internal_error(
-    json_response: bool, protocol_version: str
-) -> None:
-    async with TestClient(TestServer(build_app(json_response=json_response))) as http:
+async def test_resource_reading_another_unknown_uri_is_internal_error(protocol_version: str) -> None:
+    async with TestClient(TestServer(build_app())) as http:
         response = await post(
             http, "resources/read", rpc_params(protocol_version, {"uri": "nested://resource"}), protocol_version
         )
@@ -195,7 +187,6 @@ async def test_resource_reading_another_unknown_uri_is_internal_error(
     )
 
 
-@pytest.mark.parametrize("json_response", [True, False])
 @pytest.mark.parametrize(
     ("method", "params", "payload_key"),
     [
@@ -214,14 +205,13 @@ async def test_resource_reading_another_unknown_uri_is_internal_error(
     ],
 )
 async def test_cacheable_result_carries_cache_hints_at_2026(
-    json_response: bool,
     method: str,
     params: dict[str, Any],
     payload_key: str,
     protocol_version: str,
     expected: dict[str, Any],
 ) -> None:
-    async with TestClient(TestServer(build_app(json_response=json_response))) as http:
+    async with TestClient(TestServer(build_app())) as http:
         status, body = await post(http, method, rpc_params(protocol_version, params), protocol_version)
 
     result = body["result"]
@@ -229,7 +219,6 @@ async def test_cacheable_result_carries_cache_hints_at_2026(
     assert (status, result) == (HTTPStatus.OK, expected)
 
 
-@pytest.mark.parametrize("json_response", [True, False])
 @pytest.mark.parametrize(
     ("instructions", "expected_instructions"),
     [
@@ -238,9 +227,9 @@ async def test_cacheable_result_carries_cache_hints_at_2026(
     ],
 )
 async def test_discover_returns_versions_capabilities_and_identity(
-    json_response: bool, instructions: str | None, expected_instructions: dict[str, Any]
+    instructions: str | None, expected_instructions: dict[str, Any]
 ) -> None:
-    app = build_app(json_response=json_response, instructions=instructions)
+    app = build_app(instructions=instructions)
     async with TestClient(TestServer(app)) as http:
         response = await post(http, "server/discover", request_meta(MODERN), MODERN)
 
@@ -254,8 +243,7 @@ async def test_discover_returns_versions_capabilities_and_identity(
     assert response == (HTTPStatus.OK, {"jsonrpc": "2.0", "id": 7, "result": modern(expected)})
 
 
-@pytest.mark.parametrize("json_response", [True, False])
-async def test_initialize_is_served_at_a_legacy_version_whatever_the_header_says(json_response: bool) -> None:
+async def test_initialize_is_served_at_a_legacy_version_whatever_the_header_says() -> None:
     """2026-07-28, Versioning, Backward Compatibility with Initialization-Based Versions: "An `initialize` request
     selects legacy semantics". It does not get the 404 of a method 2026-07-28 does not define (issue #209)."""
     params = {
@@ -264,7 +252,7 @@ async def test_initialize_is_served_at_a_legacy_version_whatever_the_header_says
         "clientInfo": {"name": "test-client", "version": "1.0.0"},
         **request_meta(MODERN),
     }
-    async with TestClient(TestServer(build_app(json_response=json_response))) as http:
+    async with TestClient(TestServer(build_app())) as http:
         response = await post(http, "initialize", params, MODERN)
 
     # Neither resultType nor serverInfo in _meta, which every result served at 2026-07-28 carries
