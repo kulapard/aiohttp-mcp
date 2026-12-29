@@ -30,6 +30,8 @@ from aiohttp_mcp.protocol.registry import Registry
 from aiohttp_mcp.protocol.server import MCPServer
 
 VERSIONS = list(VERSION_RULES)
+LATEST = "2026-07-28"
+EARLIER = [version for version in VERSIONS if version != LATEST]
 
 
 class Public(BaseModel):
@@ -74,11 +76,10 @@ ARGUMENTS = [
 ]
 
 
-@pytest.mark.parametrize("version", VERSIONS)
 @pytest.mark.parametrize("variadic", [False, True], ids=["named", "kwargs"])
 @pytest.mark.parametrize(("annotation", "sent", "received"), ARGUMENTS)
 async def test_argument_is_converted_to_its_annotation(
-    annotation: Any, sent: str, received: Any, variadic: bool, version: str
+    annotation: Any, sent: str, received: Any, variadic: bool
 ) -> None:
     calls: list[Any] = []
 
@@ -94,8 +95,8 @@ async def test_argument_is_converted_to_its_annotation(
     registry.register_resource(fn, uri="r://{x}")
     registry.register_prompt(fn, name="p")
 
-    await _send(registry, "resources/read", {"uri": f"r://{sent}"}, version)
-    await _send(registry, "prompts/get", {"name": "p", "arguments": {"x": sent}}, version)
+    await _send(registry, "resources/read", {"uri": f"r://{sent}"}, LATEST)
+    await _send(registry, "prompts/get", {"name": "p", "arguments": {"x": sent}}, LATEST)
 
     assert calls == [received, received]
     assert [type(call) for call in calls] == [type(received)] * 2
@@ -329,8 +330,14 @@ RESULTS = [
 ]
 
 
-@pytest.mark.parametrize("version", VERSIONS)
-@pytest.mark.parametrize(("annotation", "value", "text", "mime_type"), RESULTS)
+@pytest.mark.parametrize(
+    ("annotation", "value", "text", "mime_type", "version"),
+    [
+        *[pytest.param(*result.values, LATEST, id=result.id) for result in RESULTS],
+        # The registry never sees the version, so one result goes through the others
+        *[pytest.param(*RESULTS[0].values, version, id=f"model-{version}") for version in EARLIER],
+    ],
+)
 async def test_result_goes_out_by_its_annotation(
     annotation: Any, value: Any, text: str, mime_type: str, version: str
 ) -> None:
@@ -347,8 +354,13 @@ async def test_result_goes_out_by_its_annotation(
     assert prompt["messages"] == [{"role": "user", "content": {"type": "text", "text": text}}]
 
 
-@pytest.mark.parametrize("version", VERSIONS)
-@pytest.mark.parametrize("annotation", [bytes, Any, bytes | None, Public | bytes])
+@pytest.mark.parametrize(
+    ("annotation", "version"),
+    [
+        *[(annotation, LATEST) for annotation in (bytes, Any, bytes | None, Public | bytes)],
+        *[(bytes, v) for v in EARLIER],
+    ],
+)
 async def test_bytes_of_a_resource_are_a_blob(annotation: Any, version: str) -> None:
     """Resources, Binary Content."""
     registry = Registry()
@@ -370,17 +382,16 @@ async def test_mime_type_of_the_registration_wins(value: Any) -> None:
     assert contents.mimeType == "image/png"
 
 
-@pytest.mark.parametrize("version", VERSIONS)
 @pytest.mark.parametrize("value", [3, "text", b"bytes"])
-async def test_result_that_does_not_match_its_annotation_is_an_internal_error(value: Any, version: str) -> None:
+async def test_result_that_does_not_match_its_annotation_is_an_internal_error(value: Any) -> None:
     """Resources and Prompts, Error Handling: "Internal errors: -32603". The message does not quote the value."""
     registry = Registry()
     fn = _returning(Public, value)
     registry.register_resource(fn, uri="r://x")
     registry.register_prompt(fn, name="p")
 
-    resource = await _send(registry, "resources/read", {"uri": "r://x"}, version)
-    prompt = await _send(registry, "prompts/get", {"name": "p"}, version)
+    resource = await _send(registry, "resources/read", {"uri": "r://x"}, LATEST)
+    prompt = await _send(registry, "prompts/get", {"name": "p"}, LATEST)
 
     assert resource == prompt == ErrorData(code=INTERNAL_ERROR, message="Internal error")
 

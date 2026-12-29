@@ -100,10 +100,10 @@ mutation:
 	rm -rf mutants
 	uv run scripts/mutation.py
 
-# The same on every mutant of the package
+# The same on every mutant of the package. CI splits the run into parallel jobs with SHARD, such as SHARD=2/4
 mutation-all:
 	rm -rf mutants
-	uv run scripts/mutation.py --all
+	uv run scripts/mutation.py --all $(if $(SHARD),--shard $(SHARD))
 
 cov-dev:
 	@uv run pytest --cov-report=html

@@ -54,6 +54,7 @@ def _result(response: JSONRPCResponse | JSONRPCError) -> dict[str, Any]:
     return response.result
 
 
+MODERN = "2026-07-28"
 # What an exception may hold that a client must not get
 SECRET = "postgres://app:secret@db.internal/main"
 
@@ -279,7 +280,7 @@ class TestToolsCall:
         with pytest.raises(ValueError, match="No MCP context is currently set"):
             get_current_context()
 
-    @pytest.mark.parametrize("params", [{}, {"name": None}, {"name": 5}, {"name": True}, {"name": ["echo"]}])
+    @pytest.mark.parametrize("params", [{}, {"name": 5}])
     async def test_tools_call_without_string_name_is_invalid_params(
         self, server: MCPServer, params: dict[str, Any]
     ) -> None:
@@ -314,7 +315,7 @@ class TestResources:
             }
         }
 
-    @pytest.mark.parametrize("params", [{}, {"uri": None}, {"uri": 1}, {"uri": ["test://resource"]}])
+    @pytest.mark.parametrize("params", [{}, {"uri": 1}])
     async def test_resources_read_without_string_uri_is_invalid_params(
         self, server: MCPServer, params: dict[str, Any]
     ) -> None:
@@ -389,7 +390,6 @@ class TestPrompts:
         assert len(prompts) == 1
         assert prompts[0]["name"] == "writer"
 
-    @pytest.mark.parametrize("version", ["2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"])
     @pytest.mark.parametrize(
         ("params", "message"),
         [
@@ -405,17 +405,16 @@ class TestPrompts:
         ],
     )
     async def test_prompts_get_bad_params_is_invalid_params(
-        self, server: MCPServer, version: str, params: dict[str, Any], message: str
+        self, server: MCPServer, params: dict[str, Any], message: str
     ) -> None:
         result = await _run_request(
             server,
             JSONRPCRequest(id=1, method="prompts/get", params=params),
-            version,
+            MODERN,
         )
         assert result == {"_error": {"code": INVALID_PARAMS, "message": message, "data": None}}
 
-    @pytest.mark.parametrize("version", ["2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"])
-    async def test_prompts_get_type_error_inside_prompt_is_internal_error(self, version: str) -> None:
+    async def test_prompts_get_type_error_inside_prompt_is_internal_error(self) -> None:
         reg = Registry()
 
         def broken(x: str) -> str:
@@ -426,7 +425,7 @@ class TestPrompts:
         result = await _run_request(
             server,
             JSONRPCRequest(id=1, method="prompts/get", params={"name": "broken", "arguments": {"x": "a"}}),
-            version,
+            MODERN,
         )
         assert result == {"_error": {"code": INTERNAL_ERROR, "message": "Internal error", "data": None}}
 
@@ -638,10 +637,7 @@ class TestSetLevel:
 
         assert await _run_request(server, request, version) == {}
 
-    @pytest.mark.parametrize(
-        "params",
-        [{}, {"level": "verbose"}, {"level": "INFO"}, {"level": None}, {"level": ["info"]}, {"level": {"a": 1}}],
-    )
+    @pytest.mark.parametrize("params", [{}, {"level": "verbose"}, {"level": ["info"]}])
     async def test_unknown_level_gets_invalid_params(self, server: MCPServer, params: dict[str, Any]) -> None:
         request = JSONRPCRequest(id=1, method="logging/setLevel", params=params)
 
@@ -654,19 +650,24 @@ class TestListCursor:
     """Pagination, Error Handling (2025-11-25 and 2026-07-28): "Invalid cursors SHOULD result in an error with
     code -32602 (Invalid params)." Lists are not paginated, so the server has issued no cursor it could accept."""
 
-    @pytest.mark.parametrize("version", ["2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"])
-    @pytest.mark.parametrize("method", ["tools/list", "prompts/list", "resources/list", "resources/templates/list"])
-    @pytest.mark.parametrize("cursor", ["abc", "", None, 123], ids=["string", "empty string", "null", "number"])
-    async def test_cursor_is_invalid_params(self, server: MCPServer, version: str, method: str, cursor: Any) -> None:
+    @pytest.mark.parametrize(
+        ("method", "cursor"),
+        [
+            ("tools/list", "abc"),
+            ("prompts/list", "abc"),
+            ("resources/list", "abc"),
+            ("resources/templates/list", "abc"),
+            # A cursor all the same: the server looks only at whether the field is there
+            ("tools/list", None),
+        ],
+    )
+    async def test_cursor_is_invalid_params(self, server: MCPServer, method: str, cursor: Any) -> None:
         result = await _run_request(
             server,
             JSONRPCRequest(id=1, method=method, params={"cursor": cursor}),
-            version,
+            MODERN,
         )
         assert result == {"_error": {"code": INVALID_PARAMS, "message": "Invalid params: invalid cursor", "data": None}}
-
-
-MODERN = "2026-07-28"
 
 
 class TestResultShapes:

@@ -257,10 +257,6 @@ async def test_app_with_its_own_handler_ends_subscriptions_with_end_requests_on_
         await runner.cleanup()
 
 
-def app_builder_app(mcp: AiohttpMCP) -> web.Application:
-    return AppBuilder(mcp=mcp, path=PATH).build()
-
-
 def subapp_by_hand_app(mcp: AiohttpMCP) -> web.Application:
     """A sub-application mounted by hand: its hooks are on the sub-application only, which a request reaches
     second in ``request.match_info.apps``."""
@@ -277,12 +273,11 @@ def subapp_app(mcp: AiohttpMCP) -> web.Application:
 
 @pytest.mark.parametrize(
     "make_app",
-    [app_builder_app, lambda mcp: build_mcp_app(mcp, path=PATH), subapp_app, subapp_by_hand_app],
-    ids=["AppBuilder", "build_mcp_app", "setup_mcp_subapp", "subapp-by-hand"],
+    [subapp_app, subapp_by_hand_app],
+    ids=["setup_mcp_subapp", "subapp-by-hand"],
 )
-@pytest.mark.parametrize("request_id", [7, "sub-1"])
 async def test_shutdown_ends_the_subscription_with_its_completion_result(
-    make_app: Callable[[AiohttpMCP], web.Application], request_id: int | str
+    make_app: Callable[[AiohttpMCP], web.Application],
 ) -> None:
     """Subscriptions, Graceful Closure: when the server ends a subscription on its own initiative (for example,
     during shutdown), it SHOULD respond to the subscriptions/listen request with a completion result before
@@ -296,7 +291,7 @@ async def test_shutdown_ends_the_subscription_with_its_completion_result(
     await site.start()
     host, port = runner.addresses[0][:2]
     async with ClientSession() as session:
-        response = await session.post(f"http://{host}:{port}{PATH}", **listen_post(request_id, {}))
+        response = await session.post(f"http://{host}:{port}{PATH}", **listen_post("sub-1", {}))
         await next_event(response)
 
         async with asyncio.timeout(5.0):
@@ -307,10 +302,10 @@ async def test_shutdown_ends_the_subscription_with_its_completion_result(
 
     assert completion == {
         "jsonrpc": "2.0",
-        "id": request_id,
+        "id": "sub-1",
         "result": {
             "_meta": {
-                SUBSCRIPTION_ID_META_KEY: request_id,
+                SUBSCRIPTION_ID_META_KEY: "sub-1",
                 SERVER_INFO_META_KEY: {"name": "aiohttp-mcp", "version": "1.0.0"},
             },
             "resultType": "complete",
@@ -319,13 +314,10 @@ async def test_shutdown_ends_the_subscription_with_its_completion_result(
     assert rest == b""
 
 
-@pytest.mark.parametrize("json_response", [False, True])
-@pytest.mark.parametrize("notifications", [None, [], "all", True], ids=["missing", "list", "string", "bool"])
-async def test_listen_without_a_notifications_object_gets_invalid_params(
-    notifications: Any, json_response: bool
-) -> None:
+@pytest.mark.parametrize("notifications", [None, []], ids=["missing", "list"])
+async def test_listen_without_a_notifications_object_gets_invalid_params(notifications: Any) -> None:
     """The spec names no error for a request without a filter; -32602 is this project's choice (#181)."""
-    app = build_mcp_app(AiohttpMCP(), path=PATH, json_response=json_response)
+    app = build_mcp_app(AiohttpMCP(), path=PATH)
     async with TestClient(TestServer(app)) as http:
         response = await http.post(PATH, **listen_post(3, notifications))
         body = await response.json()

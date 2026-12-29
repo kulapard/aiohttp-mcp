@@ -64,20 +64,12 @@ async def post(app: web.Application, headers: dict[str, str], body: str = PING) 
 @pytest.mark.parametrize(
     ("allowed_origins", "headers", "allowed"),
     [
-        # The rows of the issue table and the edge cases it lists
-        pytest.param(None, {}, True, id="no-origin"),
-        pytest.param(None, {"Origin": "http://localhost:6274"}, True, id="default-localhost-any-port"),
-        pytest.param(None, {"Origin": "https://127.0.0.1"}, True, id="default-ipv4-loopback"),
-        pytest.param(None, {"Origin": "http://[::1]:5173"}, True, id="default-ipv6-loopback"),
+        # One of each decision: which values pass is a row of test_origin_check
         pytest.param(None, {"Origin": FOREIGN}, False, id="default-foreign"),
-        pytest.param(None, {"Origin": "null"}, False, id="default-null"),
-        pytest.param(None, {"Host": "evil.example", "Origin": "http://evil.example"}, False, id="origin-equals-host"),
         pytest.param([LISTED], {"Origin": LISTED}, True, id="list-listed"),
         pytest.param([LISTED], {"Origin": "http://localhost:6274"}, False, id="list-not-listed"),
+        # An empty list is not the default: no entry point may take it for None
         pytest.param([], {"Origin": "http://localhost"}, False, id="empty-list"),
-        pytest.param(["*"], {"Origin": FOREIGN}, True, id="any"),
-        pytest.param(["*"], {"Origin": "null"}, True, id="any-null"),
-        pytest.param(["null"], {"Origin": "null"}, False, id="listed-null"),
     ],
 )
 async def test_origin_check_at_every_entry_point(
@@ -96,19 +88,21 @@ async def test_origin_check_at_every_entry_point(
         assert (status, json.loads(text)) == (HTTPStatus.FORBIDDEN, FORBIDDEN_BODY)
 
 
-@ENTRY_POINTS
-@pytest.mark.parametrize("allowed_origins", [None, [LISTED], ["*"]], ids=["default", "list", "any"])
-@pytest.mark.parametrize("first_allowed", [True, False], ids=["allowed-first", "allowed-last"])
-async def test_several_origin_headers_get_403(
-    build: Callable[..., web.Application], allowed_origins: Sequence[str] | None, first_allowed: bool
-) -> None:
+@pytest.mark.parametrize(
+    ("allowed_origins", "origins"),
+    [
+        pytest.param(None, ["http://localhost", FOREIGN], id="default"),
+        pytest.param([LISTED], [LISTED, FOREIGN], id="listed-first"),
+        pytest.param([LISTED], [FOREIGN, LISTED], id="listed-last"),
+        pytest.param(["*"], [LISTED, FOREIGN], id="any"),
+    ],
+)
+async def test_several_origin_headers_get_403(allowed_origins: list[str] | None, origins: list[str]) -> None:
     """RFC 6454, 7.3 allows one Origin field: several are malformed and refused, whichever comes first."""
-    allowed = "http://localhost" if allowed_origins is None else LISTED
-    origins = [allowed, FOREIGN] if first_allowed else [FOREIGN, allowed]
     headers = CIMultiDict(rpc_headers(None))
     for origin in origins:
         headers.add("Origin", origin)
-    async with TestClient(TestServer(build(allowed_origins))) as http:
+    async with TestClient(TestServer(standalone(allowed_origins))) as http:
         response = await http.post(PATH, data=PING, headers=headers)
         assert (response.status, await response.json()) == (HTTPStatus.FORBIDDEN, FORBIDDEN_BODY)
 
@@ -120,21 +114,9 @@ async def test_refused_origin_gets_403_before_the_405_for_other_methods() -> Non
         assert (refused.status, passed.status) == (HTTPStatus.FORBIDDEN, HTTPStatus.METHOD_NOT_ALLOWED)
 
 
-@ENTRY_POINTS
-@pytest.mark.parametrize(
-    ("headers", "body"),
-    [
-        # Requests admission would refuse with 406, 415, 400: the Origin check comes before admission
-        pytest.param({**rpc_headers(None), "Accept": "text/plain"}, PING, id="not-acceptable"),
-        pytest.param({**rpc_headers(None), "Content-Type": "text/plain"}, PING, id="wrong-content-type"),
-        pytest.param(rpc_headers(None), "{not json", id="parse-error"),
-        pytest.param(rpc_headers("1999-01-01"), PING, id="unsupported-version"),
-    ],
-)
-async def test_refused_origin_gets_403_before_admission(
-    build: Callable[..., web.Application], headers: dict[str, str], body: str
-) -> None:
-    status, text = await post(build(), {**headers, "Origin": FOREIGN}, body)
+async def test_refused_origin_gets_403_before_admission() -> None:
+    """Admission would refuse this body with 400."""
+    status, text = await post(standalone(), {**rpc_headers(None), "Origin": FOREIGN}, "{not json")
     assert (status, json.loads(text)) == (HTTPStatus.FORBIDDEN, FORBIDDEN_BODY)
 
 
@@ -194,6 +176,7 @@ def test_a_single_origin_string_is_refused(build: Callable[[Any], object]) -> No
         pytest.param(["https://app.example"], {"Origin": "http://app.example"}, False, id="list-other-scheme"),
         pytest.param(["https://app.example"], {"Origin": "http://localhost:3000"}, False, id="list-localhost"),
         pytest.param(["https://app.example"], {"Origin": "null"}, False, id="list-null"),
+        pytest.param(["null"], {"Origin": "null"}, False, id="listed-null"),
         pytest.param([], {"Origin": "http://localhost"}, False, id="empty-list"),
         pytest.param([], {}, True, id="empty-list-no-origin"),
         # A list with "*": any origin
