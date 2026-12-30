@@ -157,8 +157,9 @@ pythonpath = ["scripts"]
 source_paths = ["aiohttp_mcp"]
 # Logger calls: the whole call, on however many lines it is written
 do_not_mutate_patterns = ['\blogger\.(debug|info|warning|error|exception|critical)\(']
-# tests/test_ci_doctor.py, tests/test_crap.py, tests/test_mutation.py and tests/test_repo_assistant.py import from it
-also_copy = ["scripts"]
+# tests/test_ci_doctor.py, tests/test_crap.py, tests/test_mutation.py and tests/test_repo_assistant.py import from
+# scripts, tests/test_server_auth_example.py from examples
+also_copy = ["scripts", "examples"]
 pytest_add_cli_args = [
     "--no-cov",
     # RecursionError: the wrapper mutmut puts around each function takes stack of its own

@@ -1,9 +1,9 @@
 """Example MCP server demonstrating request context access for authentication.
 
 This example shows how to:
-1. Access HTTP headers (Authorization, API keys, User-ID) from MCP tools
-2. Access cookies, client IP, and other request data
-3. Implement authentication middleware with custom handlers
+1. Access HTTP headers (Authorization, API keys) from MCP tools
+2. Report what a request carries without returning credentials to the client
+3. Check a bearer token or an API key inside a tool, and resolve it to a user
 4. Make authorization decisions based on request context
 
 Run with: uv run python examples/server_auth.py
@@ -16,19 +16,23 @@ from aiohttp import web
 
 from aiohttp_mcp import AiohttpMCP, Context, build_mcp_app
 
-# Example 1: Simple tool that accesses request context
+# Example 1: Simple tools that access request context
 simple_mcp = AiohttpMCP(name="Simple Auth Server", debug=True)
+
+# Tools report which of these a request has, never their values. A tool's result goes to the client and its model, and
+# the credentials may come from the user or from a gateway in between, which neither of them should see.
+CREDENTIAL_HEADERS = ("Authorization", "Cookie", "X-API-Key")
 
 
 @simple_mcp.tool(
     title="Get Time with Authentication",
-    description="Get the current time in a specific timezone, including authentication info from the request",
+    description="Get the current time in a specific timezone, the verified user and which credentials the request has",
 )
 async def get_time_with_auth(
     timezone: str,
     ctx: Context,
 ) -> str:
-    """Get the current time, including authentication info from the request.
+    """Get the current time, the verified user and the names of the credential headers of the request.
 
     Args:
         timezone: Timezone name (e.g., "America/New_York")
@@ -37,20 +41,18 @@ async def get_time_with_auth(
     # Access the aiohttp request
     request = ctx.request
 
-    result = {
+    result: dict[str, object] = {
         "time": datetime.datetime.now(ZoneInfo(timezone)).isoformat(),
         "timezone": timezone,
         "request_id": ctx.request_id,
     }
 
     if request:
-        # Extract authentication and identity information
-        result["auth_header"] = request.headers.get("Authorization", "No auth provided")
-        result["api_key"] = request.headers.get("X-API-Key", "No API key")
-        result["user_id"] = request.headers.get("X-User-ID", "anonymous")
-        result["user_agent"] = request.headers.get("User-Agent", "Unknown")
+        result["credential_headers"] = [name for name in CREDENTIAL_HEADERS if name in request.headers]
+        # Set by an authentication handler in front of MCP (docs/http.md, Authentication), which this server does not
+        # have. Do not fall back to a header such as X-User-ID: any client can send it
+        result["user_id"] = request.get("user_id", "anonymous")
         result["client_ip"] = request.remote or "Unknown"
-        result["session_cookie"] = request.cookies.get("session", "No session")
 
         # Log the request
         await ctx.info(f"Request from {result['client_ip']} by user {result['user_id']}")
@@ -61,60 +63,65 @@ async def get_time_with_auth(
 
 
 @simple_mcp.tool(
-    title="Echo HTTP Headers",
-    description="Echo all HTTP headers, cookies, and request metadata for debugging",
+    title="Describe Request",
+    description="List the names of the request's headers, cookies and query parameters, without their values",
 )
-async def echo_headers(
+async def describe_request(
     ctx: Context,
 ) -> dict[str, object]:
-    """Echo all HTTP headers from the request.
+    """List the names of the request's headers, cookies and query parameters.
 
-    Useful for debugging and understanding what headers are available.
+    Useful for debugging and understanding what a request carries. The values stay on the server: any of them can be a
+    credential, and a list of headers to redact misses the ones it does not know.
     """
     request = ctx.request
 
     if not request:
         return {"error": "No request context available"}
 
-    # Convert headers to dict for easy viewing
-    headers = dict(request.headers)
-
     return {
-        "headers": headers,
-        "cookies": dict(request.cookies),
+        "headers": sorted(set(request.headers)),
+        "cookies": sorted(request.cookies),
+        "query": sorted(set(request.query)),
         "path": request.path,
         "method": request.method,
-        "query": dict(request.query),
         "remote": request.remote,
     }
 
 
-# Example 2: Server with authentication middleware
+# Example 2: Server whose tools check the credentials of the request
 auth_mcp = AiohttpMCP(name="Authenticated Server", debug=True)
 
-# Simple token validation (in production, use proper auth)
-VALID_TOKENS = {"secret-token-123", "demo-token-456"}
-VALID_API_KEYS = {"api-key-abc", "api-key-xyz"}
+# The user each credential belongs to (in production, use proper auth)
+TOKEN_USERS = {"secret-token-123": "alice", "demo-token-456": "bob"}
+API_KEY_USERS = {"api-key-abc": "alice", "api-key-xyz": "bob"}
 
 
-def validate_bearer_token(auth_header: str) -> tuple[bool, str]:
-    """Validate Bearer token from Authorization header."""
-    if not auth_header.startswith("Bearer "):
-        return False, "Invalid auth format. Expected 'Bearer <token>'"
-
-    token = auth_header.replace("Bearer ", "")
-    if token not in VALID_TOKENS:
-        return False, "Invalid token"
-
-    return True, "OK"
+class AuthenticationError(Exception):
+    """The request has no valid credentials; the text says why, without the credentials."""
 
 
-def validate_api_key(api_key: str) -> tuple[bool, str]:
-    """Validate API key from X-API-Key header."""
-    if api_key not in VALID_API_KEYS:
-        return False, "Invalid API key"
+def authenticate(request: web.Request) -> str:
+    """Return the user the request's credentials belong to, or raise AuthenticationError.
 
-    return True, "OK"
+    The user comes from the credential alone: a header such as X-User-ID would let a client name any user. The API key
+    counts only if there is no Authorization header.
+    """
+    auth_header = request.headers.get("Authorization")
+    if auth_header:
+        scheme, _, token = auth_header.partition(" ")
+        if scheme.lower() != "bearer":
+            raise AuthenticationError("Invalid auth format. Expected 'Bearer <token>'")
+        if token not in TOKEN_USERS:
+            raise AuthenticationError("Invalid token")
+        return TOKEN_USERS[token]
+
+    api_key = request.headers.get("X-API-Key")
+    if not api_key:
+        raise AuthenticationError("No credentials provided")
+    if api_key not in API_KEY_USERS:
+        raise AuthenticationError("Invalid API key")
+    return API_KEY_USERS[api_key]
 
 
 @auth_mcp.tool(
@@ -138,27 +145,13 @@ async def secure_operation(
     if not request:
         return "Error: No request context available"
 
-    # Extract auth information
-    auth_header = request.headers.get("Authorization", "")
-    user_id = request.headers.get("X-User-ID", "anonymous")
     client_ip = request.remote or "unknown"
 
-    # Validate authentication (Bearer token)
-    if auth_header:
-        is_valid, message = validate_bearer_token(auth_header)
-        if not is_valid:
-            await ctx.warning(f"Auth failed for {client_ip}: {message}")
-            return f"Authentication error: {message}"
-    else:
-        # Try API key authentication
-        api_key = request.headers.get("X-API-Key", "")
-        if api_key:
-            is_valid, message = validate_api_key(api_key)
-            if not is_valid:
-                await ctx.warning(f"Auth failed for {client_ip}: {message}")
-                return f"Authentication error: {message}"
-        else:
-            return "Authentication error: No credentials provided"
+    try:
+        user_id = authenticate(request)
+    except AuthenticationError as e:
+        await ctx.warning(f"Auth failed for {client_ip}: {e}")
+        return f"Authentication error: {e}"
 
     # Authentication successful - perform the operation
     await ctx.info(f"Secure operation by user {user_id} from {client_ip}")
@@ -169,32 +162,30 @@ async def secure_operation(
 
 @auth_mcp.tool(
     title="Get User Info",
-    description="Get information about the authenticated user from request headers",
+    description="Get the user the request's Bearer token or API key belongs to",
 )
 def get_user_info(
     ctx: Context,
 ) -> dict[str, object]:
-    """Get information about the authenticated user."""
+    """Get the user the request's credentials belong to."""
     request = ctx.request
 
     if not request:
         return {"error": "No request context"}
 
-    return {
-        "user_id": request.headers.get("X-User-ID", "anonymous"),
-        "client_ip": request.remote,
-        "user_agent": request.headers.get("User-Agent", "Unknown"),
-        "authenticated": bool(request.headers.get("Authorization") or request.headers.get("X-API-Key")),
-    }
+    try:
+        user_id = authenticate(request)
+    except AuthenticationError:
+        return {"user_id": "anonymous", "authenticated": False, "client_ip": request.remote}
+
+    return {"user_id": user_id, "authenticated": True, "client_ip": request.remote}
 
 
 if __name__ == "__main__":
     print("Starting MCP server with authentication examples on http://localhost:8080/mcp")
-    print("\nExample request:")
-    print("curl -H 'Authorization: Bearer my-token' \\")
-    print("     -H 'X-User-ID: alice' \\")
-    print("     -H 'X-API-Key: my-key' \\")
-    print("     http://localhost:8080/mcp")
+    print("\nSend one of these headers with each request:")
+    print("  Authorization: Bearer secret-token-123")
+    print("  X-API-Key: api-key-abc")
 
     # You can switch between simple_mcp and auth_mcp here
     app = build_mcp_app(auth_mcp, path="/mcp")
