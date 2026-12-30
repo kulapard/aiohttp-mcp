@@ -378,9 +378,8 @@ class Registry:
         uri_str = str(uri)
 
         # Try exact match first (static resources)
-        if uri_str in self._resources:
-            rd = self._resources[uri_str]
-            return await self._call_resource(rd, uri_str, {})
+        if static := self._resources.get(uri_str) or self._listed_at(uri_str):
+            return await self._call_resource(static, uri_str, {})
 
         # Try template matching
         for rd in self._resources.values():
@@ -395,6 +394,10 @@ class Registry:
                 return await self._call_resource(rd, uri_str, arguments)
 
         raise ResourceNotFoundError(uri=uri_str)
+
+    def _listed_at(self, uri: str) -> ResourceDef | None:
+        """The static resource that ``list_resources`` lists at ``uri``, which may not be the URI it registered with."""
+        return next((rd for rd in self._resources.values() if not rd.is_template and _listed_uri(rd.uri) == uri), None)
 
     async def _call_resource(
         self, rd: ResourceDef, uri: str, arguments: dict[str, Any]
@@ -506,6 +509,17 @@ def _tool_arguments(td: ToolDef, raw: dict[str, Any]) -> dict[str, Any]:
         return td.contract.arguments(raw)
     except ValidationError as e:
         raise ToolError(str(e)) from e
+
+
+def _listed_uri(uri: str) -> str | None:
+    """``uri`` as ``AnyUrl`` normalizes it for a client: ``https://example.com/`` for ``https://example.com``.
+
+    None for one that ``AnyUrl`` refuses, so that it does not fail the read of another resource.
+    """
+    try:
+        return str(AnyUrl(uri))
+    except ValidationError:
+        return None
 
 
 def _context_argument(name: str | None) -> dict[str, Any]:

@@ -167,6 +167,41 @@ async def test_resource_with_context_fallback(registry: Registry) -> None:
     assert contents[0].text == "has-context"
 
 
+async def test_every_listed_uri_reads_its_resource(registry: Registry) -> None:
+    """The list has each URI as pydantic normalizes it: a client reads that one, an application the one it wrote."""
+    listed_as = {
+        "res://plain": "res://plain",
+        "https://example.com": "https://example.com/",
+        "https://Example.com:443/a": "https://example.com/a",
+        "file:///my notes.txt": "file:///my%20notes.txt",
+        "docs://é": "docs://%C3%A9",
+    }
+
+    def by_name(name: str) -> str:
+        return f"template {name}"
+
+    # Registered first, and it matches the listed URI of my notes.txt
+    registry.register_resource(by_name, uri="file:///{name}")
+    for uri in listed_as:
+        registry.register_resource(lambda uri=uri: uri, uri=uri, name=uri)
+
+    assert {r.name: str(r.uri) for r in await registry.list_resources()} == listed_as
+    for uri, listed in listed_as.items():
+        for requested in (uri, listed):
+            [contents] = await registry.read_resource(requested)
+            assert isinstance(contents, TextResourceContents)
+            assert contents.text == uri
+
+
+async def test_read_resource_passes_a_resource_whose_uri_is_not_a_url(registry: Registry) -> None:
+    registry.register_resource(lambda: "notes", uri="notes", name="notes")
+    registry.register_resource(lambda: "home", uri="https://example.com", name="home")
+
+    [contents] = await registry.read_resource("https://example.com/")
+    assert isinstance(contents, TextResourceContents)
+    assert contents.text == "home"
+
+
 async def test_read_resource_passes_a_template_that_does_not_match(registry: Registry) -> None:
     def item(name: str) -> str:
         return f"item-{name}"
