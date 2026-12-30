@@ -48,6 +48,8 @@ The annotations of a resource or prompt decide what its function receives and wh
 
 A resource registered with a `mime_type` sends that one instead.
 
+`resources/list` sends the URI of a resource normalized: `https://example.com/` for `https://example.com`, `file:///my%20notes.txt` for `file:///my notes.txt`. Both forms read the resource.
+
 ## Functions in Other Modules
 
 A decorator registers its function when Python imports the module that holds it. `setup_mcp_subapp()` imports the modules you name in `package_names`: a package with all its modules and subpackages, or a single module.
