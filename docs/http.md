@@ -41,7 +41,9 @@ app_builder.end_requests_on_shutdown(app)  # see Shutdown
 web.run_app(app)
 ```
 
-Tools read the verified user as `ctx.request["user_id"]`, which only this handler sets, and the rest of the request from `ctx.request` (see [Context Access](context.md#context-access)). [`examples/server_auth.py`](../examples/server_auth.py) checks a bearer token or an API key inside a tool instead, and reads the request's headers, cookies and client IP.
+Tools read the verified user as `ctx.request["user_id"]`, which only this handler sets, and the rest of the request from `ctx.request` (see [Context Access](context.md#context-access)). [`examples/server_auth.py`](../examples/server_auth.py) checks a bearer token or an API key inside a tool instead, and shows which headers and cookies a request has.
+
+Do not return the values of request headers or cookies from a tool: its result goes to the client and its model, and the user or a gateway may have put credentials on the request.
 
 ## Allowed Origins
 
