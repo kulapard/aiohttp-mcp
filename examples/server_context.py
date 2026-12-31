@@ -89,10 +89,7 @@ mcp = AiohttpMCP(name="Context Demo Server", debug=True)
 # Helper to extract user identity from request
 def get_user_id() -> str:
     """Extract user ID from request headers."""
-    ctx = get_current_context()
-    request = ctx.request
-    if not request:
-        return "anonymous"
+    request = get_current_context().request
     user_id = request.headers.get("X-User-ID")
     if user_id:
         return str(user_id)
@@ -114,10 +111,8 @@ async def query_database(sql: str) -> str:
     ctx = get_current_context()
     db_pool = ctx.app[db_pool_key]
     user_id = get_user_id()
-    request = ctx.request
-    client_ip = request.remote if request else "unknown"
 
-    await ctx.info(f"Database query by user '{user_id}' from {client_ip}: {sql}")
+    await ctx.info(f"Database query by user '{user_id}' from {ctx.request.remote}: {sql}")
 
     try:
         results = await db_pool.query(sql, user_id)
@@ -190,8 +185,9 @@ def get_context_info() -> dict[str, Any]:
     config = ctx.app[config_key]
     db_pool = ctx.app[db_pool_key]
     user_id = get_user_id()
+    request = ctx.request
 
-    result: dict[str, Any] = {
+    return {
         "mcp_request_id": ctx.request_id,
         "user_id": user_id,
         "app_state": {
@@ -199,18 +195,13 @@ def get_context_info() -> dict[str, Any]:
             "config_keys": list(config.keys()),
             "api_client_available": api_client_key in ctx.app,
         },
-    }
-
-    request = ctx.request
-    if request:
-        result["request_context"] = {
+        "request_context": {
             "client_ip": request.remote,
             "user_agent": request.headers.get("User-Agent", "Unknown"),
             "auth_present": bool(request.headers.get("Authorization")),
             "path": request.path,
-        }
-
-    return result
+        },
+    }
 
 
 async def startup(app: web.Application) -> AsyncIterator[None]:

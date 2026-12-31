@@ -1,4 +1,4 @@
-.PHONY: install build clean publish test test-floors crap crap-check mutation mutation-all lint env
+.PHONY: install build package-check clean publish test test-floors crap crap-check mutation mutation-all lint env
 
 # Load environment variables from .env file if it exists
 -include .env
@@ -34,6 +34,25 @@ install:
 # Build the package
 build:
 	uv build
+
+# Build the package in a temporary directory, and check that the sdist and the wheel have every file of aiohttp_mcp/ that
+# git tracks. The tests run on the checkout, so they do not notice a file the build leaves out, such as py.typed
+package-check: export LC_ALL = C
+package-check:
+	@set -eu; \
+	dir=$$(mktemp -d); \
+	trap 'rm -rf "$$dir"' EXIT; \
+	trap 'exit 1' HUP INT TERM; \
+	uv build --quiet --out-dir "$$dir/dist"; \
+	git ls-files aiohttp_mcp | sort > "$$dir/tracked"; \
+	tar -tzf "$$dir"/dist/*.tar.gz | sed 's|^[^/]*/||' | sort > "$$dir/sdist"; \
+	unzip -Z1 "$$dir"/dist/*.whl | sort > "$$dir/wheel"; \
+	status=0; \
+	for package in sdist wheel; do \
+		missing=$$(comm -23 "$$dir/tracked" "$$dir/$$package"); \
+		if [ -n "$$missing" ]; then echo "Error: the $$package lacks" $$missing; status=1; fi; \
+	done; \
+	exit $$status
 
 # Clean build artifacts
 clean:
@@ -131,6 +150,7 @@ help:
 	@echo "  make env        - Generate .env file from template (if not exists)"
 	@echo "  make install    - Install the development dependencies and the pre-commit git hook"
 	@echo "  make build      - Build the package using uv build"
+	@echo "  make package-check - Check that the built package has every file of aiohttp_mcp/"
 	@echo "  make clean      - Clean build artifacts"
 	@echo "  make publish    - Publish to PyPI (requires UV_PUBLISH_TOKEN in .env)"
 	@echo "  make test       - Run tests"

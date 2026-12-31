@@ -42,6 +42,7 @@ classifiers = [
     "Topic :: Software Development :: Libraries :: Python Modules",
     "Topic :: Internet :: WWW/HTTP :: HTTP Servers",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Typing :: Typed",
 ]
 
 [project.urls]
@@ -54,7 +55,7 @@ packages = ["aiohttp_mcp"]
 
 [tool.hatch.build.targets.sdist]
 include = [
-    "aiohttp_mcp/**/*.py",
+    "/aiohttp_mcp",
     "README.md",
     "LICENSE",
 ]
