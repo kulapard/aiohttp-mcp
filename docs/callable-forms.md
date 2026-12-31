@@ -66,13 +66,15 @@ def with_user(fn):
     def wrapper(**kwargs):
         return fn(user="alice", **kwargs)
 
-    signature = inspect.signature(fn)
+    signature = inspect.signature(fn, eval_str=True)
     parameters = [p for name, p in signature.parameters.items() if name != "user"]
     wrapper.__signature__ = signature.replace(parameters=parameters)
     return wrapper
 ```
 
-Without it, a resource whose URI does not match the wrapped function is refused, and a tool or prompt advertises arguments it does not take.
+Without `__signature__`, a resource whose URI does not match the wrapped function is refused, and a tool or prompt advertises arguments it does not take.
+
+`eval_str=True` evaluates the annotations in the module of `fn`, which may have `from __future__ import annotations`. A string left in `__signature__` is looked up in the module of the wrapper instead: it is refused there, or finds another class of the same name. `eval_str=True` leaves a string inside an annotation, as in `list["Payload"]`, so write `list[Payload]` in a function that such a wrapper wraps.
 
 ## Annotations that are refused
 
