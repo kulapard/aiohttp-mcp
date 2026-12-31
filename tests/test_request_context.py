@@ -28,14 +28,10 @@ class TestDirectToolCalls:
         async def echo_with_context(message: str, ctx: Context) -> str:
             """Echo message with context info."""
             try:
-                request = ctx.request
-                if request:
-                    user = str(request.headers.get("X-User-ID", "unknown"))
-                    return f"{message} (from user: {user})"
-            except ValueError:
-                # Context not available outside of HTTP request
-                pass
-            return f"{message} (no context)"
+                user = ctx.request.headers.get("X-User-ID", "unknown")
+            except RuntimeError:
+                return f"{message} (no context)"
+            return f"{message} (from user: {user})"
 
         return mcp
 
@@ -60,11 +56,7 @@ class TestRequestContextAccess:
         @mcp.tool()
         async def check_cookie(cookie_name: str, ctx: Context) -> dict[str, object]:
             """Check if a specific cookie exists."""
-            request = ctx.request
-            if not request:
-                return {"error": "No request context"}
-
-            cookie_value = request.cookies.get(cookie_name)
+            cookie_value = ctx.request.cookies.get(cookie_name)
             return {
                 "cookie_name": cookie_name,
                 "exists": cookie_value is not None,
@@ -101,7 +93,6 @@ class TestAppContextAccess:
 
         @mcp.tool()
         async def read_resource(ctx: Context) -> str:
-            assert ctx.request is not None
             assert key not in ctx.app
             return ctx.request.config_dict[key]
 

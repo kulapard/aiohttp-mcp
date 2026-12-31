@@ -45,19 +45,15 @@ async def get_time_with_auth(
         "time": datetime.datetime.now(ZoneInfo(timezone)).isoformat(),
         "timezone": timezone,
         "request_id": ctx.request_id,
-    }
-
-    if request:
-        result["credential_headers"] = [name for name in CREDENTIAL_HEADERS if name in request.headers]
+        "credential_headers": [name for name in CREDENTIAL_HEADERS if name in request.headers],
         # Set by an authentication handler in front of MCP (docs/http.md, Authentication), which this server does not
         # have. Do not fall back to a header such as X-User-ID: any client can send it
-        result["user_id"] = request.get("user_id", "anonymous")
-        result["client_ip"] = request.remote or "Unknown"
+        "user_id": request.get("user_id", "anonymous"),
+        "client_ip": request.remote or "Unknown",
+    }
 
-        # Log the request
-        await ctx.info(f"Request from {result['client_ip']} by user {result['user_id']}")
-    else:
-        result["warning"] = "No request context available"
+    # Log the request
+    await ctx.info(f"Request from {result['client_ip']} by user {result['user_id']}")
 
     return str(result)
 
@@ -75,9 +71,6 @@ async def describe_request(
     credential, and a list of headers to redact misses the ones it does not know.
     """
     request = ctx.request
-
-    if not request:
-        return {"error": "No request context available"}
 
     return {
         "headers": sorted(set(request.headers)),
@@ -141,10 +134,6 @@ async def secure_operation(
         ctx: MCP context with request information
     """
     request = ctx.request
-
-    if not request:
-        return "Error: No request context available"
-
     client_ip = request.remote or "unknown"
 
     try:
@@ -169,9 +158,6 @@ def get_user_info(
 ) -> dict[str, object]:
     """Get the user the request's credentials belong to."""
     request = ctx.request
-
-    if not request:
-        return {"error": "No request context"}
 
     try:
         user_id = authenticate(request)
