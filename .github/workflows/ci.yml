@@ -115,6 +115,18 @@ jobs:
       - name: Run test
         run: make test-floors
 
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the latest version of uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: false
+          python-version: "3.13" # as publish.yml
+      - name: Check that the built package has every file
+        run: make package-check
+
   # A PR checks the functions it changes, master every function of the package: a PR can weaken a test
   # without touching the code, and that shows only there (#260), or in a run started by hand on its branch.
   # Every function takes one machine 10 to 20 minutes, so that run is split; a PR takes about a minute
@@ -147,6 +159,7 @@ jobs:
       - ty
       - test
       - test-floors
+      - package
       - mutation
     runs-on: ubuntu-latest
     steps:
