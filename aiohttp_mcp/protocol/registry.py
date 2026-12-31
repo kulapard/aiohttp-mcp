@@ -311,6 +311,8 @@ class Registry:
         is_template = bool(uri_params)
         ctx_kwarg = find_context_kwarg(signature)
         _check_uri_parameters(signature, label, uri_params, ctx_kwarg)
+        if not is_template:
+            _check_static_uri(uri, label)
         # A parameter the URI does not name keeps its default
         contract = Contract.of(
             fn, signature, label, skip_names=[p for p in signature.parameters if p not in uri_params]
@@ -396,8 +398,11 @@ class Registry:
         raise ResourceNotFoundError(uri=uri_str)
 
     def _listed_at(self, uri: str) -> ResourceDef | None:
-        """The static resource that ``list_resources`` lists at ``uri``, which may not be the URI it registered with."""
-        return next((rd for rd in self._resources.values() if not rd.is_template and _listed_uri(rd.uri) == uri), None)
+        """The static resource that ``list_resources`` lists at ``uri``, which may not be the URI it registered with.
+
+        ``AnyUrl`` normalizes the URI for a client: ``https://example.com/`` for ``https://example.com``.
+        """
+        return next((rd for rd in self._resources.values() if not rd.is_template and str(AnyUrl(rd.uri)) == uri), None)
 
     async def _call_resource(
         self, rd: ResourceDef, uri: str, arguments: dict[str, Any]
@@ -511,17 +516,6 @@ def _tool_arguments(td: ToolDef, raw: dict[str, Any]) -> dict[str, Any]:
         raise ToolError(str(e)) from e
 
 
-def _listed_uri(uri: str) -> str | None:
-    """``uri`` as ``AnyUrl`` normalizes it for a client: ``https://example.com/`` for ``https://example.com``.
-
-    None for one that ``AnyUrl`` refuses, so that it does not fail the read of another resource.
-    """
-    try:
-        return str(AnyUrl(uri))
-    except ValidationError:
-        return None
-
-
 def _context_argument(name: str | None) -> dict[str, Any]:
     """The ``Context`` for the parameter ``name``, or nothing for a function without one."""
     if name is None:
@@ -594,6 +588,18 @@ def _check_uri_parameters(
     takes_any = any(p.kind is p.VAR_KEYWORD for p in parameters)
     if extra := [p for p in uri_params if p not in named and not takes_any]:
         raise InvalidSignature(f"{label} URI parameter {extra[0]} is not a parameter of its function")
+
+
+def _check_static_uri(uri: str, label: str) -> None:
+    """Raise ``InvalidSignature`` for a resource whose URI ``Resource.uri`` refuses, such as ``notes.txt``.
+
+    It could not be read, and it would fail the whole ``resources/list``. Not for a template, whose URI is known only
+    once its parameters are filled in.
+    """
+    try:
+        AnyUrl(uri)
+    except ValidationError as e:
+        raise InvalidSignature(f"{label} has an invalid URI: {e.errors()[0]['msg']}") from e
 
 
 def _unpassable(parameter: inspect.Parameter, *, variadic: bool) -> str | None:

@@ -59,7 +59,7 @@ These now raise `InvalidSignature` at registration (see [Callable Forms](callabl
 - a positional-only parameter;
 - `*args` or `**kwargs` of a tool;
 - a callable without a signature;
-- a resource whose function and URI do not match;
+- a resource whose function and URI do not match, or whose URI is not a valid absolute one, such as `notes.txt`;
 - an annotation that does not resolve in the module of its function, such as `-> list["Missing"]`, or `Box["Payload"]` for a generic pydantic model;
 - an annotation the library does not support, such as a `TypeVar` or a `Callable`.
 

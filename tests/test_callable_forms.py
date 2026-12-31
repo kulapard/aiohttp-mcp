@@ -578,6 +578,17 @@ MISMATCHED_RESOURCES: dict[str, tuple[Callable[..., Any], str, str]] = {
         "URI parameter x is not a parameter of its function",
     ),
     "template URI naming another parameter": (needs_x, "r://{y}", "parameter x is not in its URI"),
+    # Resource.uri has "format": "uri" in schema.json: one such resource failed the whole resources/list
+    "static URI without a scheme": (
+        no_parameters,
+        "notes.txt",
+        "has an invalid URI: Input should be a valid URL, relative URL without a base",
+    ),
+    "static URI without a host": (
+        no_parameters,
+        "https://",
+        "has an invalid URI: Input should be a valid URL, empty host",
+    ),
 }
 
 

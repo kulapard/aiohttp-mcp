@@ -52,6 +52,8 @@ The parameters of a resource function must match those in its URI. Registration 
 - a URI that names a parameter twice;
 - a URI that names the injected `Context` parameter.
 
+It also refuses a URI without parameters that is not a valid absolute URI, such as `notes.txt`: write `file:///notes.txt` or `notes://all`. The URI of a template is not checked for this.
+
 ### Wrappers that change the arguments
 
 A `functools.wraps` wrapper may inject an argument, or take one that the wrapped function does not. Set its `__signature__` to what the wrapper takes, here without the injected `user`:
