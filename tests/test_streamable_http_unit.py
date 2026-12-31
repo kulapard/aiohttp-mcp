@@ -180,7 +180,10 @@ async def test_handler_cancelled_while_the_stream_opens_stops_its_pings(monkeypa
     assert (handler.cancelled(), [ping.cancelled() for ping in pings]) == (True, [True])
 
 
-async def test_response_is_not_written_after_a_failed_write(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("error", [ConnectionResetError, ConnectionError])
+async def test_response_is_not_written_after_a_failed_write(
+    monkeypatch: pytest.MonkeyPatch, error: type[ConnectionError], caplog: pytest.LogCaptureFixture
+) -> None:
     """A task's notification fails because the client is gone while the response waits behind it: the response is
     dropped with every later message, not written to the failed stream."""
     entered = asyncio.Event()
@@ -194,7 +197,7 @@ async def test_response_is_not_written_after_a_failed_write(monkeypatch: pytest.
         writes.append(data)
         entered.set()
         await release.wait()
-        raise ConnectionResetError
+        raise error("Connection lost")
 
     monkeypatch.setattr(EventSourceResponse, "prepare", prepare)
     monkeypatch.setattr(EventSourceResponse, "send", send)
@@ -208,8 +211,11 @@ async def test_response_is_not_written_after_a_failed_write(monkeypatch: pytest.
         asyncio.get_running_loop().call_soon(release.set)
         return JSONRPCResponse(id=1, result={})
 
+    caplog.set_level("DEBUG", logger="aiohttp_mcp.streamable_http")
     await respond(MagicMock(spec=web.Request), handle, "2025-11-25")
     await asyncio.gather(*tasks)
+
+    assert caplog.messages.count("Client is gone: dropping the messages of this request from now on") == 1
 
     assert [json.loads(data).get("method", "response") for data in writes] == ["notifications/message"]
 

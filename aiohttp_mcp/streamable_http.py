@@ -297,8 +297,8 @@ class _HeldResponse:
             await asyncio.wait({self._opening})
             sse = self._opening.result()
             await sse.send(data=data, event="message")
-        except (ConnectionResetError, TimeoutError):
-            # ConnectionResetError: the client closed the stream. TimeoutError: aiohttp-sse found the client
+        except (ConnectionError, TimeoutError):
+            # ConnectionError: the client closed the stream. TimeoutError: aiohttp-sse found the client
             # stalled past its send timeout and aborted the connection
             logger.debug("Client is gone: dropping the messages of this request from now on")
             self._gone.set()
