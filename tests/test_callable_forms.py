@@ -223,6 +223,46 @@ async def test_supported_form_as_prompt(fn: Callable[..., Any]) -> None:
     assert [m["content"]["text"] for m in result["messages"]] == ["a!"]
 
 
+def documented(x: str) -> str:
+    """Shout it."""
+    return x + "!"
+
+
+def partial_with_its_own_docstring() -> Callable[..., Any]:
+    fn = functools.partial(documented)
+    fn.__doc__ = "Its own."
+    return fn
+
+
+def partial_of_a_partial() -> Callable[..., Any]:
+    inner = functools.partial(documented)
+    inner.note = "an attribute keeps Python from merging the two"  # ty: ignore[missing-attribute]
+    return functools.partial(inner)
+
+
+@pytest.mark.parametrize(
+    ("fn", "description"),
+    [
+        pytest.param(functools.partial(documented), "Shout it.", id="partial"),
+        pytest.param(functools.partial(function), "", id="partial of a function without a docstring"),
+        pytest.param(partial_with_its_own_docstring(), "Its own.", id="partial with its own docstring"),
+        pytest.param(partial_of_a_partial(), "Shout it.", id="partial of a partial"),
+    ],
+)
+async def test_partial_is_described_by_its_function(fn: Callable[..., Any], description: str) -> None:
+    """A client gets the docstring of the function, not that of ``functools.partial``."""
+    registry = Registry()
+    registry.register_tool(fn, name="t")
+    registry.register_resource(fn, uri="r://{x}", name="r")
+    registry.register_prompt(fn, name="p")
+
+    [tool] = await registry.list_tools()
+    [template] = await registry.list_resource_templates()
+    [prompt] = await registry.list_prompts()
+
+    assert (tool.description, template.description, prompt.description) == (description,) * 3
+
+
 def generator(x: str) -> Any:
     yield x + "!"
 
