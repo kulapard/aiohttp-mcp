@@ -19,6 +19,8 @@ make install
 
 It creates the project's `.venv` itself. The hook runs from the `.venv` of the checkout, so run `make install` in each worktree. Run commands with `uv run`, as the commands below and the Makefile do, without activating it.
 
+`uv.lock` pins the version of every development dependency. After you change the dependencies in `pyproject.toml`, run `uv lock` and commit the file: CI fails if the two do not match.
+
 ## Running Tests
 
 ```bash

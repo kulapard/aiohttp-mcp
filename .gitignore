@@ -19,7 +19,6 @@ wheels/
 *.egg-info/
 .installed.cfg
 *.egg
-uv.lock
 .python-version
 
 # Virtual environments

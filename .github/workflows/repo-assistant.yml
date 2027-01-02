@@ -37,7 +37,7 @@ jobs:
       triage: ${{ steps.queue.outputs.triage }}
       code: ${{ steps.queue.outputs.code }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Collect the work of this run
@@ -58,12 +58,12 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           jq '{new: [.new[].number]}' "$INPUTS/triage.json"
           jq 'if . then {fixes: [.fixes[].number], audit_file, open_prs} else "Too many open pull requests" end' "$INPUTS/code.json"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: triage-input
           path: ${{ env.INPUTS }}/triage.json
           include-hidden-files: true
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: code-input
           path: ${{ env.INPUTS }}/code.json
@@ -80,16 +80,16 @@ jobs:
     outputs:
       result: ${{ steps.claude.outputs.structured_output }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: triage-input
           path: ${{ env.INPUTS }}
       - name: Run Claude
         id: claude
-        uses: anthropics/claude-code-action@v1
+        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           github_token: ${{ github.token }}
@@ -111,10 +111,10 @@ jobs:
       contents: read
       issues: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: triage-input
           path: ${{ env.INPUTS }}
@@ -151,17 +151,17 @@ jobs:
       UV_CACHE_DIR: ${{ github.workspace }}/.cache/uv
       PRE_COMMIT_HOME: ${{ github.workspace }}/.cache/pre-commit
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0 # `make mutation` needs the merge base with origin/master
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: false
           python-version: "3.14"
       - name: Install dependencies and pre-commit hooks
         run: |
-          uv sync --all-extras
+          uv sync --locked --all-extras
           uv run pre-commit install-hooks
       # CLAUDE_CODE_SUBPROCESS_ENV_SCRUB runs commands in bubblewrap, and without these every command fails (#170).
       # The action installs them only with allowed_non_write_users
@@ -173,13 +173,13 @@ jobs:
           if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: code-input
           path: ${{ env.INPUTS }}
       - name: Run Claude
         id: claude
-        uses: anthropics/claude-code-action@v1
+        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
         env:
           CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1" # keeps the token out of the commands Claude runs
         with:
@@ -214,7 +214,7 @@ jobs:
         run: |
           git add --all
           git diff --cached --binary > "$RUNNER_TEMP/change.patch"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: fromJSON(steps.claude.outputs.structured_output || '{}').open_pull_request == true
         with:
           name: patch
@@ -229,14 +229,14 @@ jobs:
       contents: write
       pull-requests: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: code-input
           path: ${{ env.INPUTS }}
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: patch
           path: ${{ env.INPUTS }}

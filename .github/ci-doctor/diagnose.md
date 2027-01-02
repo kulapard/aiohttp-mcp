@@ -24,7 +24,7 @@ In `.cache/ci-doctor/`:
 2. For each failed job, find the **first** error of the failed step. Later errors, and the last lines of the log, are often only its consequences. Jobs that fail with the same error are one failure.
 3. Write a failure key for the root cause: `<job without matrix values>:<failed step>:<short error signature>`. The signature is the failing test, rule, package or error class, without commit, run number, date or line number.
 4. If an issue in `open_issues.json` has the same key or describes the same root cause, open no issue and name it in `reason`.
-5. Find what changed since the last run that passed: `changes.txt` and `changes.diff`. If no commit explains the failure, suspect what is not pinned: a dependency, an action, a tool, the runner image, a network service. Compare the versions in `<job id>.log` with those in `<job id>.passed.log`.
+5. Find what changed since the last run that passed: `changes.txt` and `changes.diff`. A commit that changes `uv.lock` changes dependency versions. If no commit explains the failure, suspect what is not pinned: a dependency of `make test-floors` or of the package build, a tool, the runner image, a network service. Compare the versions in `<job id>.log` with those in `<job id>.passed.log`.
 6. Read the code, the test and the CI configuration (`.github/workflows/ci.yml`, `Makefile`, `CLAUDE.md`) the error points to. Check your explanation against them, and look for evidence against it. If a commit in `later_commits.txt` already fixed the cause, open no issue and name the commit in `reason`.
 
 ## Report
