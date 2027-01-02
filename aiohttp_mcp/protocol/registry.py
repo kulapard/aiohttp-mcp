@@ -5,6 +5,7 @@ Replaces FastMCP's internal tool/resource/prompt management.
 """
 
 import base64
+import functools
 import inspect
 import logging
 import re
@@ -210,7 +211,7 @@ class Registry:
         label = f"Tool {tool_name!r}"
         signature = resolved_signature(fn, label)
         _check_callable(signature, label)
-        tool_description = description or fn.__doc__ or ""
+        tool_description = description or _docstring(fn)
 
         ctx_kwarg = find_context_kwarg(signature)
         contract = Contract.of(
@@ -327,7 +328,7 @@ class Registry:
             uri=uri,
             name=resource_name,
             title=title,
-            description=description or fn.__doc__ or "",
+            description=description or _docstring(fn),
             mime_type=mime_type,
             is_template=is_template,
             contract=contract,
@@ -453,7 +454,7 @@ class Registry:
             fn=fn,
             name=prompt_name,
             title=title,
-            description=description or fn.__doc__ or "",
+            description=description or _docstring(fn),
             contract=contract,
             context_kwarg=ctx_kwarg,
             icons=icons,
@@ -503,6 +504,16 @@ class Registry:
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _docstring(fn: Callable[..., Any]) -> str:
+    """The docstring of ``fn``, or ``""`` without one.
+
+    A ``functools.partial`` without its own has that of the class ``functools.partial``: its function's counts.
+    """
+    while isinstance(fn, functools.partial) and fn.__doc__ == functools.partial.__doc__:
+        fn = fn.func
+    return fn.__doc__ or ""
 
 
 def _tool_arguments(td: ToolDef, raw: dict[str, Any]) -> dict[str, Any]:
