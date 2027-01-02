@@ -12,6 +12,7 @@ Which arrays admission refuses, and which elements it answers in their place, is
 import asyncio
 import contextlib
 import json
+import logging
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from http import HTTPStatus
@@ -348,11 +349,16 @@ async def test_silent_batch_opens_the_stream_after_the_interval(monkeypatch: pyt
     assert sorted(messages, key=json.dumps) == [text_result(1, "done"), text_result(2, "done")]
 
 
-async def test_a_request_that_fails_to_send_does_not_cancel_the_others() -> None:
+@pytest.mark.parametrize("error", [RuntimeError, ConnectionRefusedError])
+async def test_a_request_that_fails_to_send_does_not_cancel_the_others(
+    error: type[Exception], caplog: pytest.LogCaptureFixture
+) -> None:
     """A response-prepare hook that raises fails the stream for every request of the batch, but each still runs to
-    completion, as after a disconnect."""
+    completion, as after a disconnect. The client is connected: it gets a 500 and the log an ERROR, also when the hook
+    lost a connection of its own, such as one to a database."""
     finished: list[str] = []
     handled = asyncio.Event()
+    responses: list[web.StreamResponse] = []
     mcp = AiohttpMCP()
 
     @mcp.tool()
@@ -370,12 +376,13 @@ async def test_a_request_that_fails_to_send_does_not_cancel_the_others() -> None
 
     async def failing_hook(request: web.Request, response: web.StreamResponse) -> None:
         if isinstance(response, EventSourceResponse):
-            raise RuntimeError("hook fails")
+            raise error("hook fails")
 
     @web.middleware
     async def mark_handled(request: web.Request, handler: Handler) -> web.StreamResponse:
         try:
-            return await handler(request)
+            responses.append(await handler(request))
+            return responses[-1]
         finally:
             handled.set()
 
@@ -388,6 +395,15 @@ async def test_a_request_that_fails_to_send_does_not_cancel_the_others() -> None
         await handled.wait()
 
     assert sorted(finished) == ["fast", "slow"]
+    # What the handler returned: aiohttp's writer, already set to the stream's chunks, garbles the body it sends
+    [response] = responses
+    assert isinstance(response, web.Response) and response.text is not None
+    assert (response.status, json.loads(response.text)) == (
+        HTTPStatus.INTERNAL_SERVER_ERROR,
+        {"jsonrpc": "2.0", "error": {"code": -32603, "message": "Internal error"}},
+    )
+    errors = [record.getMessage() for record in caplog.records if record.levelno == logging.ERROR]
+    assert errors == ["Error handling POST request"]
 
 
 @pytest.mark.parametrize("json_response", [False, True])

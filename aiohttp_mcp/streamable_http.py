@@ -296,7 +296,12 @@ class _HeldResponse:
             # asyncio.shield, which logs an opening that fails after its awaiter was cancelled at ERROR (Python 3.14)
             await asyncio.wait({self._opening})
             sse = self._opening.result()
-            await sse.send(data=data, event="message")
+            try:
+                await sse.send(data=data, event="message")
+            except ConnectionError as error:
+                # aiohttp raises a plain ConnectionError for a write that was waiting for the client to read. Only
+                # here: from the opening, it is an error of the application's response-prepare hook
+                raise ConnectionResetError from error
         except (ConnectionResetError, TimeoutError):
             # ConnectionResetError: the client closed the stream. TimeoutError: aiohttp-sse found the client
             # stalled past its send timeout and aborted the connection

@@ -86,23 +86,14 @@ def build_app(tool: Tool, handled: asyncio.Event, *, json_response: bool) -> web
 
 
 @asynccontextmanager
-async def calling_the_tool(url: str, protocol_version: str) -> AsyncGenerator[None]:
-    """A client that posts a call of the tool on a connection of its own, and closes it on exit.
+async def posting(url: str, headers: dict[str, str], message: Any) -> AsyncGenerator[None]:
+    """A client that posts a message on a connection of its own, and closes it on exit.
 
     Its own socket, so that the close does not depend on how the aiohttp client treats a cancelled request.
     """
-    params = rpc_params(protocol_version, {"name": "waiting", "arguments": {}})
-    if "_meta" in params:
-        # A 2026-07-28 request gets log messages only when it names a level
-        params["_meta"][LOG_LEVEL_META_KEY] = "info"
-    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
-    body = json.dumps(call).encode()
+    body = json.dumps(message).encode()
     target = URL(url)
-    headers = {
-        **rpc_headers(protocol_version, call),
-        "Host": f"{target.host}:{target.port}",
-        "Content-Length": len(body),
-    }
+    headers = {**headers, "Host": f"{target.host}:{target.port}", "Content-Length": str(len(body))}
     head = "".join(f"{name}: {value}\r\n" for name, value in headers.items())
     _, writer = await asyncio.open_connection(target.host, target.port)
     writer.write(f"POST {target.path} HTTP/1.1\r\n{head}\r\n".encode() + body)
@@ -111,6 +102,18 @@ async def calling_the_tool(url: str, protocol_version: str) -> AsyncGenerator[No
     finally:
         writer.close()
         await writer.wait_closed()
+
+
+@asynccontextmanager
+async def calling_the_tool(url: str, protocol_version: str) -> AsyncGenerator[None]:
+    """A client that calls the tool, and closes its connection on exit."""
+    params = rpc_params(protocol_version, {"name": "waiting", "arguments": {}})
+    if "_meta" in params:
+        # A 2026-07-28 request gets log messages only when it names a level
+        params["_meta"][LOG_LEVEL_META_KEY] = "info"
+    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
+    async with posting(url, rpc_headers(protocol_version, call), call):
+        yield
 
 
 async def wait_until_entered(tool: Tool) -> None:
@@ -208,6 +211,57 @@ async def test_legacy_request_runs_on_after_the_client_disconnects(
 
     assert not tool.cancelled.is_set()
     assert warnings_logged(caplog) == []
+
+
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("handler_cancellation", [False, True])
+async def test_connection_lost_during_a_paused_write_is_a_disconnect(
+    batch: bool, handler_cancellation: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The client stops reading a large result and leaves while the server waits to write the rest (issue #350): one
+    DEBUG line, also when another request of the batch sends after it, and no 500 in the access log, which has no
+    line for a stream whose client left."""
+    caplog.set_level(logging.DEBUG, logger="aiohttp.access")
+    caplog.set_level(logging.DEBUG, logger="aiohttp_mcp.streamable_http")
+    tool = Tool()
+    mcp = waiting_mcp(tool)
+    called = asyncio.Future[web.Request]()
+
+    @mcp.tool()
+    async def big(ctx: Context) -> str:
+        """Open the stream, then return more than the socket buffers hold"""
+        called.set_result(ctx.request)
+        await ctx.info("started")
+        return "x" * 20_000_000
+
+    calls = [
+        {"jsonrpc": "2.0", "id": name, "method": "tools/call", "params": {"name": name, "arguments": {}}}
+        for name in ("big", "waiting")
+    ]
+    app = build_mcp_app(mcp, path=TEST_PATH)
+    async with run_on_default_runner(app, TEST_PATH, handler_cancellation=handler_cancellation) as url:
+        before = asyncio.all_tasks()
+        # Without a version header: 2025-03-26, the only version that serves a batch
+        async with posting(url, rpc_headers(None), calls if batch else calls[0]), asyncio.timeout(5.0):
+            request = await called
+            assert request.transport is not None
+            # Far above the transport's high-water mark: the write is paused, and the client reads no further
+            while request.transport.get_write_buffer_size() < 1_000_000:
+                await asyncio.sleep(0.01)
+        async with asyncio.timeout(5.0):
+            while request.transport is not None:
+                await asyncio.sleep(0.01)
+        tool.release.set()
+        if batch:
+            async with asyncio.timeout(5.0):
+                await tool.finished.wait()
+        assert await no_task_left(before)
+
+    gone = "Client is gone: dropping the messages of this request from now on"
+    logged = [record.getMessage() for record in caplog.records]
+    # With handler_cancellation=True aiohttp cancels the paused write, which then logs nothing; the other request of
+    # the batch logs the line if it sends before the cancelled handler has ended
+    assert logged == [gone] or (handler_cancellation and logged == [])
 
 
 @pytest.mark.parametrize(
