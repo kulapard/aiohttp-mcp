@@ -279,6 +279,44 @@ async def test_partial_with_its_own_signature_has_no_tool_module(monkeypatch: py
         registry.register_tool(tool, name="own")
 
 
+async def test_wrapper_with_its_own_signature_keeps_the_types_of_the_wrapped_function(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The recipe of docs/callable-forms.md, Wrappers that change the arguments, with its decorator in another module.
+
+    Without ``eval_str=True`` the signature holds the string ``"Payload"``, which names the class next to the decorator.
+    """
+    recipe = (
+        "import functools\n"
+        "import inspect\n"
+        "\n"
+        "def with_user(fn):\n"
+        "    @functools.wraps(fn)\n"
+        "    def wrapper(**kwargs):\n"
+        "        return fn(user='alice', **kwargs)\n"
+        "\n"
+        "    signature = inspect.signature(fn, eval_str=True)\n"
+        "    parameters = [p for name, p in signature.parameters.items() if name != 'user']\n"
+        "    wrapper.__signature__ = signature.replace(parameters=parameters)\n"
+        "    return wrapper\n"
+    )
+    module(monkeypatch, PRELUDE + OWN_PAYLOAD + recipe, "decorators_of_217")
+    source = (
+        "from __future__ import annotations\n"
+        + PRELUDE
+        + PAYLOAD
+        + "from decorators_of_217 import with_user\n\n"
+        + "@with_user\ndef own(user: str, x: Payload) -> str:\n    return user + x['text']\n"
+    )
+    registry = Registry()
+    registry.register_tool(module(monkeypatch, source)["own"], name="own")
+
+    [tool] = await registry.list_tools()
+    assert list(tool.inputSchema["properties"]) == ["x"]
+    assert tool.inputSchema["$defs"] == {"Payload": text_schema("Payload")}
+    assert await registry.call_tool("own", {"x": {"text": "!"}}) == CallToolResult(content=[TextContent(text="alice!")])
+
+
 # -- Row: -> "Missing"; an undefined name under from __future__ import annotations; -> Missing unquoted on 3.14 --
 
 WHOLE_STRINGS = [
