@@ -25,10 +25,10 @@ from aiohttp_mcp.protocol.models import LoggingLevel
 # ---------------------------------------------------------------------------
 
 
-async def test_app_property_raises_without_request() -> None:
-    ctx = Context()
-    with pytest.raises(RuntimeError, match="No HTTP request context available"):
-        _ = ctx.app
+@pytest.mark.parametrize("name", ["request", "app"])
+async def test_property_raises_without_request(name: str) -> None:
+    with pytest.raises(RuntimeError, match=r"^No HTTP request context available: "):
+        getattr(Context(), name)
 
 
 async def test_request_id_from_context() -> None:

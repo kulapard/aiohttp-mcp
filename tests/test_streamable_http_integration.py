@@ -329,7 +329,6 @@ async def test_legacy_tool_runs_to_completion_after_client_closes_its_sse_stream
     async def slow() -> str:
         """Notify and finish once released"""
         ctx = mcp.get_context()
-        assert ctx.request is not None
         requests.append(ctx.request)
         entered.set()
         await release.wait()
@@ -376,7 +375,6 @@ async def test_tool_runs_to_completion_when_the_client_leaves_before_the_stream_
     async def slow() -> str:
         """Finish once released"""
         ctx = mcp.get_context()
-        assert ctx.request is not None
         requests.append(ctx.request)
         entered.set()
         await release.wait()

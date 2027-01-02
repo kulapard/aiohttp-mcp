@@ -286,7 +286,6 @@ async def test_requests_run_to_completion_after_the_client_closes_the_stream() -
     @mcp.tool()
     async def slow(number: int, ctx: Context) -> str:
         """Notify, then notify again and finish once released"""
-        assert ctx.request is not None
         requests.append(ctx.request)
         await ctx.info(f"entered {number}")
         entered[number].set()

@@ -58,9 +58,15 @@ class Context:
         self._read_resource = read_resource
 
     @property
-    def request(self) -> Request | None:
-        """The aiohttp Request for the current call, or None if unavailable."""
-        return self._request_context.request
+    def request(self) -> Request:
+        """The aiohttp Request for the current call.
+
+        Raises ``RuntimeError`` outside of an HTTP request, such as in a tool called with ``mcp.call_tool()``.
+        """
+        request = self._request_context.request
+        if request is None:
+            raise RuntimeError("No HTTP request context available: ctx.request and ctx.app need an HTTP request")
+        return request
 
     @property
     def request_id(self) -> str | int | None:
@@ -87,11 +93,10 @@ class Context:
         It is the application whose router serves the MCP path: under ``setup_mcp_subapp()``, the MCP
         sub-application and not its parent. Read state the parent holds as ``ctx.request.config_dict["db_pool"]``,
         which looks in the sub-application first, then in its parents.
+
+        Raises ``RuntimeError`` outside of an HTTP request, as ``request`` does.
         """
-        request = self._request_context.request
-        if request is None:
-            raise RuntimeError("No HTTP request context available — app is not accessible outside of an HTTP request")
-        return request.app
+        return self.request.app
 
     # -- Logging methods (send notifications/message to client) --
 

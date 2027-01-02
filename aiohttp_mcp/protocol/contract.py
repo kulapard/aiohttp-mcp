@@ -637,7 +637,7 @@ def _pre_parsed(value: str, allowed: frozenset[str]) -> Any:
         return value
     try:
         pre_parsed = json.loads(value)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):  # not JSON, or JSON with an integer too long or nesting too deep for Python
         return value
     return pre_parsed if _PRE_PARSED_TYPES.get(type(pre_parsed)) in allowed else value
 

@@ -54,6 +54,8 @@ async def my_tool(query: str, ctx: Context) -> str:
 - `await ctx.report_progress(progress, total)` — report progress; a no-op unless the request gave a `progressToken` in `params._meta`
 - `await ctx.read_resource(uri)` — read a registered resource
 
+`ctx.request` and `ctx.app` raise `RuntimeError` outside of an HTTP request, such as in a tool that a test calls with `mcp.call_tool()`.
+
 ## Tools with Shared Resources
 
 A tool that uses a database, an HTTP client or another resource gets it from the application whose router serves the MCP path, such as one from `build_mcp_app()` or the one in [Authentication](http.md#authentication): create it once in `app.cleanup_ctx`, store it under a `web.AppKey`, and read it as `ctx.app[...]` with that key. Under `setup_mcp_subapp()` the resource belongs to the parent application and is read another way: see [Resources of a Parent Application](#resources-of-a-parent-application). For the order in which a shutdown cancels tools and closes resources, see [Shutdown](http.md#shutdown). [`examples/server_context.py`](../examples/server_context.py) sets up a stand-in database pool, API client and configuration in `cleanup_ctx` and reads them in tools.
