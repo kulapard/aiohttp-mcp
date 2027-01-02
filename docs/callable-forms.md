@@ -70,13 +70,17 @@ def with_user(fn):
     def wrapper(**kwargs):
         return fn(user="alice", **kwargs)
 
-    signature = inspect.signature(fn)
+    signature = inspect.signature(fn, eval_str=True)
     parameters = [p for name, p in signature.parameters.items() if name != "user"]
     wrapper.__signature__ = signature.replace(parameters=parameters)
     return wrapper
 ```
 
-Without it, a resource whose URI does not match the wrapped function is refused, and a tool or prompt advertises arguments it does not take.
+Without `__signature__`, a resource whose URI does not match the wrapped function is refused, and a tool or prompt advertises arguments it does not take.
+
+`with_user` evaluates every annotation before it removes `user` from the signature. Define or import the types at runtime before `@with_user` runs, even the type of the injected `user`. If a type is imported only under `TYPE_CHECKING` or defined later, the decorator can raise `NameError` during module import, before registration.
+
+`eval_str=True` evaluates the annotations in the module of `fn`, which may have `from __future__ import annotations`. A string left in `__signature__` is looked up in the module of the wrapper instead: it is refused there, or finds another class of the same name. `eval_str=True` leaves a string inside an annotation, as in `list["Payload"]`. With `from __future__ import annotations`, it also evaluates a whole quoted annotation such as `x: "Payload"` to the string `"Payload"`. Write `list[Payload]` and `x: Payload` in the wrapped function.
 
 ## Annotations that are refused
 
