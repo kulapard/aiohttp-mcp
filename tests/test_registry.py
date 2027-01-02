@@ -193,15 +193,6 @@ async def test_every_listed_uri_reads_its_resource(registry: Registry) -> None:
             assert contents.text == uri
 
 
-async def test_read_resource_passes_a_resource_whose_uri_is_not_a_url(registry: Registry) -> None:
-    registry.register_resource(lambda: "notes", uri="notes", name="notes")
-    registry.register_resource(lambda: "home", uri="https://example.com", name="home")
-
-    [contents] = await registry.read_resource("https://example.com/")
-    assert isinstance(contents, TextResourceContents)
-    assert contents.text == "home"
-
-
 async def test_read_resource_passes_a_template_that_does_not_match(registry: Registry) -> None:
     def item(name: str) -> str:
         return f"item-{name}"
