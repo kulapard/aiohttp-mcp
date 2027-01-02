@@ -584,7 +584,7 @@ MISMATCHED_RESOURCES: dict[str, tuple[Callable[..., Any], str, str]] = {
         "notes.txt",
         "has an invalid URI: Input should be a valid URL, relative URL without a base",
     ),
-    "static URI without a host": (
+    "HTTPS URI without a host": (
         no_parameters,
         "https://",
         "has an invalid URI: Input should be a valid URL, empty host",
@@ -593,7 +593,7 @@ MISMATCHED_RESOURCES: dict[str, tuple[Callable[..., Any], str, str]] = {
 
 
 @pytest.mark.parametrize(("fn", "uri", "reason"), MISMATCHED_RESOURCES.values(), ids=MISMATCHED_RESOURCES.keys())
-async def test_resource_whose_function_and_uri_do_not_match_is_refused(
+async def test_resource_with_invalid_uri_or_mismatched_function_is_refused(
     fn: Callable[..., Any], uri: str, reason: str
 ) -> None:
     registry = Registry()
