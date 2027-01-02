@@ -303,15 +303,18 @@ async def test_pre_parse_json_aliased_parameter(annotation: Any, text: str, expe
     assert result == expected
 
 
-async def test_pre_parse_json_ignores_text_that_is_not_json() -> None:
-    """A string that is not JSON is passed on as is, also when its type allows ``null``."""
-
-    def f(name: str | None) -> str | None:
-        return name
-
-    meta = contract(f)
-    result = f(**meta.arguments({"name": "hello"}))
-    assert result == "hello"
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param("hello", id="not-json"),
+        # Python converts no integer of more than 4300 digits
+        pytest.param("1" * 5000, id="too-many-digits"),
+        pytest.param("[" * 200_000, id="too-deep"),
+    ],
+)
+async def test_pre_parse_json_ignores_text_that_does_not_parse(text: str) -> None:
+    """A string Python cannot parse as JSON is passed on as is, also when its type allows ``null``."""
+    assert await received(str | None, text) == text
 
 
 @pytest.mark.parametrize(

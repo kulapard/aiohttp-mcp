@@ -75,7 +75,7 @@ jobs:
         run: uv run pytest --cov=aiohttp_mcp --cov-report=xml --junitxml=junit.xml
 
       - name: Upload coverage reports to Codecov
-        uses: codecov/codecov-action@v7.1.1
+        uses: codecov/codecov-action@v7.2.0
         with:
           flags: >-
             Py-${{
@@ -86,7 +86,7 @@ jobs:
 
       - name: Upload test results to Codecov
         if: ${{ !cancelled() }}
-        uses: codecov/codecov-action@v7.1.1
+        uses: codecov/codecov-action@v7.2.0
         with:
           report_type: test_results
           flags: >-
@@ -114,6 +114,18 @@ jobs:
           python-version: ${{ env.MIN_PYTHON_VERSION }}
       - name: Run test
         run: make test-floors
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the latest version of uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: false
+          python-version: "3.13" # as publish.yml
+      - name: Check that the built package has every file
+        run: make package-check
 
   # A PR checks the functions it changes, master every function of the package: a PR can weaken a test
   # without touching the code, and that shows only there (#260), or in a run started by hand on its branch.
@@ -147,6 +159,7 @@ jobs:
       - ty
       - test
       - test-floors
+      - package
       - mutation
     runs-on: ubuntu-latest
     steps:

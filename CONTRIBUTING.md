@@ -51,3 +51,11 @@ make lint
 ```
 
 It runs the pre-commit hooks (ruff, codespell and the file checks) and ty. Every commit must pass it.
+
+## Checking the Package
+
+```bash
+make package-check
+```
+
+Builds the package, and fails if the sdist or the wheel lacks a file of `aiohttp_mcp/` that git tracks. CI runs it; run it yourself when you change the build settings in `pyproject.toml` or add a file that is not Python.

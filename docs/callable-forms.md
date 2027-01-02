@@ -13,6 +13,8 @@ Any callable whose parameters a client can pass by name:
 - an instance with a `__call__`, sync or `async def`;
 - a class.
 
+A `functools.partial` is described to clients by the docstring of its function, unless you set a `__doc__` on the partial or pass a `description`.
+
 If the `__call__` of an instance is a `functools.partial`, the Python version decides how it is called. Up to Python 3.13 the partial is called as it is (3.13 warns). From 3.14 it gets the instance as the first argument. For the same behaviour on every version, write `__call__ = staticmethod(functools.partial(fn))`.
 
 ## What happens to the returned value
